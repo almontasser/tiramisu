@@ -103,3 +103,19 @@ func TestExcludedLanguageWordsCatchEasynewsDubs(t *testing.T) {
 		t.Error("the IT flag must not start gating discovery by original language")
 	}
 }
+
+// Easynews is a text search: a spin-off whose title extends the show's must not pass as it.
+func TestEasynewsPostsNameTheShowExactly(t *testing.T) {
+	known := []string{"All American", "Shetland (2013)"}
+	for name, want := range map[string]bool{
+		"All.American.S08E03.1080p.AMZN.WEB-DL.mkv":         true,
+		"All.American.Homecoming.S01E03.1080p.WEB.h264.mkv": false,
+		"Shetland.(2013).S04E02.1080p.AMZN.Webrip.mkv":      true,
+		"shetland.s04e02.1080p.hdtv.h264-mtb.mkv":           true,
+		"All.Americans.S01E01.mkv":                          false,
+	} {
+		if got := namesShowExactly(name, known); got != want {
+			t.Errorf("%s: got %v, want %v", name, got, want)
+		}
+	}
+}

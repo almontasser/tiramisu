@@ -121,7 +121,7 @@ func (e *TVGoEngine) easynewsSeason(ctx context.Context, name string, known []st
 	}
 	var streams []prowlarr.Stream
 	for _, it := range items {
-		if matched, decidable := filesMatchShow([]string{it.Name()}, known); !matched || !decidable {
+		if !namesShowExactly(it.Name(), known) {
 			continue
 		}
 		streams = append(streams, prowlarr.Stream{
@@ -132,6 +132,23 @@ func (e *TVGoEngine) easynewsSeason(ctx context.Context, name string, known []st
 		})
 	}
 	return streams, nil
+}
+
+// namesShowExactly reports whether a post's name is one of the show's titles, years aside.
+// The torrent check also takes a title extended with more words ("lucky 2026 extended"), which
+// a text search turns into spin-offs: "All American Homecoming" is not All American.
+func namesShowExactly(name string, known []string) bool {
+	prefix := showPrefixFromFilename(name)
+	if prefix == "" {
+		return false
+	}
+	for _, k := range known {
+		n := normalizeShowTitle(reShowYear.ReplaceAllString(k, " "))
+		if n != "" && (prefix == n || squashSpaces(prefix) == squashSpaces(n)) {
+			return true
+		}
+	}
+	return false
 }
 
 // easynewsEpisodes searches Easynews once per season and scores the episodes whose name is
