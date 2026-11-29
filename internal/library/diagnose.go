@@ -250,6 +250,17 @@ func (m *Manager) snapshotRefs(ctx context.Context, db DiagnosticsDB) (*refSnaps
 			snap.torrents = append(snap.torrents, t)
 		}
 	}
+	// Releases outside the engine (Easynews) are listed by the backend, not the DB: present,
+	// never orphan candidates, or a stub of one reads as a stub whose torrent is gone.
+	if m.cfg.GoStorm != nil {
+		refs, err := m.cfg.GoStorm.ListTorrentRefs(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("torrents: %w", err)
+		}
+		for _, t := range refs {
+			snap.engine[diagHash(t.Hash)] = true
+		}
+	}
 	for _, s := range snap.stubs {
 		if s.Hash != "" {
 			snap.referenced[diagHash(s.Hash)] = true
