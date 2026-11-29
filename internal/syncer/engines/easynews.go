@@ -82,17 +82,20 @@ func (e *MovieGoEngine) easynewsMovies(ctx context.Context, title string, year i
 		out.Complete = false
 		return
 	}
+	if easynews.Active.CanSearchSets() {
+		sets, err := easynews.Active.SearchSets(ctx, query)
+		if err != nil {
+			e.logger.Printf("[Search] Easynews set search failed for %q: %v", query, err)
+			out.Complete = false
+		}
+		items = append(items, sets...)
+	}
 	var streams []prowlarr.Stream
 	for _, it := range items {
-		if !library.NamesMovie(it.Name(), title, year) {
+		if !library.NamesMovie(it.Filename+it.Ext, title, year) {
 			continue
 		}
-		streams = append(streams, prowlarr.Stream{
-			Name:     "Easynews",
-			Title:    fmt.Sprintf("%s\n👤 %d", it.Filename, e.weights.SeederCap),
-			InfoHash: it.ID(),
-			SizeGB:   float64(it.Size) / (1 << 30),
-		})
+		streams = append(streams, easynewsStream(it, e.weights.SeederCap))
 	}
 	if out.RawBy == nil {
 		out.RawBy = map[string]int{}
@@ -102,7 +105,7 @@ func (e *MovieGoEngine) easynewsMovies(ctx context.Context, title string, year i
 	out.HadRaw = out.HadRaw || len(streams) > 0
 	for _, m := range e.filterMovieStreams(streams) {
 		out.Candidates = append(out.Candidates, Candidate{
-			Hash: m.Hash, Name: firstLine(m.Title), ReleaseTitle: m.Title, Source: "easynews",
+			Hash: m.Hash, Name: firstLine(m.Title), ReleaseTitle: m.Title, Source: easynewsSource(m.Hash),
 			SizeGB: m.SizeGB, Seeders: m.Seeders, Is4K: m.Is4K, Score: m.QualityScore, QualityScore: m.QualityScore,
 		})
 	}
@@ -112,24 +115,52 @@ func (e *MovieGoEngine) easynewsMovies(ctx context.Context, title string, year i
 // the top one, since nothing about its availability depends on peers.
 const easynewsSeederTier = 100
 
-// easynewsSeason returns the Easynews posts of one season whose name is the show's, as streams
-// the TV classifier takes: an Easynews post counts as fully seeded.
+// easynewsStream is an Easynews post or set as a stream the classifiers take: it counts as fully
+// seeded, its file being on the provider's servers, not with peers.
+func easynewsStream(it easynews.Item, seeders int) prowlarr.Stream {
+	name := "Easynews"
+	if it.Kind == easynews.KindSet {
+		name = "Usenet"
+	}
+	return prowlarr.Stream{Name: name, Title: fmt.Sprintf("%s\n👤 %d", it.Filename, seeders), InfoHash: it.ID(),
+		SizeGB: float64(it.Size) / (1 << 30)}
+}
+
+// easynewsSource names a candidate's source: "usenet" for a RAR set read over NNTP, "easynews"
+// for a post read over HTTPS.
+func easynewsSource(id string) string {
+	if it, ok := easynews.Active.Item(id); ok && it.Kind == easynews.KindSet {
+		return "usenet"
+	}
+	return "easynews"
+}
+
+// easynewsSeason returns the Easynews posts, and with NNTP servers the RAR sets, of one season
+// whose name is the show's, as streams the TV classifier takes. A set must name one episode: a
+// season pack is several files, which a set read in place cannot be.
 func (e *TVGoEngine) easynewsSeason(ctx context.Context, name string, known []string, season int) ([]prowlarr.Stream, error) {
-	items, err := easynews.Active.Search(ctx, fmt.Sprintf("%s S%02d", normalizeShowTitle(name), season))
+	query := fmt.Sprintf("%s S%02d", normalizeShowTitle(name), season)
+	items, err := easynews.Active.Search(ctx, query)
 	if err != nil {
 		return nil, err
 	}
+	if easynews.Active.CanSearchSets() {
+		sets, err := easynews.Active.SearchSets(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		for _, it := range sets {
+			if _, first, _ := library.ParseEpisodeRange(it.Filename); first > 0 {
+				items = append(items, it)
+			}
+		}
+	}
 	var streams []prowlarr.Stream
 	for _, it := range items {
-		if !namesShowExactly(it.Name(), known) {
+		if !namesShowExactly(it.Filename+it.Ext, known) {
 			continue
 		}
-		streams = append(streams, prowlarr.Stream{
-			Name:     "Easynews",
-			Title:    fmt.Sprintf("%s\n👤 %d", it.Filename, easynewsSeederTier),
-			InfoHash: it.ID(),
-			SizeGB:   float64(it.Size) / (1 << 30),
-		})
+		streams = append(streams, easynewsStream(it, easynewsSeederTier))
 	}
 	return streams, nil
 }

@@ -34,7 +34,7 @@ func TestEasynewsItemsStayOutOfTheEngine(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "easynews.json"), []byte(`[{"hash":"aa","filename":"Film.2024.1080p","ext":".mkv","size":42}]`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	sv, err := easynews.Start(dir, nil)
+	sv, err := easynews.Start(dir, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

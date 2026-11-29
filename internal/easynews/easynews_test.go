@@ -85,7 +85,7 @@ func TestFiledItemsSurviveARestartWithoutCredentials(t *testing.T) {
 	srv := rangeServer(data, false)
 	defer srv.Close()
 	dir := t.TempDir()
-	s, err := Start(dir, &Client{hc: srv.Client()})
+	s, err := Start(dir, &Client{hc: srv.Client()}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestFiledItemsSurviveARestartWithoutCredentials(t *testing.T) {
 	if err := s.Keep(context.Background(), it.ID()); err != nil {
 		t.Fatal(err)
 	}
-	s2, err := Start(dir, nil)
+	s2, err := Start(dir, nil, nil)
 	if err != nil || !s2.Kept(it.ID()) || s2.CanSearch() {
 		t.Fatalf("restart: kept=%v canSearch=%v err=%v", s2.Kept(it.ID()), s2.CanSearch(), err)
 	}
@@ -158,5 +158,38 @@ func TestCopyReusesTheDownloadLinkAndRecoversFromAStaleOne(t *testing.T) {
 	stale = true
 	if got := read(7, 3); got != "789" || members != 2 {
 		t.Fatalf("after a stale link: %q, members asked %d times", got, members)
+	}
+}
+
+// A set is offered only when the page lists it whole; a gap, a set cut at a full volume and a
+// disc image are left out.
+func TestSetItemsKeepWholeSets(t *testing.T) {
+	row := func(hash, name, ext string, size int64) searchRow {
+		return searchRow{Hash: hash, Filename: name, Ext: ext, RawSize: size, Type: "ARCHIVE", Sig: "s" + hash}
+	}
+	pg := &searchPage{Rows: []searchRow{
+		row("a1", "film.2024.1080p-grp", ".rar", 100), row("a2", "film.2024.1080p-grp", ".r00", 100), row("a3", "film.2024.1080p-grp", ".r01", 40),
+		row("b1", "show.s01e02.1080p-grp.part01", ".rar", 100), row("b2", "show.s01e02.1080p-grp.part02", ".rar", 30),
+		row("c1", "gap.2024-grp", ".rar", 100), row("c3", "gap.2024-grp", ".r01", 40), // .r00 missing
+		row("d1", "cut.2024-grp", ".rar", 100), row("d2", "cut.2024-grp", ".r00", 100), // last is full: maybe more
+		row("e1", "dune.2024.complete.uhd.bluray-grp", ".rar", 100), row("e2", "dune.2024.complete.uhd.bluray-grp", ".r00", 10),
+		row("f1", "single.2024-grp", ".rar", 100),
+	}}
+	got := map[string]Item{}
+	for _, it := range setItems(pg) {
+		got[it.Filename] = it
+	}
+	if len(got) != 3 {
+		t.Fatalf("sets: %v", got)
+	}
+	film := got["film.2024.1080p-grp"]
+	if film.Kind != KindSet || film.Hash != "a1" || film.Size != 240 || len(film.Vols) != 3 || film.Vols[2].Ext != ".r01" || film.Vols[0].Sig != "sa1" {
+		t.Fatalf("film set: %+v", film)
+	}
+	if show := got["show.s01e02.1080p-grp"]; len(show.Vols) != 2 || show.Vols[1].Hash != "b2" {
+		t.Fatalf("new-style set: %+v", show)
+	}
+	if film.ID() == (Item{Hash: "a1"}).ID() {
+		t.Fatal("a set and a post with the same hash must not share an id")
 	}
 }

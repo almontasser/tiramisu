@@ -59,7 +59,7 @@ type Candidate struct {
 	Name         string  `json:"name"` // first line of the release title
 	ReleaseTitle string  `json:"-"`    // full title, what the filename builders parse
 	DownloadURL  string  `json:"-"`
-	Source       string  `json:"source,omitempty"` // "easynews"; empty for a torrent
+	Source       string  `json:"source,omitempty"` // "easynews" (HTTPS post), "usenet" (RAR set over NNTP); empty for a torrent
 	SizeGB       float64 `json:"size_gb"`
 	Seeders      int     `json:"seeders"`
 	Is4K         bool    `json:"is_4k"`
@@ -274,7 +274,7 @@ func (s *ShowSearcher) Search(ctx context.Context, imdb string, tmdbID int, seas
 	}
 	for _, t := range s.engine.easynewsEpisodes(ctx, name, known, &out) {
 		out.Candidates = append(out.Candidates, Candidate{
-			Hash: t.Hash, Name: firstLine(t.Title), ReleaseTitle: t.Title, Source: "easynews",
+			Hash: t.Hash, Name: firstLine(t.Title), ReleaseTitle: t.Title, Source: easynewsSource(t.Hash),
 			SizeGB: t.SizeGB, Seeders: t.Seeders, Is4K: reTV4K.MatchString(t.Title),
 			Season: t.Season, Episode: t.EpisodeNum, Score: t.Priority, QualityScore: t.QualityScore,
 		})

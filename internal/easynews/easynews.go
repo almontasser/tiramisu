@@ -23,21 +23,41 @@ import (
 
 const membersURL = "https://members.easynews.com"
 
-// Item is one posted video file and where to download it.
+// Item is one posted video file and where to download it, or (Kind "set") a RAR set read
+// over NNTP: Hash is then its first volume's, Filename the release name until it is filed and
+// the file inside after, and Size likewise.
 type Item struct {
+	Kind     string `json:"kind,omitempty"`
 	Hash     string `json:"hash"`
 	Filename string `json:"filename"` // without the extension
 	Ext      string `json:"ext"`      // with the dot
 	Size     int64  `json:"size"`
-	DownURL  string `json:"down_url"`
-	Farm     string `json:"farm"`
-	Port     string `json:"port"`
+	DownURL  string `json:"down_url,omitempty"`
+	Farm     string `json:"farm,omitempty"`
+	Port     string `json:"port,omitempty"`
+	Vols     []Vol  `json:"vols,omitempty"` // a set's volumes, first first
 }
+
+// Vol is one volume of a RAR set, as Easynews lists it.
+type Vol struct {
+	Hash     string `json:"hash"`
+	Filename string `json:"filename"`
+	Ext      string `json:"ext"`
+	Sig      string `json:"sig,omitempty"`
+	Size     int64  `json:"size"`
+}
+
+// KindSet is a RAR set read over NNTP.
+const KindSet = "set"
 
 // ID is the release id the library files the item under: hex like an info hash, and never
 // one, because it hashes a name space a torrent's info dictionary cannot produce.
 func (it Item) ID() string {
-	sum := sha1.Sum([]byte("easynews:" + it.Hash))
+	ns := "easynews:"
+	if it.Kind == KindSet {
+		ns = "easynews-set:"
+	}
+	sum := sha1.Sum([]byte(ns + it.Hash))
 	return hex.EncodeToString(sum[:])
 }
 
@@ -71,21 +91,50 @@ func ClientFromEnv() *Client {
 	return &Client{user: user, pass: pass, hc: &http.Client{Transport: tr}}
 }
 
-// searchTimeout bounds one search; reads are bounded by their caller's context.
-const searchTimeout = 20 * time.Second
-
 // reSample matches a sample's name: it scores like the release it comes from.
 var reSample = regexp.MustCompile(`(?i)(^|[.\-_ ])sample$`)
+
+// searchTimeout bounds one search; reads are bounded by their caller's context.
+const searchTimeout = 20 * time.Second
 
 // Search returns the playable video posts matching query: .mkv and .mp4 only, nothing
 // passworded or flagged as a virus.
 func (c *Client) Search(ctx context.Context, query string) ([]Item, error) {
+	pg, err := c.solr(ctx, query, url.Values{"fty[]": {"VIDEO"}, "pby": {"250"}})
+	if err != nil {
+		return nil, err
+	}
+	return videoItems(pg), nil
+}
+
+// searchRow is one search hit, the fields this package reads.
+type searchRow struct {
+	Hash     string `json:"0"`
+	Filename string `json:"10"`
+	Ext      string `json:"11"`
+	RawSize  int64  `json:"rawSize"`
+	Runtime  int    `json:"runtime"` // seconds
+	Type     string `json:"type"`
+	Passwd   bool   `json:"passwd"`
+	Virus    bool   `json:"virus"`
+	Sig      string `json:"sig"`
+}
+
+type searchPage struct {
+	DownURL, Farm, Port string
+	Rows                []searchRow
+}
+
+// solr runs one search page with the parameters every search shares, plus extra.
+func (c *Client) solr(ctx context.Context, query string, extra url.Values) (*searchPage, error) {
 	ctx, cancel := context.WithTimeout(ctx, searchTimeout)
 	defer cancel()
 	q := url.Values{
-		"fly": {"2"}, "sb": {"1"}, "pno": {"1"}, "pby": {"250"}, "u": {"1"}, "chxu": {"1"}, "chxgx": {"1"},
+		"fly": {"2"}, "sb": {"1"}, "pno": {"1"}, "u": {"1"}, "chxu": {"1"}, "chxgx": {"1"},
 		"st": {"basic"}, "gps": {query}, "vv": {"1"}, "safeO": {"0"}, "s1": {"relevance"}, "s1d": {"-"},
-		"fty[]": {"VIDEO"},
+	}
+	for k, v := range extra {
+		q[k] = v
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, membersURL+"/2.0/search/solr-search/?"+q.Encode(), nil)
 	if err != nil {
@@ -100,10 +149,10 @@ func (c *Client) Search(ctx context.Context, query string) ([]Item, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("easynews search: %s", resp.Status)
 	}
-	return parseSearch(resp.Body)
+	return decodePage(resp.Body)
 }
 
-func parseSearch(r io.Reader) ([]Item, error) {
+func decodePage(r io.Reader) (*searchPage, error) {
 	var body struct {
 		DownURL string            `json:"downURL"`
 		Farm    string            `json:"dlFarm"`
@@ -113,37 +162,43 @@ func parseSearch(r io.Reader) ([]Item, error) {
 	if err := json.NewDecoder(r).Decode(&body); err != nil {
 		return nil, fmt.Errorf("easynews search: %w", err)
 	}
-	port := strings.Trim(string(body.Port), `"`)
-	var out []Item
-	seen := map[string]bool{}
+	pg := &searchPage{DownURL: body.DownURL, Farm: body.Farm, Port: strings.Trim(string(body.Port), `"`)}
 	for _, raw := range body.Data {
-		var row struct {
-			Hash     string `json:"0"`
-			Filename string `json:"10"`
-			Ext      string `json:"11"`
-			RawSize  int64  `json:"rawSize"`
-			Runtime  int    `json:"runtime"` // seconds
-			Type     string `json:"type"`
-			Passwd   bool   `json:"passwd"`
-			Virus    bool   `json:"virus"`
-		}
-		if json.Unmarshal(raw, &row) != nil {
+		var row searchRow
+		if json.Unmarshal(raw, &row) != nil || row.Hash == "" || row.Filename == "" {
 			continue
 		}
-		ext := strings.ToLower(row.Ext)
-		if ext != "" && ext[0] != '.' {
-			ext = "." + ext
+		row.Ext = strings.ToLower(row.Ext)
+		if row.Ext != "" && row.Ext[0] != '.' {
+			row.Ext = "." + row.Ext
 		}
-		if row.Hash == "" || row.Filename == "" || row.RawSize <= 0 || row.Passwd || row.Virus ||
-			(row.Type != "" && row.Type != "VIDEO") || (ext != ".mkv" && ext != ".mp4") || seen[row.Hash] ||
+		pg.Rows = append(pg.Rows, row)
+	}
+	return pg, nil
+}
+
+func parseSearch(r io.Reader) ([]Item, error) {
+	pg, err := decodePage(r)
+	if err != nil {
+		return nil, err
+	}
+	return videoItems(pg), nil
+}
+
+func videoItems(pg *searchPage) []Item {
+	var out []Item
+	seen := map[string]bool{}
+	for _, row := range pg.Rows {
+		if row.RawSize <= 0 || row.Passwd || row.Virus || (row.Type != "" && row.Type != "VIDEO") ||
+			(row.Ext != ".mkv" && row.Ext != ".mp4") || seen[row.Hash] ||
 			reSample.MatchString(row.Filename) || (row.Runtime > 0 && row.Runtime < 90) {
 			continue
 		}
 		seen[row.Hash] = true
-		out = append(out, Item{Hash: row.Hash, Filename: row.Filename, Ext: ext, Size: row.RawSize,
-			DownURL: body.DownURL, Farm: body.Farm, Port: port})
+		out = append(out, Item{Hash: row.Hash, Filename: row.Filename, Ext: row.Ext, Size: row.RawSize,
+			DownURL: pg.DownURL, Farm: pg.Farm, Port: pg.Port})
 	}
-	return out, nil
+	return out
 }
 
 // Copy writes bytes [off, off+length) of the item into w, length -1 meaning to the end. It
