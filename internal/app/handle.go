@@ -72,7 +72,7 @@ type MkvHandle struct {
 	// scanWait is how long this handle's reads have waited while nothing marked the
 	// file as playing (see Read).
 	scanWait       atomic.Int64
-	headerChainEnd atomic.Int64 // end of the last header read skipped by isHeaderRead, 0 if none
+	headerChainEnd atomic.Int64 // end of the last header read skipped by streampolicy.IsHeaderRead, 0 if none
 	released       atomic.Bool  // Release ran once (orphan GC or kernel)
 	seqRun         atomic.Int32 // consecutive streaming advances, primary or not (feeds streamedOnce)
 	streamedOnce   atomic.Bool  // read sequentially like a player at least once

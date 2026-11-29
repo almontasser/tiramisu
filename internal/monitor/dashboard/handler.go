@@ -15,13 +15,13 @@ import (
 
 	"tiramisu/internal/monitor/collector"
 	"tiramisu/internal/monitor/logtail"
+	"tiramisu/internal/webui"
 )
 
 //go:embed dashboard.html
-var dashboardHTML []byte
+var dashboardSrc string
 
-//go:embed library.html
-var libraryHTML []byte
+var dashboardHTML = []byte(webui.WithRail(dashboardSrc, "dashboard"))
 
 // Handler serves the dashboard and API endpoints.
 type Handler struct {
@@ -38,14 +38,6 @@ func New(c *collector.Collector, logsDir string) *Handler {
 func (h *Handler) Dashboard(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Write(dashboardHTML)
-}
-
-// Library serves the library browser. The dashboard's torrent panel only ever
-// shows what is streaming right now; this page lists every filed stub and lets
-// one be added by magnet.
-func (h *Handler) Library(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Write(libraryHTML)
 }
 
 // Health serves the /api/health JSON endpoint.

@@ -11,7 +11,6 @@ import (
 	"log"
 	"net/http"
 	_ "net/http/pprof"
-	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -38,6 +37,7 @@ import (
 	"tiramisu/internal/friends"
 	"tiramisu/internal/geoip"
 	"tiramisu/internal/library"
+	"tiramisu/internal/libraryview"
 	"tiramisu/internal/lockmgr"
 	"tiramisu/internal/mcp"
 	"tiramisu/internal/monitor/clients"
@@ -48,6 +48,7 @@ import (
 	"tiramisu/internal/prowlarr"
 	"tiramisu/internal/ratelimit"
 	"tiramisu/internal/registry"
+	"tiramisu/internal/stallnotice"
 	"tiramisu/internal/streamer"
 	syncercache "tiramisu/internal/syncer/cache"
 	"tiramisu/internal/syncer/engines"
@@ -68,7 +69,7 @@ import (
 )
 
 //go:embed settings.html
-var settingsHTML []byte
+var settingsHTML string
 
 // checkHardwareSupport warns when the CPU sits below the Raspberry Pi 4's effective floor.
 // On amd64 that means AVX2: any x86_64 CPU without it (everything before ~2013, Haswell/
@@ -241,6 +242,9 @@ func Run(version string) {
 	// right after WriteChunk() returns could read stale state, since WriteChunk only enqueues and
 	// returns immediately (see OnWarmupStateChange doc comment in internal/warmup/warmup.go).
 	warmup.OnWarmupStateChange = host.WarmupActive
+	stallNotices = stallnotice.Boot(stallnotice.Options{Enabled: func() bool { return gc().StallNotice },
+		Goodput: host.Streamer.Goodput, GoodputSeq: host.Streamer.GoodputSeq, CopyAny: raCache.CopyAny, Tick: host.Streamer.Tick(), Logf: logger.Printf,
+		Peers: nativeBridge.ActivePeers, UnchokeSettle: nativeBridge.UnchokeSettle, Announce: announceForNotice, Failed: ttffNoticeShown, OnCorrupt: eng.SetOnCorrupt, DropCache: raCache.Drop, Settle: bridge.FetchTimeout()})
 	// Lets the warmup package pull the tail and head windows itself (EnsureTail, HeadGate): a
 	// prefetch nobody waits on; it cannot import the bridge, so the dependency is injected.
 	warmup.Fetch = nativeBridge.PrefetchBlock
@@ -482,7 +486,7 @@ func Run(version string) {
 
 		jsonString := func(v string) string { b, _ := json.Marshal(v); return string(b) }
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintf(w, `{"version":%s, "config_source":%s, "uptime":"%s", "cache_entries":%d, "cache_size_mb":%.2f, "cleanup_hashes":%d, "cleanup_offsets":%d, "cleanup_activities":%d, "locks_total":%d, "master_concurrency_limit":%d, "negative_cache_entries":%d, "fullpack_cache_entries":%d, "streaming_threshold_kb":%d, "config_preload_workers":%d, "max_conns_per_host":%d, "read_ahead_total_bytes":%d, "read_ahead_active_bytes":%d, "read_ahead_stale_bytes":%d, "read_ahead_entries":%d, "read_ahead_budget":%d, "read_ahead_percent":%.2f, "read_ahead_active_percent":%.2f, "read_ahead_stale_percent":%.2f, "natpmp_port":%d, "latest_version":%s, "update_available":%t, "warmup_duration_buckets_lt_2_5_10_15_30_60_120_gte120s":%s, "hedge_trigger_count":%d, "hedge_circuit_open":%t, "fetch_singleflight_dedup":%d, "peer_eject_count":%d, "v304_banned_peers":%d, "ip_blocklist_rejections":%d, "ip_blocklist_ips":%d, "fuse_short_reads":%d, "fuse_short_reads_repaired":%d, "fuse_short_reads_failed":%d, "short_read_stream":%d, "short_read_fetch":%d, "short_read_repaired":%d, "short_read_unfilled":%d, "peer_conns_tcp":%d, "peer_conns_utp":%d, "peer_rated_tcp":%d, "peer_rated_utp":%d, "peer_useful_bps_tcp":%.0f, "peer_useful_bps_utp":%.0f, "peer_eject_count_utp":%d, "peer_churn_count":%d, "peer_churn_count_utp":%d, "deadline_pieces":%d, "audio_namespace_state":%s, "audio_namespace_entries":%d, "gradient2_peers":%d, "gradient2_backing_off":%d, "gradient2_limit_min":%d, "gradient2_limit_max":%d, "shield_active":%t, "shield_last_corruption":%d, "shield_need_s":%d, "github_stars":%d}`,
+		fmt.Fprintf(w, `{"version":%s, "config_source":%s, "uptime":"%s", "cache_entries":%d, "cache_size_mb":%.2f, "cleanup_hashes":%d, "cleanup_offsets":%d, "cleanup_activities":%d, "locks_total":%d, "master_concurrency_limit":%d, "negative_cache_entries":%d, "fullpack_cache_entries":%d, "streaming_threshold_kb":%d, "config_preload_workers":%d, "max_conns_per_host":%d, "read_ahead_total_bytes":%d, "read_ahead_active_bytes":%d, "read_ahead_stale_bytes":%d, "read_ahead_entries":%d, "read_ahead_budget":%d, "read_ahead_percent":%.2f, "read_ahead_active_percent":%.2f, "read_ahead_stale_percent":%.2f, "natpmp_port":%d, "latest_version":%s, "update_available":%t, "warmup_duration_buckets_lt_2_5_10_15_30_60_120_gte120s":%s, "hedge_trigger_count":%d, "hedge_circuit_open":%t, "fetch_singleflight_dedup":%d, "peer_eject_count":%d, "v304_banned_peers":%d, "ip_blocklist_rejections":%d, "ip_blocklist_ips":%d, "fuse_short_reads":%d, "fuse_short_reads_repaired":%d, "fuse_short_reads_failed":%d, "short_read_stream":%d, "short_read_fetch":%d, "short_read_repaired":%d, "short_read_unfilled":%d, "peer_conns_tcp":%d, "peer_conns_utp":%d, "peer_rated_tcp":%d, "peer_rated_utp":%d, "peer_useful_bps_tcp":%.0f, "peer_useful_bps_utp":%.0f, "peer_eject_count_utp":%d, "peer_churn_count":%d, "peer_churn_count_utp":%d, "deadline_pieces":%d, "audio_namespace_state":%s, "audio_namespace_entries":%d, "gradient2_peers":%d, "gradient2_backing_off":%d, "gradient2_limit_min":%d, "gradient2_limit_max":%d, "shield_active":%t, "shield_last_corruption":%d, "shield_need_s":%d, "github_stars":%d, "stall_notices":%d, "stall_notice_ready":%t}`,
 			jsonString(AppVersion),
 			jsonString(gc().ConfigPath),
 			time.Since(startTime),
@@ -508,7 +512,7 @@ func Run(version string) {
 			peerStats.EjectUTP, peerStats.ChurnTotal, peerStats.ChurnUTP, deadlinePieces,
 			jsonString(audioNamespaceState()), audioNamespaceEntries(),
 			g2Stats.Peers, g2Stats.BackingOff, g2Stats.LimitMin, g2Stats.LimitMax,
-			shieldOn, shieldLastCorr, shieldNeed, updater.Stars())
+			shieldOn, shieldLastCorr, shieldNeed, updater.Stars(), stallNotices.Notices(), stallNotices.Ready())
 	})
 
 	// Which blocklist ranges are actually rejecting peers. The aggregate counters say
@@ -577,7 +581,7 @@ func Run(version string) {
 
 	http.HandleFunc("/control", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
-		w.Write(settingsHTML)
+		w.Write([]byte(webui.WithRail(settingsHTML, "control")))
 	})
 
 	var configMu sync.Mutex // one save at a time: each one patches the config the last one stored
@@ -671,84 +675,6 @@ func Run(version string) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(streams)
-	})
-
-	// Title lookup for the library page's add form. The filename a stub gets is
-	// built from the title and year, and the media server identifies the item by
-	// that filename — so a typo here quietly files a torrent as the wrong title.
-	// Resolving against TMDB makes that much harder to get wrong.
-	//
-	// Proxied rather than called from the browser so the API key stays server
-	// side; with no key configured this answers an empty list and the form falls
-	// back to free text.
-	http.HandleFunc("/api/tmdb/search", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "GET" {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		key := gc().TMDBAPIKey
-		query := strings.TrimSpace(r.URL.Query().Get("query"))
-		if key == "" || query == "" {
-			w.Write([]byte(`[]`))
-			return
-		}
-		kind := "movie"
-		if r.URL.Query().Get("type") == "tv" {
-			kind = "tv"
-		}
-		u := fmt.Sprintf("https://api.themoviedb.org/3/search/%s?api_key=%s&query=%s",
-			kind, url.QueryEscape(key), url.QueryEscape(query))
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		defer cancel()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		if err != nil {
-			w.Write([]byte(`[]`))
-			return
-		}
-		resp, err := http.DefaultClient.Do(req)
-		if err != nil {
-			w.Write([]byte(`[]`))
-			return
-		}
-		defer resp.Body.Close()
-		var raw struct {
-			Results []struct {
-				ID           int    `json:"id"`
-				Title        string `json:"title"`
-				Name         string `json:"name"`
-				ReleaseDate  string `json:"release_date"`
-				FirstAirDate string `json:"first_air_date"`
-			} `json:"results"`
-		}
-		if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
-			w.Write([]byte(`[]`))
-			return
-		}
-		type hit struct {
-			TMDB  int    `json:"tmdb"`
-			Title string `json:"title"`
-			Year  string `json:"year"`
-		}
-		hits := []hit{}
-		for _, it := range raw.Results {
-			title, date := it.Title, it.ReleaseDate
-			if title == "" {
-				title, date = it.Name, it.FirstAirDate
-			}
-			if title == "" {
-				continue
-			}
-			year := ""
-			if len(date) >= 4 {
-				year = date[:4]
-			}
-			hits = append(hits, hit{TMDB: it.ID, Title: title, Year: year})
-			if len(hits) == 8 {
-				break
-			}
-		}
-		json.NewEncoder(w).Encode(hits)
 	})
 
 	// The Control Panel's engine settings, same-origin and in-process: the body and answers
@@ -1028,7 +954,6 @@ func Run(version string) {
 			TVSection:    gc().Plex.TVLibraryID,
 			// Read through a func so a key changed in config.json applies to the
 			// missing-episode report without a restart.
-			Catalog:      library.NewTMDBCatalog(func() string { return gc().TMDBAPIKey }),
 			MusicSection: gc().Plex.MusicLibraryID,
 		})
 		libraryRef.Store(libMgr)
@@ -1038,22 +963,15 @@ func Run(version string) {
 		if globalTorrentRemover != nil {
 			globalTorrentRemover.SetRelease(libMgr.ReleaseIfUnused)
 		}
-		libHandler := library.NewHandler(libMgr)
-		http.HandleFunc("/api/library/add", libHandler.Add)
-		http.HandleFunc("/api/library/remove", libHandler.Remove)
-		http.HandleFunc("/api/library/list", libHandler.List)
-		http.HandleFunc("/api/library/inspect", libHandler.Inspect)
-		http.HandleFunc("/api/library/missing", libHandler.Missing)
-		http.HandleFunc("/api/library/diagnostics", libHandler.Diagnostics)
-		http.HandleFunc("/api/library/orphans", libHandler.Orphans)
-		http.HandleFunc("/api/library/release", libHandler.Release)
+		library.NewHandler(libMgr).Mount(http.DefaultServeMux)
+		lv := libraryview.Register(http.DefaultServeMux, libraryview.Deps{Cache: stateDB, LocalChange: libMgr.LocalChange, Library: libMgr, DB: stateDB, Logf: logger.Printf, MediaServer: func() (string, string) { return gc().MediaServerType, gc().Plex.URL }, TMDBKey: func() string { return gc().TMDBAPIKey }, PosterDir: filepath.Join(GetStateDir(), "posters"), Remove: libMgr.Remove, TV: func() any { return sched.Job("tv") }, TVHeld: func() string { return sched.Held("tv") }, BlacklistHash: func(h string) error { return globalTorrentRemover.BlacklistHash(h) }})
 		mcp.Register(http.DefaultServeMux, mcp.Deps{
 			Library:  libMgr,
 			Config:   gc,
 			StateDir: GetStateDir,
-			Version:  AppVersion,
-			Logger:   logger,
-
+			Version:  AppVersion, Cache: stateDB,
+			Logger:        logger,
+			Series:        lv,
 			InternalToken: authSvc.InternalToken(),
 			SignInOn:      authSvc.Enabled,
 		})
@@ -1088,7 +1006,6 @@ func Run(version string) {
 	})
 	dashHandler := dashboard.New(monCollector, logsDir)
 	http.HandleFunc("/dashboard", dashHandler.Dashboard)
-	http.HandleFunc("/library", dashHandler.Library)
 	http.HandleFunc("/api/health", dashHandler.Health)
 	http.HandleFunc("/api/torrents", dashHandler.Torrents)
 	http.HandleFunc("/api/speed-history", dashHandler.SpeedHistory)

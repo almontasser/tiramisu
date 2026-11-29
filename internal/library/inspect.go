@@ -110,7 +110,7 @@ func (m *Manager) Inspect(ctx context.Context, req InspectRequest) (*InspectResp
 		return nil, errf(http.StatusRequestTimeout, "request cancelled: %v", err)
 	}
 	// Optional, unlike upstream: the engine names an untitled torrent from its
-	// metadata, and the library browser inspects before it knows a title.
+	// metadata, and a caller may inspect before it knows a title.
 	title := strings.TrimSpace(req.Title)
 	// Identity resolution mirrors validate(): a magnet's own info hash wins, so
 	// cleanup later removes the torrent the engine was actually asked to add.

@@ -22,6 +22,8 @@ type realBackend struct {
 	config func() *config.Config
 	brainz *musicimport.MusicBrainz // one client: MusicBrainz is rate limited
 	token  string                   // engine-internal token for the loopback Library API
+
+	mb mbCache // MusicBrainz answers, a day each: it often answers 503
 }
 
 func (b *realBackend) tmdb() *tmdb.Client { return tmdb.NewClient(b.config().TMDBAPIKey) }
@@ -85,6 +87,8 @@ type Title struct {
 	IMDB         string `json:"imdb,omitempty"`
 	TMDBID       int    `json:"tmdb_id"`
 	FirstAirDate string `json:"first_air_date,omitempty"`
+	Poster       string `json:"poster,omitempty"` // TMDB poster path, for image.tmdb.org
+	Overview     string `json:"overview,omitempty"`
 }
 
 type ResolveOutput struct {
@@ -106,7 +110,7 @@ func yearOf(date string) int {
 func (s *server) registerSearch(srv *sdk.Server) {
 	sdk.AddTool(srv, &sdk.Tool{
 		Name:        "resolve_title",
-		Description: "Find a movie or show on TMDB and return its IMDb id (and TMDB id and first-air date for shows). The first step before search_releases.",
+		Description: "Find a movie or show on TMDB and return its IMDb id (and TMDB id and first-air date for shows), poster path and plot summary. The first step before search_releases.",
 	}, s.resolveTitle)
 	sdk.AddTool(srv, &sdk.Tool{
 		Name:        "search_releases",
@@ -139,7 +143,7 @@ func (s *server) resolveTitle(ctx context.Context, _ *sdk.CallToolRequest, in Re
 	case "movie":
 		movies, err := s.deps.Backend.SearchMovies(ctx, in.Query, year)
 		if err != nil {
-			return errResult(fmt.Errorf("tmdb search: %w", err)), out, nil
+			return errResult(upstreamError{fmt.Errorf("tmdb search: %w", err)}), out, nil
 		}
 		for i, m := range movies {
 			if i == maxResolve {
@@ -149,12 +153,12 @@ func (s *server) resolveTitle(ctx context.Context, _ *sdk.CallToolRequest, in Re
 			if err != nil {
 				out.Warnings = append(out.Warnings, fmt.Sprintf("IMDb id of %s unavailable: %v", m.Title, err))
 			}
-			out.Results = append(out.Results, Title{Title: m.Title, Year: yearOf(m.ReleaseDate), IMDB: imdb, TMDBID: m.ID})
+			out.Results = append(out.Results, Title{Title: m.Title, Year: yearOf(m.ReleaseDate), IMDB: imdb, TMDBID: m.ID, Poster: m.PosterPath, Overview: m.Overview})
 		}
 	case "tv":
 		shows, err := s.deps.Backend.SearchTV(ctx, in.Query, year)
 		if err != nil {
-			return errResult(fmt.Errorf("tmdb search: %w", err)), out, nil
+			return errResult(upstreamError{fmt.Errorf("tmdb search: %w", err)}), out, nil
 		}
 		for i, sh := range shows {
 			if i == maxResolve {
@@ -164,7 +168,7 @@ func (s *server) resolveTitle(ctx context.Context, _ *sdk.CallToolRequest, in Re
 			if err != nil {
 				out.Warnings = append(out.Warnings, fmt.Sprintf("IMDb id of %s unavailable: %v", sh.Name, err))
 			}
-			out.Results = append(out.Results, Title{Title: sh.Name, Year: yearOf(sh.FirstAirDate), IMDB: imdb, TMDBID: sh.ID, FirstAirDate: sh.FirstAirDate})
+			out.Results = append(out.Results, Title{Title: sh.Name, Year: yearOf(sh.FirstAirDate), IMDB: imdb, TMDBID: sh.ID, FirstAirDate: sh.FirstAirDate, Poster: sh.PosterPath, Overview: sh.Overview})
 		}
 	default:
 		return errResult(fmt.Errorf("type must be movie or tv, got %q", in.Type)), out, nil
@@ -203,6 +207,8 @@ type SearchView struct {
 	Candidates       []engines.Candidate             `json:"candidates"`
 	Complete         bool                            `json:"complete"`
 	HadRaw           bool                            `json:"had_raw"`
+	Raw              int                             `json:"raw,omitempty"`    // movies: releases found before the gates
+	RawBy            map[string]int                  `json:"raw_by,omitempty"` // movies: what each source returned
 	Seasons          map[string]engines.SeasonStatus `json:"seasons,omitempty"`
 	Show             string                          `json:"show,omitempty"`
 	OverridesApplied map[string]any                  `json:"overrides_applied,omitempty"`
@@ -296,7 +302,7 @@ func (s *server) getJob(ctx context.Context, _ *sdk.CallToolRequest, in JobInput
 	case *searchJob:
 		view := &SearchView{
 			Type: r.Type, Candidates: r.Result.Candidates, Complete: r.Result.Complete,
-			HadRaw: r.Result.HadRaw, Show: r.Result.ShowName, OverridesApplied: r.Applied,
+			HadRaw: r.Result.HadRaw, Raw: r.Result.Raw, RawBy: r.Result.RawBy, Show: r.Result.ShowName, OverridesApplied: r.Applied,
 		}
 		if len(r.Result.Seasons) > 0 {
 			view.Seasons = map[string]engines.SeasonStatus{}

@@ -2,17 +2,23 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"tiramisu/internal/musicimport"
 	"tiramisu/internal/prowlarr"
 )
+
+// maxAlbumQuery caps a free-text album search: room for an artist's discography.
+const maxAlbumQuery = 40
 
 // musicCandidates is how many lossless releases a search offers per album.
 const musicCandidates = 5
@@ -26,7 +32,82 @@ func (b *realBackend) musicLibrary() *musicimport.Tiramisu {
 	return musicimport.NewTiramisu(fmt.Sprintf("http://127.0.0.1:%d", b.config().MetricsPort)).WithToken(b.token)
 }
 
+// Store keeps upstream answers across restarts (tiramisu.db); nil keeps them in memory only.
+type Store interface {
+	CacheGet(key string, maxAge time.Duration) ([]byte, bool)
+	CachePut(key string, value []byte)
+}
+
+// mbCache keeps MusicBrainz answers for discTTL, in memory and in the store: one request a
+// second for the whole process makes every repeated lookup a wait. Errors are never kept.
+type mbCache struct {
+	store Store
+	mu    sync.Mutex
+	m     map[string]mbEntry
+}
+
+type mbEntry struct {
+	at time.Time
+	v  any
+}
+
+// cacheGet answers from memory, then from the store (a restart empties memory).
+func cacheGet[T any](c *mbCache, key string) (T, bool) {
+	c.mu.Lock()
+	e, ok := c.m[key]
+	c.mu.Unlock()
+	if ok && time.Since(e.at) < discTTL {
+		if v, ok := e.v.(T); ok {
+			return v, true
+		}
+	}
+	var v T
+	if c.store == nil {
+		return v, false
+	}
+	data, ok := c.store.CacheGet("mb:"+key, discTTL)
+	if !ok || json.Unmarshal(data, &v) != nil {
+		return v, false
+	}
+	return v, true
+}
+
+func (c *mbCache) put(key string, v any) {
+	c.mu.Lock()
+	if c.m == nil || len(c.m) > 1000 {
+		c.m = map[string]mbEntry{}
+	}
+	c.m[key] = mbEntry{at: time.Now(), v: v}
+	c.mu.Unlock()
+	if c.store != nil {
+		if data, err := json.Marshal(v); err == nil {
+			c.store.CachePut("mb:"+key, data)
+		}
+	}
+}
+
+func mbKey(parts ...string) string {
+	for i, p := range parts {
+		parts[i] = strings.ToLower(strings.TrimSpace(p))
+	}
+	return strings.Join(parts, "\x00")
+}
+
 func (b *realBackend) ArtistAlbums(ctx context.Context, artist string) ([]musicimport.ArtistReleaseGroup, error) {
+	types := b.config().MusicDiscovery.AlbumTypes
+	key := mbKey("artist-albums", artist, strings.Join(types, ","))
+	if v, ok := cacheGet[[]musicimport.ArtistReleaseGroup](&b.mb, key); ok {
+		return v, nil
+	}
+	groups, err := b.artistAlbums(ctx, artist, types)
+	if err != nil {
+		return nil, err
+	}
+	b.mb.put(key, groups)
+	return groups, nil
+}
+
+func (b *realBackend) artistAlbums(ctx context.Context, artist string, types []string) ([]musicimport.ArtistReleaseGroup, error) {
 	id, ok, err := b.brainz.SearchArtist(ctx, artist)
 	if err != nil {
 		return nil, fmt.Errorf("musicbrainz artist search: %w", err)
@@ -34,15 +115,36 @@ func (b *realBackend) ArtistAlbums(ctx context.Context, artist string) ([]musici
 	if !ok {
 		return nil, fmt.Errorf("no MusicBrainz artist named %q", artist)
 	}
-	return b.brainz.ArtistAlbums(ctx, id, b.config().MusicDiscovery.AlbumTypes)
+	return b.brainz.ArtistAlbums(ctx, id, types)
+}
+
+type foundGroup struct {
+	G  musicimport.ReleaseGroup `json:"g"`
+	OK bool                     `json:"ok"`
 }
 
 func (b *realBackend) FindAlbum(ctx context.Context, artist, album string) (musicimport.ReleaseGroup, bool, error) {
-	return b.brainz.SearchReleaseGroup(ctx, artist, album)
+	key := mbKey("find", artist, album)
+	if f, ok := cacheGet[foundGroup](&b.mb, key); ok {
+		return f.G, f.OK, nil
+	}
+	g, ok, err := b.brainz.SearchReleaseGroup(ctx, artist, album)
+	if err == nil {
+		b.mb.put(key, foundGroup{G: g, OK: ok})
+	}
+	return g, ok, err
 }
 
 func (b *realBackend) AlbumByID(ctx context.Context, rgID string) (musicimport.ReleaseGroup, bool, error) {
-	return b.brainz.ReleaseGroupByID(ctx, rgID)
+	key := mbKey("rg", rgID)
+	if f, ok := cacheGet[foundGroup](&b.mb, key); ok {
+		return f.G, f.OK, nil
+	}
+	g, ok, err := b.brainz.ReleaseGroupByID(ctx, rgID)
+	if err == nil {
+		b.mb.put(key, foundGroup{G: g, OK: ok})
+	}
+	return g, ok, err
 }
 
 func (b *realBackend) CommittedMusic(ctx context.Context) (musicimport.CommittedSet, error) {
@@ -59,6 +161,74 @@ func (b *realBackend) SearchAlbum(ctx context.Context, artist, album string) ([]
 		d.MinSeeders, int64(d.MaxSizeGB*float64(1<<30)), musicCandidates, b.musicLogf()), nil
 }
 
+// SearchAlbums puts first the discography of the artist the text names, newest first, then the
+// albums whose title or artist holds every word. A discography MusicBrainz could not give is
+// said in the warning, not hidden behind the title matches.
+func (b *realBackend) SearchAlbums(ctx context.Context, text string) ([]musicimport.ArtistReleaseGroup, string, error) {
+	out, warning := b.discography(ctx, text)
+	var more []musicimport.ArtistReleaseGroup
+	key := mbKey("search", text)
+	v, cached := cacheGet[[]musicimport.ArtistReleaseGroup](&b.mb, key)
+	var err error
+	if cached {
+		more = v
+	} else if more, err = b.brainz.SearchAlbums(ctx, text, 25); err == nil {
+		b.mb.put(key, more)
+	}
+	if err != nil {
+		if len(out) > 0 {
+			return out, "", nil // the discography is the answer that matters
+		}
+		return nil, "", err
+	}
+	out = append([]musicimport.ArtistReleaseGroup(nil), out...) // the discography is the cache's: never append to it
+	seen := make(map[string]bool, len(out))
+	for _, g := range out {
+		seen[g.ID] = true
+	}
+	for _, g := range more {
+		if !seen[g.ID] {
+			out = append(out, g)
+		}
+	}
+	return out, warning, nil
+}
+
+const discTTL = 24 * time.Hour
+
+// discography returns the discography of the artist text names, from a day's cache when it can.
+func (b *realBackend) discography(ctx context.Context, text string) ([]musicimport.ArtistReleaseGroup, string) {
+	key := mbKey("discography", text, strings.Join(b.config().MusicDiscovery.AlbumTypes, ","))
+	if groups, ok := cacheGet[[]musicimport.ArtistReleaseGroup](&b.mb, key); ok {
+		return groups, ""
+	}
+	busy := "MusicBrainz is busy: the discography of " + strings.TrimSpace(text) + " could not be read, only the title matches are shown. Try again in a moment."
+	id, ok, err := b.brainz.ArtistNamed(ctx, text)
+	if err != nil {
+		musicLog.Printf("artist lookup %q: %v", text, err)
+		return nil, busy
+	}
+	var groups []musicimport.ArtistReleaseGroup
+	if ok {
+		if groups, err = b.brainz.ArtistAlbumsPage(ctx, id, b.config().MusicDiscovery.AlbumTypes, 100); err != nil {
+			musicLog.Printf("discography of %q: %v", text, err)
+			return nil, busy
+		}
+		sort.SliceStable(groups, func(i, j int) bool { return groups[i].FirstReleaseDate > groups[j].FirstReleaseDate })
+	}
+	b.mb.put(key, groups)
+	return groups, ""
+}
+
+func studioOrSoundtrack(secondary []string) bool {
+	for _, t := range secondary {
+		if !strings.EqualFold(t, "Soundtrack") {
+			return false
+		}
+	}
+	return true
+}
+
 func (b *realBackend) AddAlbum(ctx context.Context, artist, album, rgID string, cand musicimport.Candidate) (musicimport.AddResult, error) {
 	c := b.config()
 	if !c.Prowlarr.Enabled {
@@ -69,8 +239,9 @@ func (b *realBackend) AddAlbum(ctx context.Context, artist, album, rgID string, 
 }
 
 type AlbumInput struct {
-	Artist string `json:"artist"`
+	Artist string `json:"artist,omitempty" jsonschema:"required unless query is given"`
 	Album  string `json:"album,omitempty" jsonschema:"omit to list the artist's discography"`
+	Query  string `json:"query,omitempty" jsonschema:"free text matched against album titles and artists, instead of artist/album"`
 }
 
 type Album struct {
@@ -130,7 +301,7 @@ type AddAlbumInput struct {
 func (s *server) registerMusic(srv *sdk.Server) {
 	sdk.AddTool(srv, &sdk.Tool{
 		Name:        "resolve_album",
-		Description: "MusicBrainz identity of an album, or with no album the artist's discography (album types from music_discovery, no live or compilation). present=true means it is already in the library.",
+		Description: "MusicBrainz identity of an album, or with no album the artist's discography (album types from music_discovery, no live or compilation), or with query a free-text search: the discography of the artist it names first, then albums whose title or artist holds every word. present=true means it is already in the library.",
 	}, s.resolveAlbum)
 	sdk.AddTool(srv, &sdk.Tool{
 		Name:        "search_album",
@@ -144,10 +315,30 @@ func (s *server) registerMusic(srv *sdk.Server) {
 
 func (s *server) resolveAlbum(ctx context.Context, _ *sdk.CallToolRequest, in AlbumInput) (*sdk.CallToolResult, AlbumsOutput, error) {
 	out := AlbumsOutput{Albums: []Album{}}
-	if strings.TrimSpace(in.Artist) == "" {
-		return errResult(fmt.Errorf("artist is required")), out, nil
-	}
-	if strings.TrimSpace(in.Album) != "" {
+	switch {
+	case strings.TrimSpace(in.Query) != "":
+		groups, warning, err := s.deps.Backend.SearchAlbums(ctx, in.Query)
+		if err != nil {
+			return errResult(upstreamError{fmt.Errorf("musicbrainz: %w", err)}), out, nil
+		}
+		out.Warning = warning
+		// Studio albums and soundtracks; live, compilations and remixes stay out, as in the discography.
+		for _, g := range groups {
+			if len(out.Albums) == maxAlbumQuery {
+				break
+			}
+			if !studioOrSoundtrack(g.SecondaryTypes) {
+				continue
+			}
+			typ := g.PrimaryType
+			if len(g.SecondaryTypes) > 0 {
+				typ = g.SecondaryTypes[0]
+			}
+			out.Albums = append(out.Albums, Album{RGID: g.ID, Title: g.Title, Artist: g.Artist, Year: yearOf(g.FirstReleaseDate), Type: typ})
+		}
+	case strings.TrimSpace(in.Artist) == "":
+		return errResult(fmt.Errorf("artist or query is required")), out, nil
+	case strings.TrimSpace(in.Album) != "":
 		g, ok, err := s.deps.Backend.FindAlbum(ctx, in.Artist, in.Album)
 		if err != nil {
 			return errResult(fmt.Errorf("musicbrainz: %w", err)), out, nil
@@ -155,7 +346,7 @@ func (s *server) resolveAlbum(ctx context.Context, _ *sdk.CallToolRequest, in Al
 		if ok {
 			out.Albums = append(out.Albums, Album{RGID: g.ID, Title: g.Title, Artist: g.Artist})
 		}
-	} else {
+	default:
 		groups, err := s.deps.Backend.ArtistAlbums(ctx, in.Artist)
 		if err != nil {
 			return errResult(err), out, nil
@@ -170,7 +361,7 @@ func (s *server) resolveAlbum(ctx context.Context, _ *sdk.CallToolRequest, in Al
 	}
 	committed, err := s.deps.Backend.CommittedMusic(ctx)
 	if err != nil {
-		out.Warning = "the library could not be read: present=false means unknown, not missing (" + err.Error() + ")"
+		out.Warning = strings.TrimSpace(out.Warning + " the library could not be read: present=false means unknown, not missing (" + err.Error() + ")")
 		return nil, out, nil
 	}
 	for i := range out.Albums {

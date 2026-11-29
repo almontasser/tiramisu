@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -77,6 +79,16 @@ type TVGoEngine struct {
 
 	blacklist     BlacklistData
 	blacklistFile string
+
+	// runMu serializes Run and Focus; focusQueue holds the requests that found it taken.
+	// seriesMu, taken inside it, serializes them across the TV and anime engines.
+	runMu      sync.Mutex
+	focusMu    sync.Mutex
+	focusQueue []FocusRequest
+	focusHook  func(context.Context, FocusRequest) // tests only
+	// showMinutes is the episode runtime of the show processShow is on, 0 when unknown.
+	showMinutes int
+	runWaiting  atomic.Bool // a scheduled Run waits for the engine
 
 	invalidatePath func(string)
 
@@ -159,8 +171,11 @@ type TVEngineConfig struct {
 
 // TV thresholds
 const (
-	tvMinEpisodeSize = 1073741824  // 1GB
-	tvMaxEpisodeSize = 32212254720 // 30GB
+	tvMinEpisodeSize = 1073741824 // 1GB, and the floor when TMDB gives no episode runtime
+	// tvMinEpisodePerMinute and tvMinEpisodeFloor lower it for short shows (see minEpisodeSize).
+	tvMinEpisodePerMinute = 20 << 20
+	tvMinEpisodeFloor     = 400 << 20
+	tvMaxEpisodeSize      = 32212254720 // 30GB
 	// tvShowMatchEnforce turns the contents check from reporting into rejecting.
 	// Enabled 2026-08-21 after a full 100-show run: 19 torrents inspected, zero
 	// false rejects. A torrent that reaches here has already been downloaded, so
@@ -374,6 +389,14 @@ func (e *TVGoEngine) removeStubFile(path string) {
 	}
 }
 
+// reloadBlacklist re-reads the file, keeping the list in memory when the file cannot be read or
+// parsed: a transient error must not readmit every blacklisted release for a run.
+func (e *TVGoEngine) reloadBlacklist() {
+	if bl, ok := readBlacklist(e.blacklistFile, e.logger); ok {
+		e.blacklist = bl
+	}
+}
+
 func (e *TVGoEngine) loadBlacklist() BlacklistData {
 	data, err := os.ReadFile(e.blacklistFile)
 	if err != nil {
@@ -418,7 +441,38 @@ func (e *TVGoEngine) isHashBlacklisted(hash string) bool {
 func (e *TVGoEngine) Name() string { return "tv" }
 
 func (e *TVGoEngine) Run(ctx context.Context) error {
+	// One run at a time. A Library search in progress is waited for, but a stop request is
+	// still honoured; requests queued meanwhile run on the way out, on their own deadline.
+	// runWaiting makes the focus drainer hand the engine over instead of taking the next request.
+	e.runWaiting.Store(true)
+	for !e.runMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			e.runWaiting.Store(false)
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	e.runWaiting.Store(false)
+	defer func() {
+		// A stopped run leaves the queue to a drainer of its own: the job ends now.
+		if ctx.Err() == nil {
+			e.drainFocus()
+		}
+		e.runMu.Unlock()
+		e.kickFocus() // a request that arrived between the drain and the unlock
+	}()
+	for !seriesMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	defer seriesMu.Unlock() // before the drain above, which takes it per request
 	e.logger.Printf("Starting TV sync...")
+	// Re-read every run: entries added since the start (unlink, Library API) count.
+	e.reloadBlacklist()
 	// B1.1: reset per-run state so repeated scheduler invocations start clean.
 	// processedThisRun and stats are long-lived struct fields, not local vars.
 	e.processedThisRun = make(map[string]bool)
@@ -463,6 +517,12 @@ func (e *TVGoEngine) Run(ctx context.Context) error {
 		e.logger.Printf("[%d/%d] %s", i+1, len(shows), show.Name)
 		e.processShow(ctx, show)
 	}
+
+	handled := make(map[int]bool, len(shows))
+	for _, s := range shows {
+		handled[s.ID] = true
+	}
+	e.followLibraryShows(ctx, handled)
 
 	// After the loop: a pack that died on an old season is outside the discovery
 	// window, so this is the only pass that reaches it. Before the cleanup, which
@@ -846,6 +906,7 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 	if err != nil {
 		return nil
 	}
+	e.showMinutes = details.RuntimeMinutes()
 	e.logger.Printf("  TMDB lookups: %v", time.Since(t0).Round(time.Millisecond))
 
 	// Age check: skip shows with no recent activity (mirrors Python _is_show_recent).
@@ -997,9 +1058,14 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 			continue
 		}
 
-		count := e.processSingle(ctx, showName, imdbID, e.showDir(show), stream, show.FirstAirDate, knownTitles)
+		count, tried := e.processSingle(ctx, showName, imdbID, e.showDir(show), stream, show.FirstAirDate, knownTitles)
 		created += count
-		singlesProcessed++
+		// Only a release that reached the swarm counts: one skipped because its episode is
+		// already on disk costs nothing, and counting it let the episodes on disk use up the
+		// limit before any missing one was tried.
+		if tried {
+			singlesProcessed++
+		}
 	}
 
 	// A season whose only releases gave no hash was not searched to the end: the reaper
@@ -1574,7 +1640,7 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB, ta
 	var videoFiles []FileStat
 	for _, f := range info.FileStats {
 		if e.isVideoFile(f.Path) {
-			if f.Length >= tvMinEpisodeSize && f.Length <= tvMaxEpisodeSize {
+			if f.Length >= e.minEpisodeSize(stream.Title) && f.Length <= tvMaxEpisodeSize && !isSample(f.Path) {
 				videoFiles = append(videoFiles, f)
 			}
 		}
@@ -1648,11 +1714,12 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB, ta
 	return created
 }
 
-func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targetDir string, stream TVStream, firstAirDate string, knownTitles []string) int {
+// processSingle returns the episodes it created and whether it reached the swarm for this release.
+func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targetDir string, stream TVStream, firstAirDate string, knownTitles []string) (int, bool) {
 	title := stream.Title
 	m := reTVEpNum.FindStringSubmatch(title)
 	if len(m) < 3 {
-		return 0
+		return 0, false
 	}
 	episode, _ := strconv.Atoi(m[2])
 	season := stream.Season
@@ -1660,7 +1727,7 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 	key := e.episodeKey(showName, firstAirDate, season, episode)
 
 	if e.processedThisRun[key] {
-		return 0
+		return 0, false
 	}
 
 	if existing, ok := e.registry[key]; ok && !e.isDeadEpisode(key) {
@@ -1668,34 +1735,34 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 			e.stats.EpisodesSkipped++
 			e.processedThisRun[key] = true
 			e.logger.Printf("  Skip S%02dE%02d: score %d <= existing %d (threshold %.0f)", season, episode, stream.QualityScore, existing.QualityScore, float64(existing.QualityScore)*tvUpgradeThreshold)
-			return 0
+			return 0, false
 		}
 	}
 
 	magnet, ok := e.pickedMagnet(ctx, stream, title)
 	if !ok {
-		return 0
+		return 0, true
 	}
 	hash, err := e.gostorm.AddTorrent(ctx, magnet, title)
 	if err != nil || hash == "" {
-		return 0
+		return 0, true
 	}
 
 	info, err := e.gostorm.GetTorrentInfo(ctx, hash, 45)
 	if err != nil {
 		_, _ = e.dropTorrent(ctx, hash)
-		return 0
+		return 0, true
 	}
 
-	bestFile, last := singleEpisodeFile(info.FileStats, season, episode, e.isVideoFile)
+	bestFile, last := singleEpisodeFile(info.FileStats, season, episode, e.minEpisodeSize(title), e.isVideoFile)
 	if bestFile == nil {
 		_, _ = e.dropTorrent(ctx, hash)
-		return 0
+		return 0, true
 	}
 
 	if !e.contentsBelongToShow([]FileStat{*bestFile}, knownTitles, showName, title) {
 		_, _ = e.dropTorrent(ctx, hash)
-		return 0
+		return 0, true
 	}
 
 	seasonDir := filepath.Join(library.ShowDir(targetDir, showName, firstAirDate), fmt.Sprintf("Season.%02d", season))
@@ -1704,7 +1771,7 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 	streamURL := fmt.Sprintf("%s/stream?link=%s&index=%d&play", e.gostorm.baseURL, hash, bestFile.ID)
 
 	if e.servedElsewhere(key, epPath, streamURL) {
-		return 0
+		return 0, true
 	}
 	if e.createMKV(epPath, streamURL, bestFile.Length, magnet) {
 		existing, ok := e.registry[key]
@@ -1715,11 +1782,11 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 		}
 		e.processedThisRun[key] = true
 		e.logger.Printf("Created: %s", epFilename)
-		return 1
+		return 1, true
 	}
 	// No stub came of it: the torrent goes unless something else cites it.
 	_, _ = e.dropTorrent(ctx, hash)
-	return 0
+	return 0, true
 }
 
 // singleEpisodeFile picks the file of one episode in a release Torrentio returned
@@ -1728,12 +1795,12 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 // to 8" is S05E02, which became S01E01 and S01E02. A file named for the episode
 // wins; a file named for another episode never does; and among files that name
 // no episode, only a lone one is taken.
-func singleEpisodeFile(files []FileStat, season, episode int, isVideo func(string) bool) (*FileStat, int) {
+func singleEpisodeFile(files []FileStat, season, episode int, minSize int64, isVideo func(string) bool) (*FileStat, int) {
 	var named, unnamed *FileStat
 	last, unnamedCount := episode, 0
 	for i := range files {
 		f := &files[i]
-		if !isVideo(f.Path) || f.Length < tvMinEpisodeSize || library.IsExtrasPath(f.Path) {
+		if !isVideo(f.Path) || f.Length < minSize || library.IsExtrasPath(f.Path) || isSample(f.Path) {
 			continue
 		}
 		s, first, l := library.ParseEpisodeRange(filepath.Base(f.Path))
@@ -2014,6 +2081,53 @@ func (e *TVGoEngine) cleanupOrphanedTorrents(ctx context.Context) int {
 		e.logger.Printf("Removed %d orphaned torrents", removed)
 	}
 	return removed
+}
+
+// minEpisodeSize is the smallest file taken as an episode: 1 GiB, lowered for short shows to
+// 20 MiB a minute of TMDB runtime but never under 400 MiB. Measured on the library (28 Nov 2026):
+// median 57 MiB/min, 5% of the episodes under 20. So long shows keep the 1 GiB floor and a
+// half-hour one takes ~560 MiB, which still keeps out the 11-16 MiB/min packs that replaced
+// larger singles when the floor was lower.
+func (e *TVGoEngine) minEpisodeSize(string) int64 {
+	if e.showMinutes <= 0 {
+		return tvMinEpisodeSize
+	}
+	floor := int64(e.showMinutes) * tvMinEpisodePerMinute
+	if floor < tvMinEpisodeFloor {
+		floor = tvMinEpisodeFloor
+	}
+	if floor > tvMinEpisodeSize {
+		floor = tvMinEpisodeSize
+	}
+	return floor
+}
+
+var (
+	reTVEpTag     = regexp.MustCompile(`(?i)s\d{1,2}e\d{1,3}`)
+	reTVSample    = regexp.MustCompile(`(?i)(^|[\W_])sample([\W_]|$)`)
+	reTVExtra     = regexp.MustCompile(`(?i)^(extras?|featurettes?|bonus|specials? features?|behind[ ._-]the[ ._-]scenes|deleted[ ._-]scenes|interviews?|trailers?|samples?)$`)
+	reTVExtraName = regexp.MustCompile(`(?i)[ ._-](featurette|behind[ ._-]the[ ._-]scenes|deleted[ ._-]scenes|bloopers|making[ ._-]of|trailer|interview)([ ._-]|$)`)
+)
+
+// isSample reports a file that is not an episode: a sample clip (by its own name, not the
+// show's or the folder's), or an extra filed in a folder like Extras/ or Featurettes/ or named
+// like one. The by-the-minute floor no longer keeps those out by size.
+func isSample(path string) bool {
+	parts := strings.Split(filepath.ToSlash(path), "/")
+	base := strings.TrimSuffix(parts[len(parts)-1], filepath.Ext(parts[len(parts)-1]))
+	// Past the episode tag: a show called "Free Sample" is not a sample.
+	if loc := reTVEpTag.FindStringIndex(base); loc != nil {
+		base = base[loc[1]:]
+	}
+	if reTVSample.MatchString(base) || reTVExtraName.MatchString(base) {
+		return true
+	}
+	for _, dir := range parts[:len(parts)-1] {
+		if reTVExtra.MatchString(dir) {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *TVGoEngine) isVideoFile(path string) bool {

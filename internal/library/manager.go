@@ -51,9 +51,6 @@ type Config struct {
 	GoStormURL string
 	GoStorm    GoStorm
 	Registry   EpisodeRegistry
-	// Catalog answers how many episodes of each show have aired, for the
-	// missing-episode report. Nil turns the report off.
-	Catalog ShowCatalog
 	// ReadRange reads a torrent file in-process (cue splitting): the bridge's ReadRange.
 	ReadRange func(ctx context.Context, hash string, index int, off int64, p []byte) (int, error)
 	// InvalidatePath, when set, drops the FUSE layer's cached state for a removed stub.
