@@ -202,6 +202,14 @@ func (s *Server) Stat(ctx context.Context, id string) (bool, error) {
 	return have, err
 }
 
+type meterKey struct{}
+
+// WithMeter has the servers report, within ctx, the article bytes each one serves: the
+// dashboard draws a release's servers as its peers.
+func WithMeter(ctx context.Context, count func(server string, n int)) context.Context {
+	return context.WithValue(ctx, meterKey{}, count)
+}
+
 // Part fetches and decodes an article from the first server that has it whole: a server that
 // lacks it or sends a part that fails its checks makes way for the next one.
 func (ss Servers) Part(ctx context.Context, id string) (Part, error) {
@@ -211,6 +219,9 @@ func (ss Servers) Part(ctx context.Context, id string) (Part, error) {
 		if ferr == nil {
 			var p Part
 			if p, ferr = decodeYEnc(body); ferr == nil {
+				if count, ok := ctx.Value(meterKey{}).(func(string, int)); ok {
+					count(s.Addr, len(body))
+				}
 				return p, nil
 			}
 		}

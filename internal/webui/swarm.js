@@ -437,8 +437,9 @@
         if (p.kbps != null) {
           const hit = el('circle', { cx: pp[0], cy: pp[1], r: 9, class: 'sw-peer-hit', 'data-peer': t.hash + ':' + p.key }, nodeLayer);
           hoverable(hit, () => details({
-            title: countryName(p.cc) || 'Peer',
-            sub: p.org ? p.org + (p.asn ? ` · AS${p.asn}` : '') : '',
+            // A Usenet or Easynews source has no country: its name titles the card.
+            title: countryName(p.cc) || p.org || 'Peer',
+            sub: p.cc && p.org ? p.org + (p.asn ? ` · AS${p.asn}` : '') : '',
           }, [
             ['Download', mbps(p.lk / 1024)],
             ['Upload', p.lu > 0 ? mbps(p.lu / 1024) : '—'],

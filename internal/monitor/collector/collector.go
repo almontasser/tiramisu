@@ -22,6 +22,7 @@ import (
 
 	"tiramisu/internal/catalog"
 	"tiramisu/internal/catalog/mediaserver"
+	"tiramisu/internal/easynews"
 	"tiramisu/internal/engine"
 	"tiramisu/internal/library"
 	"tiramisu/internal/monitor/logtail"
@@ -487,7 +488,26 @@ func (c *Collector) fetchTorrents() []TorrentInfo {
 			HalfOpenPeers: st.HalfOpenPeers, PendingPeers: st.PendingPeers, TorrentSize: st.TorrentSize,
 			BytesRead: st.BytesRead, IsPriority: st.IsPriority, CacheFilled: st.PreloadedBytes, CacheCapacity: st.CacheCapacity, StatString: st.StatString, PeerRates: st.PeerRates})
 	}
-	return torrentInfos(raw)
+	return torrentInfos(append(raw, easynewsTorrents()...))
+}
+
+// easynewsTorrents are the Easynews posts and Usenet sets being read, as torrents whose peers
+// are their sources: the NNTP servers, or Easynews' download servers.
+func easynewsTorrents() []rawTorrent {
+	var out []rawTorrent
+	for _, a := range easynews.Active.Activity() {
+		var peers []PeerRate
+		for _, src := range a.Sources {
+			org := src.Host + " · Usenet"
+			if src.Kind == "https" {
+				org = "Easynews · HTTPS"
+			}
+			peers = append(peers, PeerRate{ID: src.Host, KBps: src.BytesPerSec / 1024, Seed: true, Org: org})
+		}
+		out = append(out, rawTorrent{Hash: a.ID, Title: a.Title, DownloadSpeed: a.BytesPerSec, ActivePeers: len(peers),
+			ConnectedSeeders: len(peers), TorrentSize: a.Size, BytesRead: a.BytesRead, PeerRates: peers})
+	}
+	return out
 }
 
 func torrentInfos(raw []rawTorrent) []TorrentInfo {

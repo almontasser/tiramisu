@@ -27,6 +27,8 @@ type Service struct {
 	kept map[string]Item // id -> item, persisted: what stubs point at
 	seen map[string]Item // id -> item, hits of recent searches an add may name
 	rels map[string]*usenet.Release
+
+	meter meter
 }
 
 // cacheBytes is how much decoded article data the sets share in RAM.
@@ -291,6 +293,8 @@ func (s *Service) Serve(id string) func(ctx context.Context, off, length int64, 
 	if !ok {
 		return nil
 	}
+	// Each read gets its own writers: the pump and a read-ahead fill often read one release at once.
+	served := func(w io.Writer) io.Writer { return countingWriter{w: w, count: func(n int) { s.meter.served(id, n) }} }
 	if it.Kind == KindSet {
 		return func(ctx context.Context, off, length int64, w io.Writer) error {
 			if len(s.ss) == 0 {
@@ -300,13 +304,15 @@ func (s *Service) Serve(id string) func(ctx context.Context, off, length int64, 
 			if err != nil {
 				return err
 			}
-			return r.Copy(ctx, s.ss, s.cache, off, length, w)
+			ctx = usenet.WithMeter(ctx, func(server string, n int) { s.meter.fetched(id, server, n) })
+			return r.Copy(ctx, s.ss, s.cache, off, length, served(w))
 		}
 	}
 	return func(ctx context.Context, off, length int64, w io.Writer) error {
 		if s.c == nil {
 			return ErrNoCredentials
 		}
-		return s.c.Copy(ctx, it, off, length, w)
+		fetched := countingWriter{w: served(w), count: func(n int) { s.meter.fetched(id, easynewsSource, n) }}
+		return s.c.Copy(ctx, it, off, length, fetched)
 	}
 }

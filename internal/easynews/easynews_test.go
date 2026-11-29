@@ -193,3 +193,47 @@ func TestSetItemsKeepWholeSets(t *testing.T) {
 		t.Fatal("a set and a post with the same hash must not share an id")
 	}
 }
+
+// A rate is the average of the last full seconds; the second in progress waits.
+func TestRateAveragesFullSeconds(t *testing.T) {
+	var r rate
+	r.add(100, 300)
+	r.add(101, 600)
+	r.add(102, 900)
+	r.add(103, 5000) // in progress
+	if got := r.perSec(103); got != 600 {
+		t.Fatalf("rate at 103 = %v, want 600", got)
+	}
+	if got := r.perSec(110); got != 0 {
+		t.Fatalf("rate long after = %v, want 0", got)
+	}
+}
+
+// What a release reads shows on the dashboard with its sources, named by host.
+func TestActivityListsAReleaseAndItsSources(t *testing.T) {
+	s, err := Start(t.TempDir(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	it := Item{Kind: KindSet, Hash: "aa", Filename: "Film.2024.1080p-GRP", Ext: ".mkv", Size: 1000}
+	id := it.ID()
+	s.kept[id] = it
+	s.meter.served(id, 300)
+	s.meter.fetched(id, "news.example.com:563", 310)
+	s.meter.fetched(id, easynewsSource, 5)
+	got := s.Activity()
+	if len(got) != 1 || got[0].Title != "Film.2024.1080p-GRP.mkv" || got[0].BytesRead != 300 || len(got[0].Sources) != 2 {
+		t.Fatalf("activity: %+v", got)
+	}
+	hosts := map[string]string{}
+	for _, src := range got[0].Sources {
+		hosts[src.Host] = src.Kind
+	}
+	if hosts["news.example.com"] != "nntp" || hosts[easynewsSource] != "https" {
+		t.Fatalf("sources: %+v", got[0].Sources)
+	}
+	var none *Service
+	if none.Activity() != nil {
+		t.Fatal("a nil service has no activity")
+	}
+}

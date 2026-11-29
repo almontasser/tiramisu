@@ -9,6 +9,7 @@ import (
 	"hash/crc32"
 	"math/rand"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -149,10 +150,10 @@ func rar5Volume(name string, unp int, chunk []byte, before, after bool, method u
 }
 
 // post splits volumes into articles of partSize and serves them from memory.
-func post(vols [][]byte, partSize int) ([]NZBFile, fetcher, *int) {
+func post(vols [][]byte, partSize int) ([]NZBFile, fetcher, *atomic.Int64) {
 	arts := map[string]Part{}
 	var files []NZBFile
-	calls := 0
+	calls := &atomic.Int64{}
 	for i, v := range vols {
 		var f NZBFile
 		for off := 0; off < len(v); off += partSize {
@@ -164,13 +165,13 @@ func post(vols [][]byte, partSize int) ([]NZBFile, fetcher, *int) {
 		files = append(files, f)
 	}
 	return files, func(_ context.Context, id string) (Part, error) {
-		calls++
+		calls.Add(1)
 		p, ok := arts[id]
 		if !ok {
 			return Part{}, ErrNoArticle
 		}
 		return p, nil
-	}, &calls
+	}, calls
 }
 
 func names(n int) []string {
@@ -281,13 +282,13 @@ func TestCacheSharesArticles(t *testing.T) {
 	files, fetch, calls := post([][]byte{rar4Volume("a.mkv", len(file), file, false, false, 0x30)}, 256)
 	r, _ := build(context.Background(), fetch, files, names(1))
 	c := NewCache(1 << 20)
-	*calls = 0
+	calls.Store(0)
 	cached := c.wrap(fetch)
 	readAll(t, r, cached, 0, -1)
-	first := *calls
+	first := calls.Load()
 	readAll(t, r, cached, 0, -1)
-	if first == 0 || *calls != first {
-		t.Fatalf("fetches: %d, then %d after a second read", first, *calls)
+	if first == 0 || calls.Load() != first {
+		t.Fatalf("fetches: %d, then %d after a second read", first, calls.Load())
 	}
 }
 
