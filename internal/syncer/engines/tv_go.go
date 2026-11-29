@@ -85,7 +85,7 @@ type TVGoEngine struct {
 	runMu      sync.Mutex
 	focusMu    sync.Mutex
 	focusQueue []FocusRequest
-	easynewsOn bool // a focus run (Find missing episodes) is searching Easynews too
+	easynewsOn bool                                // a focus run (Find missing episodes) is searching Easynews too
 	focusHook  func(context.Context, FocusRequest) // tests only
 	// showMinutes is the episode runtime of the show processShow is on, 0 when unknown.
 	showMinutes int
