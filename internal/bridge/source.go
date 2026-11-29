@@ -16,6 +16,17 @@ var (
 	ErrNoFile   = errors.New("file not in torrent")
 )
 
+// Direct serves the releases that live outside the engine (Easynews): it returns their
+// reader, and nil for a torrent. A read of one never touches the engine. nil: none.
+var Direct func(hash string) func(ctx context.Context, off, length int64, w io.Writer) error
+
+func direct(hash string) func(ctx context.Context, off, length int64, w io.Writer) error {
+	if Direct == nil {
+		return nil
+	}
+	return Direct(hash)
+}
+
 // Source opens ordered streams; release must be called once the stream is closed.
 type Source interface {
 	Open(hash string, fileID int, off, length int64, kind streamer.Kind) (s *streamer.Stream, release func(), err error)
@@ -106,6 +117,9 @@ func (c *NativeClient) WriteStream(ctx context.Context, hash string, fileID int,
 // WriteStreamAs is WriteStream with an explicit consumer kind (a simulator that knows which
 // calls are prefetches).
 func (c *NativeClient) WriteStreamAs(ctx context.Context, hash string, fileID int, off, length int64, kind streamer.Kind, w io.Writer) error {
+	if serve := direct(hash); serve != nil {
+		return serve(ctx, off, length, w)
+	}
 	s, release, err := c.openAs(hash, fileID, off, length, kind)
 	if err != nil {
 		return err
@@ -128,6 +142,10 @@ func (c *NativeClient) openAs(hash string, fileID int, off, length int64, kind s
 func (c *NativeClient) startSource(ctx context.Context, hash string, fileID int, off, length int64, kind streamer.Kind, pw *io.PipeWriter) (*streamer.Stream, error) {
 	if StreamSource != nil {
 		go func() { pw.CloseWithError(StreamSource(ctx, hash, fileID, off, length, pw)) }()
+		return nil, nil
+	}
+	if serve := direct(hash); serve != nil {
+		go func() { pw.CloseWithError(serve(ctx, off, length, pw)) }()
 		return nil, nil
 	}
 	s, release, err := c.openAs(hash, fileID, off, length, kind)

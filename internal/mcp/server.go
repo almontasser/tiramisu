@@ -145,6 +145,7 @@ Rules:
 - A search_album warning means rg_id may name another album: tell the user and resolve_album again before add_album.
 - inspect_torrent and add_audio are for a torrent the user names, and for audiobooks, which have no search.
 - Present the candidates and wait for the user's choice before add_release, even when there is only one. One line each: name, size, seeders.
+- A candidate with source "easynews" is an Easynews post, not a torrent: write Easynews where its seeders would go.
 - complete=false means the search did not finish (an indexer failed or timed out). Say "the search was incomplete", never "nothing exists".
 - A complete search that returns nothing for a well-known title may mean its releases are blacklisted (removed for good in the past). Say so.
 - Pass overrides to search_releases only when the user explicitly asked to change the profile in this conversation. Never use them on your own to find something.

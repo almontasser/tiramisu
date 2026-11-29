@@ -59,6 +59,7 @@ type Candidate struct {
 	Name         string  `json:"name"` // first line of the release title
 	ReleaseTitle string  `json:"-"`    // full title, what the filename builders parse
 	DownloadURL  string  `json:"-"`
+	Source       string  `json:"source,omitempty"` // "easynews"; empty for a torrent
 	SizeGB       float64 `json:"size_gb"`
 	Seeders      int     `json:"seeders"`
 	Is4K         bool    `json:"is_4k"`
@@ -203,10 +204,12 @@ func (s *MovieSearcher) Search(ctx context.Context, imdb, title string, year int
 			SizeGB: m.SizeGB, Seeders: m.Seeders, Is4K: m.Is4K, Score: m.QualityScore, QualityScore: m.QualityScore,
 		})
 	}
+	s.engine.easynewsMovies(ctx, title, year, &out)
 	finishCandidates(ctx, s.engine.prowlarr, &out, func(h string) bool {
 		_, banned := s.engine.blacklist.Hashes[h]
 		return banned
 	}, s.engine.logger.Printf)
+	sort.SliceStable(out.Candidates, func(i, j int) bool { return out.Candidates[i].Score > out.Candidates[j].Score })
 	return out, nil
 }
 
@@ -269,9 +272,17 @@ func (s *ShowSearcher) Search(ctx context.Context, imdb string, tmdbID int, seas
 			Season: t.Season, Episode: t.EpisodeNum, Score: t.Priority, QualityScore: t.QualityScore,
 		})
 	}
+	for _, t := range s.engine.easynewsEpisodes(ctx, name, known, &out) {
+		out.Candidates = append(out.Candidates, Candidate{
+			Hash: t.Hash, Name: firstLine(t.Title), ReleaseTitle: t.Title, Source: "easynews",
+			SizeGB: t.SizeGB, Seeders: t.Seeders, Is4K: reTV4K.MatchString(t.Title),
+			Season: t.Season, Episode: t.EpisodeNum, Score: t.Priority, QualityScore: t.QualityScore,
+		})
+	}
 	finishCandidates(ctx, s.engine.prowlarr, &out, func(h string) bool {
 		return s.engine.isHashBlacklisted(h) || s.engine.isDeadPackHash(h)
 	}, s.engine.logger.Printf)
+	sort.SliceStable(out.Candidates, func(i, j int) bool { return out.Candidates[i].Score > out.Candidates[j].Score })
 	return out, nil
 }
 

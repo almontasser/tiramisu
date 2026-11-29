@@ -287,6 +287,10 @@ func onlyFeature(files []*FileStat) *FileStat {
 // namesMovie reports whether a file name carries the title, either as words or with
 // the separators squeezed out ("Spiderman 3" for "Spider-Man 3"), and no year but the
 // movie's: "The Dark Knight Rises (2012)" also carries the words of The Dark Knight.
+// NamesMovie reports whether a file name names the film: every word of the title, and no
+// other year.
+func NamesMovie(name, title string, year int) bool { return namesMovie(name, title, year) }
+
 func namesMovie(name, title string, year int) bool {
 	nameWords := words(strings.TrimSuffix(name, filepath.Ext(name)))
 	titleWords := words(title)

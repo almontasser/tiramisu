@@ -1013,7 +1013,7 @@
       tags: c => [...relTags(c.name), ...(t.kind === 'tv' ? [c.episode ? 'single' : 'pack'] : [])],
       out: c => override ? missed(t, c, q) : [],
       best: override ? 'Best score' : null,
-      meta: c => `${c.size_gb.toFixed(1)} GB · ${c.seeders} seeder${c.seeders === 1 ? '' : 's'} · score ${c.score}`,
+      meta: c => `${c.size_gb.toFixed(1)} GB · ${c.source === 'easynews' ? 'Easynews' : `${c.seeders} seeder${c.seeders === 1 ? '' : 's'}`} · score ${c.score}`,
     };
     const what = t.kind === 'movie' ? 'without the size limits and with 1 seeder as the floor' : 'with 1 seeder as the floor (the episode size floor still applies)';
     const empty = () => {

@@ -1,0 +1,248 @@
+// Package easynews files Easynews posts as library releases. A search hit gets a made-up
+// 40-hex id, so the stubs, caches and blacklists that key on an info hash take it as is,
+// and its bytes are HTTPS range reads instead of torrent pieces.
+package easynews
+
+import (
+	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const membersURL = "https://members.easynews.com"
+
+// Item is one posted video file and where to download it.
+type Item struct {
+	Hash     string `json:"hash"`
+	Filename string `json:"filename"` // without the extension
+	Ext      string `json:"ext"`      // with the dot
+	Size     int64  `json:"size"`
+	DownURL  string `json:"down_url"`
+	Farm     string `json:"farm"`
+	Port     string `json:"port"`
+}
+
+// ID is the release id the library files the item under: hex like an info hash, and never
+// one, because it hashes a name space a torrent's info dictionary cannot produce.
+func (it Item) ID() string {
+	sum := sha1.Sum([]byte("easynews:" + it.Hash))
+	return hex.EncodeToString(sum[:])
+}
+
+// Name is the file's name as the poster gave it.
+func (it Item) Name() string { return it.Filename + it.Ext }
+
+func (it Item) url() string {
+	base := strings.TrimRight(it.DownURL, "/")
+	if base == "" {
+		base = membersURL + "/dl"
+	}
+	return fmt.Sprintf("%s/%s/%s/%s%s/%s%s", base, it.Farm, it.Port, it.Hash, it.Ext, url.PathEscape(it.Filename), it.Ext)
+}
+
+// Client talks to the Easynews members API.
+type Client struct {
+	user, pass string
+	hc         *http.Client
+	links      sync.Map // Item.Hash -> the download server's link the members URL redirected to
+}
+
+// ClientFromEnv reads EASYNEWS_USERNAME and EASYNEWS_PASSWORD; nil when either is unset.
+// ponytail: credentials from the environment; Control Panel fields if it ever ships upstream.
+func ClientFromEnv() *Client {
+	user, pass := os.Getenv("EASYNEWS_USERNAME"), os.Getenv("EASYNEWS_PASSWORD")
+	if user == "" || pass == "" {
+		return nil
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.ResponseHeaderTimeout = 20 * time.Second
+	return &Client{user: user, pass: pass, hc: &http.Client{Transport: tr}}
+}
+
+// searchTimeout bounds one search; reads are bounded by their caller's context.
+const searchTimeout = 20 * time.Second
+
+// Search returns the playable video posts matching query: .mkv and .mp4 only, nothing
+// passworded or flagged as a virus.
+func (c *Client) Search(ctx context.Context, query string) ([]Item, error) {
+	ctx, cancel := context.WithTimeout(ctx, searchTimeout)
+	defer cancel()
+	q := url.Values{
+		"fly": {"2"}, "sb": {"1"}, "pno": {"1"}, "pby": {"250"}, "u": {"1"}, "chxu": {"1"}, "chxgx": {"1"},
+		"st": {"basic"}, "gps": {query}, "vv": {"1"}, "safeO": {"0"}, "s1": {"relevance"}, "s1d": {"-"},
+		"fty[]": {"VIDEO"},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, membersURL+"/2.0/search/solr-search/?"+q.Encode(), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.SetBasicAuth(c.user, c.pass)
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("easynews search: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("easynews search: %s", resp.Status)
+	}
+	return parseSearch(resp.Body)
+}
+
+func parseSearch(r io.Reader) ([]Item, error) {
+	var body struct {
+		DownURL string            `json:"downURL"`
+		Farm    string            `json:"dlFarm"`
+		Port    json.RawMessage   `json:"dlPort"` // a number, sometimes a string
+		Data    []json.RawMessage `json:"data"`
+	}
+	if err := json.NewDecoder(r).Decode(&body); err != nil {
+		return nil, fmt.Errorf("easynews search: %w", err)
+	}
+	port := strings.Trim(string(body.Port), `"`)
+	var out []Item
+	seen := map[string]bool{}
+	for _, raw := range body.Data {
+		var row struct {
+			Hash     string `json:"0"`
+			Filename string `json:"10"`
+			Ext      string `json:"11"`
+			RawSize  int64  `json:"rawSize"`
+			Type     string `json:"type"`
+			Passwd   bool   `json:"passwd"`
+			Virus    bool   `json:"virus"`
+		}
+		if json.Unmarshal(raw, &row) != nil {
+			continue
+		}
+		ext := strings.ToLower(row.Ext)
+		if ext != "" && ext[0] != '.' {
+			ext = "." + ext
+		}
+		if row.Hash == "" || row.Filename == "" || row.RawSize <= 0 || row.Passwd || row.Virus ||
+			(row.Type != "" && row.Type != "VIDEO") || (ext != ".mkv" && ext != ".mp4") || seen[row.Hash] {
+			continue
+		}
+		seen[row.Hash] = true
+		out = append(out, Item{Hash: row.Hash, Filename: row.Filename, Ext: ext, Size: row.RawSize,
+			DownURL: body.DownURL, Farm: body.Farm, Port: port})
+	}
+	return out, nil
+}
+
+// Copy writes bytes [off, off+length) of the item into w, length -1 meaning to the end. It
+// fails rather than write bytes from anywhere else: a server that ignores the range gets no
+// second chance.
+//
+// The members URL answers with a redirect to a download server, which serves ranges without
+// the login and keeps serving the same link. Reusing that link saves the redirect on every
+// read after the first (measured through the VPN: 0.5 s a read with it, 5.6 s the first
+// time). A reused link that fails before writing a byte is dropped and the read starts over
+// from the members URL.
+// ponytail: one HTTPS stream per read, 15 MB/s measured; parallel ranges if 4K remuxes stall.
+func (c *Client) Copy(ctx context.Context, it Item, off, length int64, w io.Writer) error {
+	if off < 0 {
+		return fmt.Errorf("easynews: negative offset %d", off)
+	}
+	end := it.Size - 1
+	if length >= 0 && off+length-1 < end {
+		end = off + length - 1
+	}
+	if off > end {
+		return nil // at or past the end of the file, or an empty range
+	}
+	if link, ok := c.links.Load(it.Hash); ok {
+		n, err := c.copyFrom(ctx, link.(string), false, it, off, end, w)
+		if err == nil || n > 0 || ctx.Err() != nil {
+			return err
+		}
+		c.links.Delete(it.Hash)
+	}
+	_, err := c.copyFrom(ctx, it.url(), true, it, off, end, w)
+	return err
+}
+
+func (c *Client) copyFrom(ctx context.Context, link string, login bool, it Item, off, end int64, w io.Writer) (int64, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link, nil)
+	if err != nil {
+		return 0, err
+	}
+	if login {
+		req.SetBasicAuth(c.user, c.pass)
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", off, end))
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("easynews: %w", err)
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusPartialContent:
+		// The total is checked too: a file that is not the size the stub says breaks every
+		// read near its end, the seek index first.
+		if start, total, ok := contentRange(resp.Header.Get("Content-Range")); !ok || start != off || total != it.Size {
+			return 0, fmt.Errorf("easynews: asked for byte %d of %s (%d bytes), got %q", off, it.Name(), it.Size, resp.Header.Get("Content-Range"))
+		}
+	case resp.StatusCode == http.StatusOK && off == 0:
+	default:
+		return 0, fmt.Errorf("easynews: %s for bytes %d-%d of %s", resp.Status, off, end, it.Name())
+	}
+	if login && resp.Request.URL.String() != link {
+		c.links.Store(it.Hash, resp.Request.URL.String())
+	}
+	n, err := io.CopyBuffer(w, io.LimitReader(resp.Body, end-off+1), make([]byte, 256<<10))
+	if err == nil && n < end-off+1 {
+		err = fmt.Errorf("easynews: %s ended at byte %d of %d", it.Name(), off+n, end+1)
+	}
+	return n, err
+}
+
+// contentRange reads the first byte and the total of a "bytes first-last/total" Content-Range.
+func contentRange(h string) (start, total int64, ok bool) {
+	rest, ok := strings.CutPrefix(h, "bytes ")
+	if !ok {
+		return 0, 0, false
+	}
+	span, size, ok := strings.Cut(rest, "/")
+	first, _, ok2 := strings.Cut(span, "-")
+	if !ok || !ok2 {
+		return 0, 0, false
+	}
+	start, err1 := strconv.ParseInt(strings.TrimSpace(first), 10, 64)
+	total, err2 := strconv.ParseInt(strings.TrimSpace(size), 10, 64)
+	return start, total, err1 == nil && err2 == nil
+}
+
+// warmTail and warmHead are what Check reads of a post before it is filed. The download
+// server answers a region it has not served lately after up to 13 s, and the media server's
+// first probe reads the tail (the seek index) and the head: read once here, they are warm.
+// warmTail is the SSD tail warmup's size, which keeps them from then on.
+const (
+	warmTail = 16 << 20
+	warmHead = 4 << 20
+)
+
+// Check files nothing: it reads the post's tail, whose range answer must carry the size the
+// search reported, then its head.
+func (c *Client) Check(ctx context.Context, it Item) error {
+	if it.Size < 2 {
+		return fmt.Errorf("easynews: %s is %d bytes", it.Name(), it.Size)
+	}
+	if err := c.Copy(ctx, it, max(1, it.Size-warmTail), warmTail, io.Discard); err != nil {
+		return err
+	}
+	return c.Copy(ctx, it, 0, warmHead, io.Discard)
+}
+
+// ErrNoCredentials is a read or search of a filed item while Easynews is not configured.
+var ErrNoCredentials = errors.New("easynews: EASYNEWS_USERNAME and EASYNEWS_PASSWORD are not set")

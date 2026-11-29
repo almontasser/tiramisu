@@ -233,6 +233,7 @@ func Run(version string) {
 		config.Fatal(hostErr)
 	}
 	engineHost, eng, nativeBridge = host, host.Engine, host.Bridge
+	startEasynews()
 	engSets := host.Settings.Current()
 
 	warmup.InitDiskWarmup(gc().DiskWarmupQuotaGB, engSets.UseDisk, engSets.TorrentsSavePath)
@@ -749,7 +750,7 @@ func Run(version string) {
 				Name:            name,
 				Mode:            mode,
 				GoStormURL:      gc().GoStormBaseURL,
-				Torrents:        engines.EngineBackend(eng),
+				Torrents:        torrentBackend(),
 				TMDBAPIKey:      gc().TMDBAPIKey,
 				TorrentioURL:    gc().TorrentioURL,
 				PlexURL:         gc().Plex.URL,
@@ -777,7 +778,7 @@ func Run(version string) {
 		syncers := map[string]scheduler.Syncer{
 			"movies": engines.NewMoviesSyncer(engines.MoviesSyncerConfig{
 				GoStormURL:      gc().GoStormBaseURL,
-				Torrents:        engines.EngineBackend(eng),
+				Torrents:        torrentBackend(),
 				TMDBAPIKey:      gc().TMDBAPIKey,
 				TorrentioURL:    gc().TorrentioURL,
 				PlexURL:         gc().Plex.URL,
@@ -823,7 +824,7 @@ func Run(version string) {
 			}),
 			"watchlist": engines.NewWatchlistSyncer(engines.WatchlistSyncerConfig{
 				GoStormURL:      gc().GoStormBaseURL,
-				Torrents:        engines.EngineBackend(eng),
+				Torrents:        torrentBackend(),
 				DB:              stateDB,
 				AudioRegistry:   audioOwnershipRegistry(),
 				Release:         releaseTorrent,
@@ -877,7 +878,7 @@ func Run(version string) {
 				return filepath.Join(gc().PhysicalSourcePath, "anime")
 			}(),
 			GoStormURL: gc().GoStormBaseURL,
-			GoStorm:    engines.NewGoStormClient(engines.EngineBackend(eng), gc().GoStormBaseURL),
+			GoStorm:    engines.NewGoStormClient(torrentBackend(), gc().GoStormBaseURL),
 			ReadRange:  nativeBridge.ReadRange,
 			Registry:   registry,
 			// Without this the drop path sees only movie and tv stubs, and removing

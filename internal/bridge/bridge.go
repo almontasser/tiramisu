@@ -65,6 +65,11 @@ var ReachabilityOutcome func(hash string, resolved bool)
 // ActivePeers counts the live connections of a hash, 0 when the torrent is not hydrated.
 // Never TotalPeers: it counts peers re-injected from the DB (dead-swarm detector).
 func (c *NativeClient) ActivePeers(hash string) int {
+	if direct(hash) != nil {
+		// Its server is its one connection, and every byte of it comes over the network:
+		// without this a served read never clears its failures and the reaper drops it.
+		return 1
+	}
 	if c.eng == nil {
 		return 0
 	}
@@ -94,6 +99,9 @@ var metadataWait = 45 * time.Second
 func (c *NativeClient) Wake(ctx context.Context, magnetUrl string, fileIdx int) error {
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+	if direct(linkHash(magnetUrl)) != nil {
+		return nil // not a torrent: nothing to activate, and a magnet of its id has no swarm
 	}
 	select {
 	case c.wakeSemaphore <- struct{}{}:
@@ -134,6 +142,18 @@ func (c *NativeClient) Wake(ctx context.Context, magnetUrl string, fileIdx int) 
 	}
 	log.Printf("[NativeBridge] Metadata ready for %s (piece=%dKB)", hash, t.Store().PieceLen()/1024)
 	return nil
+}
+
+// linkHash is the lowercase info hash of a magnet, or the link itself when it is a bare hash.
+func linkHash(link string) string {
+	l := strings.ToLower(link)
+	if i := strings.Index(l, "btih:"); i >= 0 {
+		l = l[i+len("btih:"):]
+		if j := strings.IndexByte(l, '&'); j >= 0 {
+			l = l[:j]
+		}
+	}
+	return l
 }
 
 // CleanupHashes is kept for the cleanup manager: the engine answers "resident?" itself, so
@@ -645,9 +665,18 @@ func (c *NativeClient) PrefetchBlock(hash string, fileID int, offset int64, p []
 	return c.fetchBlock(hash, fileID, offset, p, streamer.KindPrefetch)
 }
 
+// directFetchTimeout is fetchBlockTimeout for a release outside the engine: Easynews answers
+// a region it has not served lately after up to 13 s (measured 29 November 2026), and the
+// torrent bound would fail that read with EIO.
+var directFetchTimeout = 30 * time.Second
+
 func (c *NativeClient) fetchBlock(hash string, fileID int, offset int64, p []byte, kind streamer.Kind) (int, error) {
 	pr, pw := io.Pipe()
-	ctx, cancel := context.WithTimeout(context.Background(), fetchBlockTimeout)
+	timeout := fetchBlockTimeout
+	if direct(hash) != nil {
+		timeout = directFetchTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	if _, err := c.startSource(ctx, hash, fileID, offset, int64(len(p)), kind, pw); err != nil {
 		pr.Close()
