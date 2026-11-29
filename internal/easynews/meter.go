@@ -112,7 +112,7 @@ type Activity struct {
 	Title       string
 	Size        int64
 	BytesRead   int64   // served to its readers since start
-	BytesPerSec float64 // served to its readers
+	BytesPerSec float64 // served to its readers, a read-ahead fill and the pump both counted
 	Sources     []SourceRate
 }
 

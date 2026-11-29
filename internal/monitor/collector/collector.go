@@ -497,14 +497,16 @@ func easynewsTorrents() []rawTorrent {
 	var out []rawTorrent
 	for _, a := range easynews.Active.Activity() {
 		var peers []PeerRate
+		var speed float64 // what came over the network, as a torrent's speed is what came from its swarm
 		for _, src := range a.Sources {
 			org := src.Host + " · Usenet"
 			if src.Kind == "https" {
 				org = "Easynews · HTTPS"
 			}
 			peers = append(peers, PeerRate{ID: src.Host, KBps: src.BytesPerSec / 1024, Seed: true, Org: org})
+			speed += src.BytesPerSec
 		}
-		out = append(out, rawTorrent{Hash: a.ID, Title: a.Title, DownloadSpeed: a.BytesPerSec, ActivePeers: len(peers),
+		out = append(out, rawTorrent{Hash: a.ID, Title: a.Title, DownloadSpeed: speed, ActivePeers: len(peers),
 			ConnectedSeeders: len(peers), TorrentSize: a.Size, BytesRead: a.BytesRead, PeerRates: peers})
 	}
 	return out
