@@ -83,7 +83,7 @@ func (e *MovieGoEngine) easynewsMovies(ctx context.Context, title string, year i
 		return
 	}
 	if easynews.Active.CanSearchSets() {
-		sets, err := easynews.Active.SearchSets(ctx, query)
+		sets, err := easynews.Active.SearchSets(ctx, query+setQuerySuffix)
 		if err != nil {
 			e.logger.Printf("[Search] Easynews set search failed for %q: %v", query, err)
 			out.Complete = false
@@ -115,6 +115,12 @@ func (e *MovieGoEngine) easynewsMovies(ctx context.Context, title string, year i
 // the top one, since nothing about its availability depends on peers.
 const easynewsSeederTier = 100
 
+// setQuerySuffix narrows a set search to the resolution the profile files. An archive search
+// lists at most 1,000 volumes, and without it a film's disc images fill them: on 29 November
+// 2026 "Dune Part Two 2024" showed none of the 1080p sets "Dune Part Two 2024 1080p" did.
+// ponytail: 1080p only; a query per resolution if 4K sets are ever wanted.
+const setQuerySuffix = " 1080p"
+
 // easynewsStream is an Easynews post or set as a stream the classifiers take: it counts as fully
 // seeded, its file being on the provider's servers, not with peers.
 func easynewsStream(it easynews.Item, seeders int) prowlarr.Stream {
@@ -145,7 +151,7 @@ func (e *TVGoEngine) easynewsSeason(ctx context.Context, name string, known []st
 		return nil, err
 	}
 	if easynews.Active.CanSearchSets() {
-		sets, err := easynews.Active.SearchSets(ctx, query)
+		sets, err := easynews.Active.SearchSets(ctx, query+setQuerySuffix)
 		if err != nil {
 			return nil, err
 		}
