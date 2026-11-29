@@ -122,3 +122,35 @@ func TestAddKeepsAnAnimeShowInTheAnimeTree(t *testing.T) {
 		t.Error("pruned the tv tree itself")
 	}
 }
+
+// A tv add TMDB calls anime goes to the anime tree, unless the show is already filed as tv:
+// moving one episode would leave the show in two libraries.
+func TestAddFilesAnAnimeShowInTheAnimeTree(t *testing.T) {
+	tv, anime := t.TempDir(), t.TempDir()
+	const other = "0123456789abcdef0123456789abcdef01234567"
+	gs := &fakeGoStorm{stats: TorrentStats{FileStats: files("Show.S01E01.mkv")}}
+	add := func(m *Manager, title, hash string, isAnime bool) string {
+		t.Helper()
+		gs.stats.Hash = hash
+		got, err := m.Add(context.Background(), AddRequest{
+			Type: "tv", Hash: hash, Title: title, FirstAirDate: "2020", Season: 1, Episode: 1, Anime: isAnime})
+		if err != nil {
+			t.Fatalf("Add %s: %v", title, err)
+		}
+		return got.Type
+	}
+
+	m := New(Config{TVDir: tv, AnimeDir: anime, Registry: mapRegistry{}, GoStorm: gs})
+	if got := add(m, "New", testHash, true); got != "anime" {
+		t.Errorf("new anime show filed as %s, want anime", got)
+	}
+	add(m, "Legacy", testHash, false)
+	if got := add(m, "Legacy", other, true); got != "tv" {
+		t.Errorf("anime show already in tv filed as %s, want tv", got)
+	}
+
+	off := New(Config{TVDir: t.TempDir(), Registry: mapRegistry{}, GoStorm: gs})
+	if got := add(off, "Split Off", testHash, true); got != "tv" {
+		t.Errorf("with the split off filed as %s, want tv", got)
+	}
+}

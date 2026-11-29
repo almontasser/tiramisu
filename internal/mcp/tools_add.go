@@ -41,6 +41,7 @@ func (s *server) addRelease(ctx context.Context, _ *sdk.CallToolRequest, in AddI
 		cfg      engines.SearchConfig
 		download string
 		matcher  func(ctx context.Context) (func([]string) error, error)
+		showID   int // tv: the TMDB show, for the anime check
 	)
 	if in.JobID != "" {
 		snap, err := s.jobs.Wait(ctx, in.JobID, 0)
@@ -71,6 +72,7 @@ func (s *server) addRelease(ctx context.Context, _ *sdk.CallToolRequest, in AddI
 		} else {
 			req.Type, req.Title, req.FirstAirDate = "tv", sj.Result.ShowName, sj.Result.FirstAirDate
 			req.Season, req.Episode, req.QualityScore = c.Season, c.Episode, c.QualityScore
+			showID = sj.TMDBID
 			show, known, release := sj.Result.ShowName, sj.Result.KnownTitles, c.ReleaseTitle
 			matcher = func(context.Context) (func([]string) error, error) {
 				return s.deps.Backend.ShowMatcher(cfg, show, known, release), nil
@@ -90,6 +92,7 @@ func (s *server) addRelease(ctx context.Context, _ *sdk.CallToolRequest, in AddI
 				return errResult(fmt.Errorf("tmdb_id is required for an explicit tv add")), JobStarted{}, nil
 			}
 			tmdbID, release := in.TMDBID, in.ReleaseTitle
+			showID = tmdbID
 			matcher = func(ctx context.Context) (func([]string) error, error) {
 				name, first, known, err := s.deps.Backend.ShowTitles(ctx, cfg, tmdbID)
 				if err != nil {
@@ -121,6 +124,13 @@ func (s *server) addRelease(ctx context.Context, _ *sdk.CallToolRequest, in AddI
 				return nil, fmt.Errorf("show check: %w", err)
 			}
 			req.AcceptFiles = accept
+		}
+		if showID > 0 {
+			anime, err := s.deps.Backend.ShowIsAnime(ctx, showID)
+			if err != nil {
+				return nil, fmt.Errorf("anime check: %w", err)
+			}
+			req.Anime = anime
 		}
 		if download != "" {
 			// Only the release's own file: library refuses another hash with a 400.

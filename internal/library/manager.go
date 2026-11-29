@@ -182,6 +182,10 @@ type AddRequest struct {
 	// AcceptFiles vets the torrent's file list once metadata arrives; an error drops
 	// the torrent and becomes a 422. Not part of the HTTP contract.
 	AcceptFiles func(paths []string) error `json:"-"`
+	// Anime: TMDB makes this tv show anime by the anime job's rule (the Library page and
+	// add_release set it). It goes to the anime tree unless the show is already filed as tv,
+	// which a split would leave in two libraries. Not part of the HTTP contract.
+	Anime bool `json:"-"`
 }
 
 // AddedFile is one stub written to disk.
@@ -526,6 +530,10 @@ func (m *Manager) validate(req *AddRequest) (string, string, error) {
 	// split the show across two libraries (16 October 2026).
 	if kind == "tv" && m.showFiled("anime", req.Title, req.FirstAirDate) && !m.showFiled("tv", req.Title, req.FirstAirDate) {
 		m.cfg.Logger.Printf("[LibraryAPI] %q is filed as anime: adding it there, not to tv", req.Title)
+		kind = "anime"
+	}
+	if kind == "tv" && req.Anime && m.cfg.AnimeDir != "" && !m.showFiled("tv", req.Title, req.FirstAirDate) {
+		m.cfg.Logger.Printf("[LibraryAPI] %q is anime: filing it in the anime tree", req.Title)
 		kind = "anime"
 	}
 	if req.ReleaseDate == "" && req.Year > 0 {

@@ -226,21 +226,43 @@ const tmdbGenreAnimation = 16
 // Simpsons as of Cowboy Bebop, so the original language is what separates the
 // two. An empty rule set means that test is not applied.
 func (e *TVGoEngine) isAnimeShow(show tmdb.TVShow) bool {
-	if !e.animeEnabled {
+	return e.animeEnabled && animeRule(e.animeGenreIDs, e.animeLanguages, show.Language, show.GenreIDs)
+}
+
+// AnimeShow is isAnimeShow for a caller outside a sync, with the configuration's lists.
+func AnimeShow(genreIDs []int, languages []string, language string, showGenres []int) bool {
+	return animeRule(intSet(genreIDs), langSet(languages), language, showGenres)
+}
+
+func animeRule(genres map[int]bool, langs map[string]bool, language string, showGenres []int) bool {
+	if len(langs) > 0 && !langs[strings.ToLower(language)] {
 		return false
 	}
-	if len(e.animeLanguages) > 0 && !e.animeLanguages[strings.ToLower(show.Language)] {
-		return false
-	}
-	if len(e.animeGenreIDs) == 0 {
+	if len(genres) == 0 {
 		return true
 	}
-	for _, gid := range show.GenreIDs {
-		if e.animeGenreIDs[gid] {
+	for _, gid := range showGenres {
+		if genres[gid] {
 			return true
 		}
 	}
 	return false
+}
+
+func intSet(ids []int) map[int]bool {
+	m := make(map[int]bool, len(ids))
+	for _, id := range ids {
+		m[id] = true
+	}
+	return m
+}
+
+func langSet(langs []string) map[string]bool {
+	m := make(map[string]bool, len(langs))
+	for _, l := range langs {
+		m[strings.ToLower(strings.TrimSpace(l))] = true
+	}
+	return m
 }
 
 // showDir is the tree a show's stubs belong in.
@@ -309,14 +331,7 @@ func NewTVGoEngine(cfg TVEngineConfig, db *metadb.DB) *TVGoEngine {
 
 	// Anime routing rules, resolved once. The split stays off unless a tree is
 	// configured: with no AnimeDir there is nowhere to file to.
-	animeGenres := make(map[int]bool, len(cfg.AnimeGenreIDs))
-	for _, g := range cfg.AnimeGenreIDs {
-		animeGenres[g] = true
-	}
-	animeLangs := make(map[string]bool, len(cfg.AnimeLanguages))
-	for _, l := range cfg.AnimeLanguages {
-		animeLangs[strings.ToLower(strings.TrimSpace(l))] = true
-	}
+	animeGenres, animeLangs := intSet(cfg.AnimeGenreIDs), langSet(cfg.AnimeLanguages)
 
 	e := &TVGoEngine{
 		gostorm:          NewGoStormClient(cfg.Torrents, cfg.GoStormURL),
