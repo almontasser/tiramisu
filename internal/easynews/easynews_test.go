@@ -18,7 +18,9 @@ func TestParseSearchKeepsPlayableVideoOnly(t *testing.T) {
 		{"0":"cc","10":"Film.2024.1080p","11":".rar","rawSize":5000,"type":"VIDEO"},
 		{"0":"dd","10":"Film.2024.1080p","11":".mkv","rawSize":5000,"passwd":true},
 		{"0":"ee","10":"Film.2024.1080p","11":".mkv","rawSize":5000,"virus":true},
-		{"0":"ff","10":"Film.2024.1080p","11":".mkv","rawSize":0}
+		{"0":"ff","10":"Film.2024.1080p","11":".mkv","rawSize":0},
+		{"0":"gg","10":"film.2024.1080p.web.h264-grp-sample","11":".mkv","rawSize":5000},
+		{"0":"hh","10":"Film.2024.1080p.WEB","11":".mkv","rawSize":5000,"runtime":61}
 	]}`
 	items, err := parseSearch(strings.NewReader(body))
 	if err != nil {

@@ -71,7 +71,10 @@ var excludedFlagLanguages = map[string]countryLanguage{
 	"PT": {tmdbCodes: []string{"pt"}, titleTerms: []string{"portuguese"}},
 	"BR": {tmdbCodes: []string{"pt"}, titleTerms: []string{"brazilian"}},
 	"UA": {tmdbCodes: []string{"uk"}, titleTerms: []string{"ukrainian"}},
-	"PL": {tmdbCodes: []string{"pl"}, titleTerms: []string{"polish"}},
+	"PL": {tmdbCodes: []string{"pl"}, titleTerms: []string{"polish", "pldub"}},
+	// Italian has title words only: upstream left IT out (its default audience), so an IT
+	// flag never gated discovery, and this keeps it that way. Easynews names say "iTALiAN".
+	"IT": {titleTerms: []string{"italian", "ita"}},
 	"NL": {tmdbCodes: []string{"nl"}, titleTerms: []string{"dutch"}},
 	"TR": {tmdbCodes: []string{"tr"}, titleTerms: []string{"turkish"}},
 	"SA": {tmdbCodes: []string{"ar"}, titleTerms: []string{"arabic"}},

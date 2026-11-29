@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -73,6 +74,9 @@ func ClientFromEnv() *Client {
 // searchTimeout bounds one search; reads are bounded by their caller's context.
 const searchTimeout = 20 * time.Second
 
+// reSample matches a sample's name: it scores like the release it comes from.
+var reSample = regexp.MustCompile(`(?i)(^|[.\-_ ])sample$`)
+
 // Search returns the playable video posts matching query: .mkv and .mp4 only, nothing
 // passworded or flagged as a virus.
 func (c *Client) Search(ctx context.Context, query string) ([]Item, error) {
@@ -118,6 +122,7 @@ func parseSearch(r io.Reader) ([]Item, error) {
 			Filename string `json:"10"`
 			Ext      string `json:"11"`
 			RawSize  int64  `json:"rawSize"`
+			Runtime  int    `json:"runtime"` // seconds
 			Type     string `json:"type"`
 			Passwd   bool   `json:"passwd"`
 			Virus    bool   `json:"virus"`
@@ -130,7 +135,8 @@ func parseSearch(r io.Reader) ([]Item, error) {
 			ext = "." + ext
 		}
 		if row.Hash == "" || row.Filename == "" || row.RawSize <= 0 || row.Passwd || row.Virus ||
-			(row.Type != "" && row.Type != "VIDEO") || (ext != ".mkv" && ext != ".mp4") || seen[row.Hash] {
+			(row.Type != "" && row.Type != "VIDEO") || (ext != ".mkv" && ext != ".mp4") || seen[row.Hash] ||
+			reSample.MatchString(row.Filename) || (row.Runtime > 0 && row.Runtime < 90) {
 			continue
 		}
 		seen[row.Hash] = true
