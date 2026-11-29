@@ -125,10 +125,16 @@ type searchPage struct {
 	Rows                []searchRow
 }
 
+// solrSyntax is query syntax to Easynews' search engine: "Dune: Part Two" reads as a field
+// query and the search answers with an empty body. Release names keep their dots and dashes.
+var solrSyntax = strings.NewReplacer(":", " ", `"`, " ", "(", " ", ")", " ", "[", " ", "]", " ", "{", " ", "}", " ",
+	"^", " ", "~", " ", "*", " ", "?", " ", `\`, " ", "!", " ", "+", " ", "&", " ", "|", " ", "/", " ")
+
 // solr runs one search page with the parameters every search shares, plus extra.
 func (c *Client) solr(ctx context.Context, query string, extra url.Values) (*searchPage, error) {
 	ctx, cancel := context.WithTimeout(ctx, searchTimeout)
 	defer cancel()
+	query = strings.Join(strings.Fields(solrSyntax.Replace(query)), " ")
 	q := url.Values{
 		"fly": {"2"}, "sb": {"1"}, "pno": {"1"}, "u": {"1"}, "chxu": {"1"}, "chxgx": {"1"},
 		"st": {"basic"}, "gps": {query}, "vv": {"1"}, "safeO": {"0"}, "s1": {"relevance"}, "s1d": {"-"},
