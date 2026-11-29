@@ -143,6 +143,8 @@ func (e *TVGoEngine) focusRun(ctx context.Context, req FocusRequest) {
 // runFocus searches one show; the caller holds runMu.
 func (e *TVGoEngine) runFocus(ctx context.Context, req FocusRequest) {
 	t0 := time.Now()
+	e.easynewsOn = true
+	defer func() { e.easynewsOn = false }()
 	e.processedThisRun = make(map[string]bool)
 	e.stats = TVSyncStats{}
 	e.deadEpisodeKeys = make(map[string]bool)

@@ -85,6 +85,7 @@ type TVGoEngine struct {
 	runMu      sync.Mutex
 	focusMu    sync.Mutex
 	focusQueue []FocusRequest
+	easynewsOn bool // a focus run (Find missing episodes) is searching Easynews too
 	focusHook  func(context.Context, FocusRequest) // tests only
 	// showMinutes is the episode runtime of the show processShow is on, 0 when unknown.
 	showMinutes int
@@ -1306,6 +1307,14 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tmdbID int, 
 			rawSeen[season] = true
 		}
 	}
+
+	var targets []int
+	for s := startSeason; s <= endSeason; s++ {
+		if !skip[s] {
+			targets = append(targets, s)
+		}
+	}
+	allStreams = append(allStreams, e.easynewsFocus(ctx, tmdbID, showName, details, targets, rawSeen)...)
 
 	seasonComplete := make(map[int]seasonSearch, endSeason-startSeason+1)
 	for s := startSeason; s <= endSeason; s++ {

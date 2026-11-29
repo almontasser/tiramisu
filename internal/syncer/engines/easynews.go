@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"tiramisu/internal/catalog/tmdb"
 	"tiramisu/internal/easynews"
 	"tiramisu/internal/library"
 	"tiramisu/internal/prowlarr"
@@ -111,6 +112,28 @@ func (e *MovieGoEngine) easynewsMovies(ctx context.Context, title string, year i
 // the top one, since nothing about its availability depends on peers.
 const easynewsSeederTier = 100
 
+// easynewsSeason returns the Easynews posts of one season whose name is the show's, as streams
+// the TV classifier takes: an Easynews post counts as fully seeded.
+func (e *TVGoEngine) easynewsSeason(ctx context.Context, name string, known []string, season int) ([]prowlarr.Stream, error) {
+	items, err := easynews.Active.Search(ctx, fmt.Sprintf("%s S%02d", normalizeShowTitle(name), season))
+	if err != nil {
+		return nil, err
+	}
+	var streams []prowlarr.Stream
+	for _, it := range items {
+		if matched, decidable := filesMatchShow([]string{it.Name()}, known); !matched || !decidable {
+			continue
+		}
+		streams = append(streams, prowlarr.Stream{
+			Name:     "Easynews",
+			Title:    fmt.Sprintf("%s\n👤 %d", it.Filename, easynewsSeederTier),
+			InfoHash: it.ID(),
+			SizeGB:   float64(it.Size) / (1 << 30),
+		})
+	}
+	return streams, nil
+}
+
 // easynewsEpisodes searches Easynews once per season and scores the episodes whose name is
 // the show's with the TV profile. Easynews posts single files, so it never offers a pack. A
 // failed season search makes that season, and the result, incomplete.
@@ -120,27 +143,14 @@ func (e *TVGoEngine) easynewsEpisodes(ctx context.Context, name string, known []
 	}
 	var all []TVStream
 	for season := range out.Seasons {
-		query := fmt.Sprintf("%s S%02d", normalizeShowTitle(name), season)
-		items, err := easynews.Active.Search(ctx, query)
+		streams, err := e.easynewsSeason(ctx, name, known, season)
 		if err != nil {
-			e.logger.Printf("[Search] Easynews search failed for %q: %v", query, err)
+			e.logger.Printf("[Search] Easynews search failed for %s S%02d: %v", name, season, err)
 			st := out.Seasons[season]
 			st.Complete = false
 			out.Seasons[season] = st
 			out.Complete = false
 			continue
-		}
-		var streams []prowlarr.Stream
-		for _, it := range items {
-			if matched, decidable := filesMatchShow([]string{it.Name()}, known); !matched || !decidable {
-				continue
-			}
-			streams = append(streams, prowlarr.Stream{
-				Name:     "Easynews",
-				Title:    fmt.Sprintf("%s\n👤 %d", it.Filename, easynewsSeederTier),
-				InfoHash: it.ID(),
-				SizeGB:   float64(it.Size) / (1 << 30),
-			})
 		}
 		eps := e.classifyAndFilter(streams, season, season, nil)
 		if len(eps) > 0 {
@@ -152,4 +162,45 @@ func (e *TVGoEngine) easynewsEpisodes(ctx context.Context, name string, known []
 		all = append(all, eps...)
 	}
 	return all
+}
+
+// easynewsFocus adds the Easynews posts of the seasons a focus run searches (Find missing
+// episodes, Replace release) to its streams, for the episodes not on disk or whose release
+// died. Only those: a post counts as fully seeded, so it would outscore and replace the
+// working torrents of a season. Only focus runs ask Easynews: the scheduled syncs file
+// torrents. A failed season search only logs: the torrent side says whether it was searched.
+func (e *TVGoEngine) easynewsFocus(ctx context.Context, tmdbID int, showName string, details *tmdb.TVDetail, seasons []int, rawSeen map[int]bool) []prowlarr.Stream {
+	if !e.easynewsOn || !easynews.Active.CanSearch() {
+		return nil
+	}
+	known := e.showKnownTitles(ctx, tmdbID, details)
+	var all []prowlarr.Stream
+	for _, season := range seasons {
+		streams, err := e.easynewsSeason(ctx, showName, known, season)
+		if err != nil {
+			e.logger.Printf("    Easynews search failed for S%02d: %v", season, err)
+			continue
+		}
+		if len(streams) > 0 {
+			rawSeen[season] = true
+		}
+		missing := e.missingEpisodePosts(streams, showName, details.FirstAirDate)
+		e.logger.Printf("    Easynews: %d posts of S%02d, %d for missing episodes", len(streams), season, len(missing))
+		all = append(all, missing...)
+	}
+	return all
+}
+
+// missingEpisodePosts keeps the posts of episodes the registry lacks or holds as dead.
+func (e *TVGoEngine) missingEpisodePosts(streams []prowlarr.Stream, showName, firstAirDate string) []prowlarr.Stream {
+	var out []prowlarr.Stream
+	for _, st := range streams {
+		s, first, _ := library.ParseEpisodeRange(firstLine(st.Title))
+		key := e.episodeKey(showName, firstAirDate, s, first)
+		if _, onDisk := e.registry[key]; first == 0 || (onDisk && !e.isDeadEpisode(key)) {
+			continue
+		}
+		out = append(out, st)
+	}
+	return out
 }

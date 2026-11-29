@@ -8,6 +8,7 @@ import (
 
 	"tiramisu/internal/easynews"
 	"tiramisu/internal/library"
+	"tiramisu/internal/prowlarr"
 )
 
 type recordingBackend struct {
@@ -60,5 +61,28 @@ func TestEasynewsItemsStayOutOfTheEngine(t *testing.T) {
 	}
 	if err := b.Remove(context.Background(), id); err != nil || sv.Kept(id) || len(inner.removed) != 0 {
 		t.Fatalf("Remove: %v kept=%v engine=%v", err, sv.Kept(id), inner.removed)
+	}
+}
+
+// A focus run offers Easynews posts only for episodes not on disk or whose release died: a
+// post outscores the torrents of a season and would replace the working ones.
+func TestEasynewsFocusOffersOnlyMissingEpisodes(t *testing.T) {
+	e := &TVGoEngine{
+		registry:        map[string]TVEpisodeEntry{},
+		deadEpisodeKeys: map[string]bool{},
+	}
+	key := func(ep int) string { return e.episodeKey("Show", "2020-01-01", 1, ep) }
+	e.registry[key(1)] = TVEpisodeEntry{}
+	e.registry[key(2)] = TVEpisodeEntry{}
+	e.deadEpisodeKeys[key(2)] = true
+	post := func(name string) prowlarr.Stream { return prowlarr.Stream{Title: name + "\n👤 100"} }
+	got := e.missingEpisodePosts([]prowlarr.Stream{
+		post("Show.S01E01.1080p.WEB"), // on disk and alive
+		post("Show.S01E02.1080p.WEB"), // on disk, release dead
+		post("Show.S01E03.1080p.WEB"), // missing
+		post("Show.1080p.WEB"),        // names no episode
+	}, "Show", "2020-01-01")
+	if len(got) != 2 || firstLine(got[0].Title) != "Show.S01E02.1080p.WEB" || firstLine(got[1].Title) != "Show.S01E03.1080p.WEB" {
+		t.Fatalf("got %v", got)
 	}
 }
