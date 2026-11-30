@@ -350,6 +350,10 @@ CREATE TABLE IF NOT EXISTS metadata_failures (
 	if err := d.execUpstreamSchema(); err != nil {
 		return err
 	}
+	// Fork-only, so no schema_version number: that sequence is upstream's.
+	if _, err := d.db.Exec(releasePlaybackSchema); err != nil {
+		return err
+	}
 	return d.execAudioSchema()
 }
 
