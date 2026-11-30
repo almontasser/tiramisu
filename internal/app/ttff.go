@@ -164,14 +164,18 @@ type TTFFSession struct {
 	// clearing its own counter off a 64MB file on local disk.
 	servedByNet atomic.Bool
 
-	// After the first minute (playbackGrace), seeks excluded: the player's stalls once the start
-	// is behind it, which is what says a release streams too slowly (playbackVerdict).
+	// Past the start of playback and the first minute after it and after each seek (playbackGrace):
+	// what says a release streams too slowly (playbackVerdict). A seek waits for a cold region
+	// whatever the swarm, so scrubbing must not condemn a release.
+	playStart    atomic.Int64 // unixNano the session first read more than a probe does; 0 = not yet
+	graceUntil   atomic.Int64 // unixNano until which waits belong to the start or a seek
+	lateNS       atomic.Int64 // wall time past the grace, waits and pauses alike
 	waitMu       sync.Mutex
 	lateMaxStall time.Duration // the longest single stall
 	lateBlocked  time.Duration // wall time spent in stalls, overlapping ones counted once
 	waitFrom     int64         // unixNano span of the current run of overlapping stalls
 	waitUntil    int64
-	lateFailed   atomic.Bool // a read gave up (readFailed, after the first minute)
+	lateFailed   atomic.Bool // a read gave up (readFailed) past the grace
 
 	closeOnce sync.Once
 	closed    atomic.Bool
@@ -184,11 +188,15 @@ func (s *TTFFSession) recordRead(src ttffSource, d time.Duration, n int, off int
 		return
 	}
 	nowN := time.Now().UnixNano()
-	s.lastReadAt.Store(nowN)
-	seek := false
+	prevRead := s.lastReadAt.Swap(nowN)
 	if n > 0 {
 		s.firstDataAt.CompareAndSwap(0, nowN)
-		s.bytesRead.Add(int64(n))
+		if total := s.bytesRead.Add(int64(n)); total >= ttffProbeMinRead && total-int64(n) < ttffProbeMinRead {
+			// Playback starts where the session first reads more than a probe does: a home screen
+			// opens every film it shows and reads 4 KB, minutes before anyone presses play.
+			s.playStart.Store(nowN)
+			s.restartGrace(nowN)
+		}
 		// The source alone is not enough: the fetch path also hands back whatever is
 		// already local, and a dead release once returned 38 bytes of residue through
 		// it and acquitted itself with them, wiping six recorded failures. A release
@@ -204,7 +212,7 @@ func (s *TTFFSession) recordRead(src ttffSource, d time.Duration, n int, off int
 		}
 		if prev := s.lastOff.Load(); prev > 0 {
 			if b := gc(); b != nil && streampolicy.ShouldInterruptForSeek(prev, off, b.ReadAheadBudget) {
-				seek = true
+				s.restartGrace(nowN)
 				s.seekCount.Add(1)
 				ttffStats.seekLatency.Add(d)
 			}
@@ -214,16 +222,21 @@ func (s *TTFFSession) recordRead(src ttffSource, d time.Duration, n int, off int
 			// and streampolicy.ShouldInterruptForSeek ignores prevOff<=0). A jump beyond the
 			// read-ahead budget from the header is a real seek.
 			if b := gc(); b != nil && off > b.ReadAheadBudget {
-				seek = true
+				s.restartGrace(nowN)
 				s.seekCount.Add(1)
 				ttffStats.seekLatency.Add(d)
 			}
 		}
 		s.lastOff.Store(off)
 	}
-	// A seek waits for a cold region whatever the swarm: scrubbing must not condemn a release.
-	if start := nowN - int64(d); !seek && d > ttffStallDuration && start-s.openedAt.Load() >= int64(playbackGrace) {
-		s.noteLateStall(start, nowN)
+	if s.playStart.Load() != 0 {
+		grace := s.graceUntil.Load()
+		if e := nowN - max(prevRead, grace); e > 0 {
+			s.lateNS.Add(e)
+		}
+		if start := nowN - int64(d); d > ttffStallDuration && start >= grace {
+			s.noteLateStall(start, nowN)
+		}
 	}
 	if d > ttffStallDuration {
 		s.stallCount.Add(1)
@@ -237,7 +250,18 @@ func (s *TTFFSession) recordRead(src ttffSource, d time.Duration, n int, off int
 	}
 }
 
-// noteLateStall adds one stall past the start. Stalls overlap (the kernel keeps several reads
+// restartGrace gives the waits of the next playbackGrace to the start or a seek.
+func (s *TTFFSession) restartGrace(nowN int64) {
+	until := nowN + int64(playbackGrace)
+	for {
+		cur := s.graceUntil.Load()
+		if until <= cur || s.graceUntil.CompareAndSwap(cur, until) {
+			return
+		}
+	}
+}
+
+// noteLateStall adds one stall past the grace. Stalls overlap (the kernel keeps several reads
 // outstanding, and a starved player's all wait on the same bytes) and are seen in the order they
 // end, so the blocked time grows by what each adds to the current run of overlapping stalls, at
 // either end. ponytail: a stall spanning several earlier runs counts the oldest ones twice; an
@@ -397,23 +421,24 @@ func (s *TTFFSession) closeSession() {
 }
 
 const (
-	playbackGrace   = time.Minute      // the start: cold-start and header waits say nothing about the swarm
-	playbackMaxPace = 2                // reading faster than twice the bitrate is a bulk read, not a player
+	playbackGrace   = time.Minute      // after the start or a seek: cold-region waits say nothing about the swarm
+	playbackMaxPace = 1.25             // a player reads ahead of the bitrate only by its buffer
 	slowStall       = 10 * time.Second // one wait past the start longer than this is a visible rebuffer
 	slowBlocked     = 0.10             // or reads waiting this share of the time past the start
-	slowJudgeSpan   = time.Minute      // the time past the start the share needs to be judged
+	slowJudgeSpan   = time.Minute      // the time past the grace the share needs to be judged
 	slowWindow      = 14 * 24 * time.Hour
 )
 
 // sessionFacts is what a finished session tells about its release's speed.
 type sessionFacts struct {
-	dur        time.Duration // open to last read
+	dur        time.Duration // playback start to last read; 0 when it never started
 	bytes      int64
 	seeks      int64
 	bitrate    int64         // the film's bytes/s; 0 unknown
-	lateStall  time.Duration // longest read wait after the start, seeks excluded
-	lateBlock  time.Duration // wall time reads waited after the start, seeks excluded
-	lateFailed bool          // a read gave up after the start
+	late       time.Duration // time past the grace (the first minute after the start and each seek)
+	lateStall  time.Duration // longest stall past the grace
+	lateBlock  time.Duration // wall time spent in stalls past the grace
+	lateFailed bool          // a read gave up past the grace
 }
 
 // playbackVerdict decides whether a session was a real playback and, if so, why it was slow ("" when
@@ -421,23 +446,24 @@ type sessionFacts struct {
 // one of the three: an ffprobe lasts seconds, a chapter scan seeks all over, and a subtitle extraction
 // reads the file in order but as fast as it arrives (153 MB in 17 s with 12 stalls), and the
 // read-ahead that hides the swarm's gaps from a player cannot get ahead of it. Without the film's
-// bitrate there is no pace, so no verdict. Slow, past the first minute: a read gave up, one wait
-// exceeded slowStall, or reads waited more than slowBlocked of the time (the swarm below the bitrate
-// keeps the player waiting; a pause keeps it reading nothing, which counts as time but not as waiting).
+// bitrate there is no pace, so no verdict. ponytail: a bulk reader on a swarm under 1.25x the
+// bitrate passes as a player and stalls throughout; marking subtools' reads (its webhook) would
+// close that. Slow, past the grace: a read gave up, one stall exceeded slowStall, or stalls took more
+// than slowBlocked of the time (the swarm below the bitrate keeps the player waiting; a pause
+// keeps it reading nothing, which counts as time but not as waiting).
 func playbackVerdict(f sessionFacts) (real bool, slow string) {
 	if f.dur < playbackGrace || f.bitrate <= 0 || f.bytes < ttffProbeMinRead ||
 		f.seeks > 2+int64(f.dur/time.Minute) ||
 		float64(f.bytes)/f.dur.Seconds() > playbackMaxPace*float64(f.bitrate) {
 		return false, ""
 	}
-	late := f.dur - playbackGrace
 	switch {
 	case f.lateFailed:
 		return true, "a read gave up"
 	case f.lateStall > slowStall:
 		return true, fmt.Sprintf("a read waited %s", f.lateStall.Round(time.Second))
-	case late >= slowJudgeSpan && f.lateBlock.Seconds() > slowBlocked*late.Seconds():
-		return true, fmt.Sprintf("reads waited %.0f%% of the time", 100*f.lateBlock.Seconds()/late.Seconds())
+	case f.late >= slowJudgeSpan && f.lateBlock.Seconds() > slowBlocked*f.late.Seconds():
+		return true, fmt.Sprintf("reads waited %.0f%% of the time", 100*f.lateBlock.Seconds()/f.late.Seconds())
 	}
 	return true, ""
 }
@@ -445,12 +471,16 @@ func playbackVerdict(f sessionFacts) (real bool, slow string) {
 func (s *TTFFSession) facts() sessionFacts {
 	b, _ := filmBitrates.Load(s.path)
 	bitrate, _ := b.(int64)
+	var dur time.Duration
+	if start := s.playStart.Load(); start != 0 {
+		dur = time.Duration(s.lastReadAt.Load() - start)
+	}
 	s.waitMu.Lock()
 	defer s.waitMu.Unlock()
 	return sessionFacts{
-		dur: time.Duration(s.lastReadAt.Load() - s.openedAt.Load()), bytes: s.bytesRead.Load(),
-		seeks: s.seekCount.Load(), bitrate: bitrate,
-		lateStall: s.lateMaxStall, lateBlock: s.lateBlocked, lateFailed: s.lateFailed.Load(),
+		dur: dur, bytes: s.bytesRead.Load(), seeks: s.seekCount.Load(), bitrate: bitrate,
+		late: time.Duration(s.lateNS.Load()), lateStall: s.lateMaxStall, lateBlock: s.lateBlocked,
+		lateFailed: s.lateFailed.Load(),
 	}
 }
 
@@ -620,7 +650,7 @@ func ttffReadFailed(path string) {
 	if val, ok := sessions.Load(path); ok {
 		s := val.(*TTFFSession)
 		s.readFailed.Store(true)
-		if time.Now().UnixNano()-s.openedAt.Load() >= int64(playbackGrace) {
+		if s.playStart.Load() != 0 && time.Now().UnixNano() >= s.graceUntil.Load() {
 			s.lateFailed.Store(true)
 		}
 	}
