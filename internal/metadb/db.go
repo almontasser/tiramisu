@@ -311,6 +311,10 @@ CREATE TABLE IF NOT EXISTS metadata_failures (
 	}
 	_, _ = d.db.Exec(`INSERT OR IGNORE INTO schema_version (version, description) VALUES (8, 'add episode_gaps.last_attempt')`)
 
+	if err := d.rekeyEpisodes(); err != nil {
+		return err
+	}
+
 	// Schema 11, additive: a playback state remembers the audio projection's
 	// caller-supplied identity, so a music webhook can match the session after a
 	// restart the way an IMDb id matches a movie.

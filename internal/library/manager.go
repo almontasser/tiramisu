@@ -357,10 +357,10 @@ func (m *Manager) Add(ctx context.Context, req AddRequest) (*AddResponse, error)
 	// shares the show and locks its own key, so filing a season episode by episode
 	// still runs in parallel.
 	if kind == "tv" {
-		show := "show:" + EpisodeKey(req.Title, 0, 0)
+		show := "show:" + ShowKey(req.Title, req.FirstAirDate)
 		if req.Episode > 0 {
 			defer m.showLocks.RLock(show)()
-			defer m.hashLocks.Lock("ep:" + EpisodeKey(req.Title, req.Season, req.Episode))()
+			defer m.hashLocks.Lock("ep:" + EpisodeKey(req.Title, req.FirstAirDate, req.Season, req.Episode))()
 		} else {
 			defer m.showLocks.Lock(show)()
 		}
@@ -472,7 +472,7 @@ func (m *Manager) alreadyPresent(kind, hash string, req AddRequest) ([]AddedFile
 	if req.Episode <= 0 {
 		return nil, nil
 	}
-	path := filepath.Join(m.cfg.TVDir, ShowFolderName(req.Title, req.FirstAirDate),
+	path := filepath.Join(ShowDir(m.cfg.TVDir, req.Title, req.FirstAirDate),
 		fmt.Sprintf("Season.%02d", req.Season),
 		EpisodeFilename(req.Title, req.Season, req.Episode, hash[:8]))
 	if _, err := os.Stat(path); err != nil {
@@ -718,7 +718,7 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash, magnet 
 		return wanted[i].episode < wanted[j].episode
 	})
 
-	showDir := filepath.Join(m.cfg.TVDir, ShowFolderName(req.Title, req.FirstAirDate))
+	showDir := ShowDir(m.cfg.TVDir, req.Title, req.FirstAirDate)
 	var out []AddedFile
 	// What this call found already in place. The stubs it overwrote must survive a
 	// rollback, and the episodes a previous release left elsewhere are only deleted
@@ -739,7 +739,7 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash, magnet 
 					m.cfg.Logger.Printf("[LibraryAPI] WARNING: cannot undo %s: %v", f.Path, err)
 				}
 			}
-			key := EpisodeKey(req.Title, f.Season, f.Episode)
+			key := EpisodeKey(req.Title, req.FirstAirDate, f.Season, f.Episode)
 			var err error
 			if prior[i].hadEntry {
 				err = m.cfg.Registry.UpsertEpisode(key, prior[i].entry)
@@ -755,7 +755,7 @@ func (m *Manager) addEpisodes(ctx context.Context, req AddRequest, hash, magnet 
 	for _, w := range wanted {
 		seasonDir := filepath.Join(showDir, fmt.Sprintf("Season.%02d", w.season))
 		path := filepath.Join(seasonDir, EpisodeRangeFilename(req.Title, w.season, w.episode, w.last, hash[:8]))
-		key := EpisodeKey(req.Title, w.season, w.episode)
+		key := EpisodeKey(req.Title, req.FirstAirDate, w.season, w.episode)
 
 		// Read the previous state before touching anything: a registry we cannot read
 		// is a registry we cannot restore, so the add stops here rather than
