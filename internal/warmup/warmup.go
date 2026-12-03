@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"tiramisu/internal/library"
 )
 
 // FileSize is the per-file head cache cap. Set at init from config, default 64 MB.
@@ -222,6 +224,10 @@ func InitDiskWarmup(quotaGB int64, useDisk bool, dir string) {
 	if DiskWarmup = New(dir, FileSize, quotaGB); DiskWarmup != nil {
 		logf.Printf("[DiskWarmup] Active — dir=%s quota=%dGB warmup=%dMB", dir, quotaGB, FileSize/1024/1024)
 	}
+	// The cache dir and its contents are written by this process, which may be
+	// running as root. Hand them to the same owner the stub tree uses so the
+	// operator can prune the cache without sudo.
+	library.ApplyOwner(dir)
 }
 
 // New opens a warmup cache in dir with the head size and quota given (0 = the defaults) and
@@ -584,6 +590,7 @@ func (d *DiskWarmupCache) processWrite(hash string, fileID int, data []byte, off
 			logf.Printf("[DiskWarmup] Error creating file: %v", err)
 			return
 		}
+		library.ApplyOwner(path)
 		d.storeNewHandle(path, f)
 		d.indexAdd(path)
 		d.warmupStarts.Store(path, time.Now())
@@ -812,12 +819,14 @@ func (d *DiskWarmupCache) WriteTail(hash string, fileID int, data []byte, absolu
 		// O_EXCL: a concurrent first write that lost the race must not truncate the winner's bytes.
 		f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0644)
 		if err == nil {
+			library.ApplyOwner(path)
 			atomic.AddInt64(&d.totalSize, tailLen)
 			d.storeNewHandle(path, f)
 			logf.Printf("[DiskWarmup] TAIL STARTING %s at relOffset %d", filepath.Base(path), relOffset)
 		} else if !os.IsExist(err) {
 			return
 		}
+
 	}
 
 	ch, err := d.getHandle(path)

@@ -173,7 +173,7 @@ func WriteStub(path, streamURL string, size int64, magnet, imdbID string) error 
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+	if err := mkdirAllOwned(filepath.Dir(path)); err != nil {
 		return err
 	}
 	return WriteStubData(path, data)
@@ -181,7 +181,8 @@ func WriteStub(path, streamURL string, size int64, magnet, imdbID string) error 
 
 // WriteStubData writes a stub only when its content changes, through a rename. The stub's mtime
 // is the virtual file's mtime: rewriting identical content made Plex re-analyse the file, and an
-// in-place write let a concurrent lookup read truncated JSON and answer ENOENT.
+// in-place write let a concurrent lookup read truncated JSON and answer ENOENT. A written stub
+// takes the configured owner.
 func WriteStubData(path string, data []byte) error {
 	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, data) {
 		return nil
@@ -202,6 +203,7 @@ func WriteStubData(path string, data []byte) error {
 		os.Remove(tmp)
 		return werr
 	}
+	chownPath(tmp)
 	if err := os.Rename(tmp, path); err != nil {
 		os.Remove(tmp)
 		return err
