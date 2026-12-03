@@ -118,6 +118,12 @@ func (m *Manager) Inspect(ctx context.Context, req InspectRequest) (*InspectResp
 	if err != nil {
 		return nil, err
 	}
+	// A Usenet release has no torrent to read: adding it to look would file it from its NZB,
+	// which counts a grab. Its candidate in the search says what it is.
+	if u, ok := m.cfg.GoStorm.(interface{ IsUsenet(string) bool }); ok && u.IsUsenet(hash) {
+		return nil, errf(http.StatusUnprocessableEntity,
+			"%s is a Usenet release, not a torrent: inspect reads torrents only; file it with add_release, which reads it from its NZB", hash)
+	}
 	file, err := releaseFile(req.TorrentFile, hash)
 	if err != nil {
 		return nil, err

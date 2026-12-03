@@ -113,6 +113,20 @@ func (b *realBackend) ShowTitles(ctx context.Context, cfg engines.SearchConfig, 
 	return name, details.FirstAirDate, known, nil
 }
 
+func (b *realBackend) SeasonEpisodes(ctx context.Context, tmdbID, season int) ([]int, error) {
+	eps, err := b.tmdb().TVSeasonEpisodes(ctx, tmdbID, season)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]int, 0, len(eps))
+	for _, ep := range eps {
+		if ep.EpisodeNumber > 0 {
+			out = append(out, ep.EpisodeNumber)
+		}
+	}
+	return out, nil
+}
+
 func (b *realBackend) ShowIsAnime(ctx context.Context, tmdbID int) (bool, error) {
 	c := b.config()
 	if !c.AnimeEnabled {
@@ -179,7 +193,7 @@ func (s *server) registerSearch(srv *sdk.Server) {
 	}, s.resolveTitle)
 	sdk.AddTool(srv, &sdk.Tool{
 		Name:        "search_releases",
-		Description: "Start a release search with the deployment's own scoring profile (the same pipeline as the sync: Prowlarr + Torrentio, gates, score). Returns a job_id; poll get_job. Takes minutes on slow indexers.",
+		Description: "Start a release search with the deployment's own scoring profile (the same pipeline as the sync: the tagged Prowlarr indexers, torrent and Usenet, plus Torrentio when torrentio_url is set; gates, score). Returns a job_id; poll get_job. Takes minutes on slow indexers.",
 	}, s.searchReleases)
 	sdk.AddTool(srv, &sdk.Tool{
 		Name:        "get_job",

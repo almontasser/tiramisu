@@ -131,6 +131,13 @@ func (s *server) addRelease(ctx context.Context, _ *sdk.CallToolRequest, in AddI
 				return nil, fmt.Errorf("anime check: %w", err)
 			}
 			req.Anime = anime
+			// A pack whose files carry no SxxEyy ("[Group] Title - 05.mkv") is numbered against
+			// TMDB's numbers for the season. Without them only an exact 1..n batch is numbered.
+			if req.Episode == 0 && req.Season > 0 {
+				if nums, err := s.deps.Backend.SeasonEpisodes(ctx, showID, req.Season); err == nil {
+					req.SeasonEpisodes = nums
+				}
+			}
 		}
 		if download != "" {
 			// Only the release's own file: library refuses another hash with a 400.

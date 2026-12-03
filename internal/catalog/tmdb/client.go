@@ -438,6 +438,41 @@ func (c *Client) FindTVByIMDB(ctx context.Context, imdbID string) (TVShow, error
 	return result.TVResults[0], nil
 }
 
+// FindTVByTVDB returns the show behind a TVDB id, as the Usenet indexers tag their releases.
+func (c *Client) FindTVByTVDB(ctx context.Context, tvdbID int) (TVShow, error) {
+	var result struct {
+		TVResults []TVShow `json:"tv_results"`
+	}
+	u := fmt.Sprintf("%s/find/%d?api_key=%s&external_source=tvdb_id", baseURL, tvdbID, c.apiKey)
+	if err := c.getJSON(ctx, u, 1<<20, &result); err != nil {
+		return TVShow{}, err
+	}
+	if len(result.TVResults) == 0 {
+		return TVShow{}, fmt.Errorf("%w: no TV show for TVDB %d", ErrNotFound, tvdbID)
+	}
+	return result.TVResults[0], nil
+}
+
+// Episode is one episode of a season as TMDB numbers and dates it.
+type Episode struct {
+	SeasonNumber  int    `json:"season_number"`
+	EpisodeNumber int    `json:"episode_number"`
+	AirDate       string `json:"air_date"`
+}
+
+// TVSeasonEpisodes lists a season's episodes: the numbers TMDB files them under (absolute in
+// a season such as ONE PIECE S23) and their air dates.
+func (c *Client) TVSeasonEpisodes(ctx context.Context, tmdbID, season int) ([]Episode, error) {
+	var result struct {
+		Episodes []Episode `json:"episodes"`
+	}
+	u := fmt.Sprintf("%s/tv/%d/season/%d?api_key=%s", baseURL, tmdbID, season, c.apiKey)
+	if err := c.getJSON(ctx, u, 8<<20, &result); err != nil {
+		return nil, err
+	}
+	return result.Episodes, nil
+}
+
 // FindByIMDB returns the movies and shows TMDB files under this IMDb id.
 func (c *Client) FindByIMDB(ctx context.Context, imdbID string) ([]Movie, []TVShow, error) {
 	var result struct {
@@ -553,11 +588,15 @@ type TVDetail struct {
 	NextEpisodeToAir *NextEpisode `json:"next_episode_to_air"`
 	EpisodeRunTime   []int        `json:"episode_run_time"`
 	LastEpisodeToAir *struct {
-		Runtime int `json:"runtime"`
+		Runtime       int `json:"runtime"`
+		SeasonNumber  int `json:"season_number"`
+		EpisodeNumber int `json:"episode_number"`
 	} `json:"last_episode_to_air"`
-	NumberOfSeasons int         `json:"number_of_seasons"`
-	Seasons         []Season    `json:"seasons"`
-	WatchProviders  interface{} `json:"watch/providers"`
+	NumberOfSeasons int `json:"number_of_seasons"`
+	// Type is TMDB's show type: "Scripted", "Reality", "Talk Show", "News"...
+	Type           string      `json:"type"`
+	Seasons        []Season    `json:"seasons"`
+	WatchProviders interface{} `json:"watch/providers"`
 	// What the fork's anime rule reads (engines.AnimeShow).
 	OriginalLanguage string `json:"original_language"`
 	Genres           []struct {

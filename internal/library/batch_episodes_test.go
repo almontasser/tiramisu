@@ -15,7 +15,7 @@ func TestBatchEpisodesNumbersAFanSubBatch(t *testing.T) {
 	if got := packEpisodes(files); len(got) != 0 {
 		t.Fatalf("packEpisodes named %d files without SxxEyy", len(got))
 	}
-	got := batchEpisodes(files, 1)
+	got := batchEpisodes(files, 1, nil)
 	want := map[int]int{1: 1, 2: 2, 3: 3}
 	if len(got) != len(want) {
 		t.Fatalf("got %+v; want episodes 1-3", got)
@@ -30,7 +30,7 @@ func TestBatchEpisodesNumbersAFanSubBatch(t *testing.T) {
 		{ID: 2, Path: "[VCB-Studio] Harem Camp!/[VCB-Studio] Harem Camp! [02][Ma10p_1080p][x265_flac].mkv"},
 		{ID: 3, Path: "[VCB-Studio] Harem Camp!/SPs/[VCB-Studio] Harem Camp! [Menu01][Ma10p_1080p][x265].mkv"},
 	}
-	if got := batchEpisodes(vcb, 2); len(got) != 2 || got[0].season != 2 {
+	if got := batchEpisodes(vcb, 2, nil); len(got) != 2 || got[0].season != 2 {
 		t.Fatalf("VCB batch: got %+v; want S02E01-E02", got)
 	}
 }
@@ -53,7 +53,7 @@ func TestBatchEpisodesRefusesWhatItCannotNumber(t *testing.T) {
 			{ID: 1, Path: "[G] T [1080p].mkv"},
 		},
 	} {
-		if got := batchEpisodes(files, 1); len(got) != 0 {
+		if got := batchEpisodes(files, 1, nil); len(got) != 0 {
 			t.Errorf("%s: got %+v; want nothing", name, got)
 		}
 	}

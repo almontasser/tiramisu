@@ -186,6 +186,9 @@ type AddRequest struct {
 	// add_release set it). It goes to the anime tree unless the show is already filed as tv,
 	// which a split would leave in two libraries. Not part of the HTTP contract.
 	Anime bool `json:"-"`
+	// SeasonEpisodes are TMDB's episode numbers of Season, for a pack whose files carry no
+	// SxxEyy (add_release fills them in): see batchEpisodes. Not part of the HTTP contract.
+	SeasonEpisodes []int `json:"-"`
 }
 
 // AddedFile is one stub written to disk.
@@ -707,22 +710,42 @@ func packEpisodes(files []FileStat) []episodeFile {
 }
 
 // reBatchEpisode reads the number a fan-sub batch gives each file instead of an SxxEyy:
-// "Title - 03 [1080p].mkv", "Title - 03v2.mkv" or "Title [03][1080p].mkv".
-var reBatchEpisode = regexp.MustCompile(`\s-\s(\d{1,3})(?:v\d)?(?:[\s\[(.]|$)|\[(\d{1,3})(?:v\d)?\]`)
+// "Title - 03 [1080p].mkv", "Title - 03v2.mkv", "Title - 1157.mkv" (an absolute number),
+// "Title Ep03.mkv" or "Title [03][1080p].mkv".
+var reBatchEpisode = regexp.MustCompile(`\s-\s(\d{1,4})(?:v\d)?(?:[\s\[(.]|$)|\[(\d{1,3})(?:v\d)?\]|(?i:\bEp\.?\s?)(\d{1,4})(?:v\d)?\b`)
 
 // reBatchExtra names the files a batch carries beside its episodes: creditless openings and
-// endings, promos, menus.
-var reBatchExtra = regexp.MustCompile(`(?i)\bNC(OP|ED)|\b(OP|ED|PV|CM)\s?\d{0,2}\b|\b(preview|menu|trailer|teaser|ova|oad|special)s?\d*\b`)
+// endings, promos, menus, specials and shop bonuses. The old Seerr bridge's RE_NOT_EPISODE
+// (stack migrate/seerr-bridge.py before f3bf345) is the reference list.
+var reBatchExtra = regexp.MustCompile(`(?i)\bNC(OP|ED)|\b(OP|ED|PV|CM|SP)\s?\d{0,2}\b|\b(preview|menu|trailer|teaser|ova|oad|special)s?\d*\b|tokuten|特典`)
+
+// BatchEpisodeNumber is the episode number a fan-sub file name carries instead of an SxxEyy
+// (" - NN", " - NNvN", " EpNN", "[NN]"), and false for a name with none or an extra (NCOP,
+// PV, menu, special...).
+func BatchEpisodeNumber(name string) (int, bool) {
+	stem := strings.TrimSuffix(name, filepath.Ext(name))
+	if reBatchExtra.MatchString(stem) {
+		return 0, false
+	}
+	m := reBatchEpisode.FindStringSubmatch(stem)
+	if m == nil {
+		return 0, false
+	}
+	n, _ := strconv.Atoi(m[1] + m[2] + m[3])
+	return n, n > 0
+}
 
 // reBatchExtraDir is the folder a batch keeps its extras in (VCB-Studio's "SPs").
 var reBatchExtraDir = regexp.MustCompile(`(?i)(^|/)(sps?|cds|scans)(/|$)`)
 
 // batchEpisodes numbers a batch whose files carry no SxxEyy ("[Group] Title - 01.mkv", the
-// Sukebei and Nyaa naming) as episodes of season. Only an unambiguous batch is numbered:
-// every episode file must carry one number, none twice, and the numbers must be exactly
-// 1..n. A batch numbered from 13 on (a second cour) or absolutely is refused, nil, since the
-// season's own numbering cannot be told from its names.
-func batchEpisodes(files []FileStat, season int) []episodeFile {
+// Sukebei and Nyaa naming) as episodes of season. Only an unambiguous batch is numbered: every
+// episode file must carry one number, none twice. tmdb are TMDB's episode numbers for the
+// season (owner decision 10): when TMDB numbers the season from 1, every number must fit its
+// count; when it numbers it absolutely (ONE PIECE S23 runs 1157 on), every number must be one
+// of TMDB's (the numbering guard). Without them the numbers must be exactly 1..n. Anything else
+// is refused, nil: a batch numbered from 13 on (a second cour) cannot be told from its names.
+func batchEpisodes(files []FileStat, season int, tmdb []int) []episodeFile {
 	var out []episodeFile
 	seen := map[int]bool{}
 	for _, f := range files {
@@ -734,16 +757,26 @@ func batchEpisodes(files []FileStat, season int) []episodeFile {
 		if reBatchExtra.MatchString(stem) || reBatchExtraDir.MatchString(filepath.ToSlash(filepath.Dir(f.Path))) {
 			continue
 		}
-		m := reBatchEpisode.FindStringSubmatch(stem)
-		if m == nil {
-			return nil
-		}
-		n, _ := strconv.Atoi(m[1] + m[2])
-		if n <= 0 || seen[n] {
+		n, ok := BatchEpisodeNumber(base)
+		if !ok || seen[n] {
 			return nil
 		}
 		seen[n] = true
 		out = append(out, episodeFile{f, season, n, n})
+	}
+	if len(tmdb) > 0 {
+		known := map[int]bool{}
+		absolute := false
+		for _, n := range tmdb {
+			known[n] = true
+			absolute = absolute || n > len(tmdb)
+		}
+		for n := range seen {
+			if (absolute && !known[n]) || (!absolute && n > len(tmdb)) {
+				return nil
+			}
+		}
+		return out
 	}
 	for i := 1; i <= len(out); i++ {
 		if !seen[i] {
@@ -773,7 +806,7 @@ func (m *Manager) addEpisodes(ctx context.Context, kind string, req AddRequest, 
 	} else {
 		wanted = packEpisodes(info.FileStats)
 		if len(wanted) == 0 && req.Season > 0 {
-			wanted = batchEpisodes(info.FileStats, req.Season)
+			wanted = batchEpisodes(info.FileStats, req.Season, req.SeasonEpisodes)
 		}
 		if len(wanted) == 0 {
 			return nil, errf(http.StatusUnprocessableEntity, "no episode file could be named in this torrent")
