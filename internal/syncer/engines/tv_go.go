@@ -39,9 +39,12 @@ type TVGoEngine struct {
 	plexTVLib int
 	mediasrv  mediaserver.Client
 	tvDir     string
-	stateDir  string
-	limiter   *rate.Limiter
-	logger    *log.Logger
+	// animeDir is the anime tree, a sibling of tvDir. Empty disables the split
+	// and every series is filed under tvDir, which is upstream's behaviour.
+	animeDir string
+	stateDir string
+	limiter  *rate.Limiter
+	logger   *log.Logger
 
 	registry map[string]TVEpisodeEntry
 	db       *metadb.DB // V1.7.1: Optional SQLite backend
@@ -51,6 +54,10 @@ type TVGoEngine struct {
 	processedThisRun map[string]bool
 	stats            TVSyncStats
 
+	// name is the scheduler job this engine runs as, and mode the series its
+	// runs cover (see TVSyncMode). Nil mode covers every series.
+	name string
+	mode func() TVSyncMode
 	// deadEpisodeKeys holds the episodes whose torrent stopped resolving its metadata.
 	// They stay in the registry - deregistering would have cleanupOrphanedFiles delete
 	// their stubs at the end of the run - but every quality comparison must treat them
@@ -72,6 +79,7 @@ type TVGoEngine struct {
 	blacklistStore BlacklistStore
 
 	// runMu serializes Run and Focus; focusQueue holds the requests that found it taken.
+	// seriesMu, taken inside it, serializes them across the TV and anime engines.
 	runMu      sync.Mutex
 	focusMu    sync.Mutex
 	focusQueue []FocusRequest
@@ -87,6 +95,15 @@ type TVGoEngine struct {
 	exclLanguages map[string]bool
 
 	weights config.TVWeights
+
+	maxSeasons int
+
+	// Anime routing. A show passing every configured test is filed under
+	// animeDir rather than tvDir. The tests are ANDed on purpose: TMDB genre 16
+	// alone is "Animation", which is as true of The Simpsons as of Cowboy Bebop.
+	animeEnabled   bool
+	animeGenreIDs  map[int]bool
+	animeLanguages map[string]bool
 
 	// knownTitles caches a show's TMDB aliases for the process lifetime, not per
 	// run: aliases change rarely, and refetching ~100 shows every run would cost
@@ -116,6 +133,10 @@ type TVSyncStats struct {
 
 // TVEngineConfig holds config for the TV engine.
 type TVEngineConfig struct {
+	// Name is the scheduler job, and names the log file.
+	Name string
+	// Mode chooses the series a run covers; nil covers every series.
+	Mode            func() TVSyncMode
 	GoStormURL      string
 	Torrents        Backend // the engine (stub URLs still use GoStormURL)
 	TMDBAPIKey      string
@@ -125,16 +146,25 @@ type TVEngineConfig struct {
 	MediaServerType string
 	PlexTVLib       int
 	TVDir           string
-	StateDir        string
-	LogsDir         string
-	ProwlarrCfg     prowlarr.ConfigProwlarr
+	// AnimeDir is the anime tree. Empty means no split: every series is filed
+	// under TVDir, exactly as upstream does.
+	AnimeDir       string
+	AnimeEnabled   bool
+	AnimeGenreIDs  []int
+	AnimeLanguages []string
+	StateDir       string
+	LogsDir        string
+	ProwlarrCfg    prowlarr.ConfigProwlarr
 	// InvalidatePath, when set, is called after removing a stub file/dir so the FUSE
 	// layer drops its cached state for it (see main.invalidateSyncRemovedPath).
 	InvalidatePath func(string)
 	Language       config.LanguageConfig
 	Weights        config.TVWeights
-	AudioRegistry  library.AudioRegistry
-	Release        ReleaseFunc
+	// MaxSeasons caps how many of the most recent seasons are considered.
+	// <= 0 means every season.
+	MaxSeasons    int
+	AudioRegistry library.AudioRegistry
+	Release       ReleaseFunc
 }
 
 // TV thresholds
@@ -184,11 +214,119 @@ var (
 
 var tvExcludedGenreIDs = map[int]bool{99: true, 10763: true, 10764: true, 10767: true, 16: true}
 
+// tmdbGenreAnimation is TMDB's "Animation". It sits in the excluded set above
+// because upstream has nowhere to file anime — every series lands in tv/ — not
+// because animation is unwanted. An anime tree is what makes it admissible.
+const tmdbGenreAnimation = 16
+
+// isAnimeShow reports whether a show belongs in the anime tree. Every configured
+// test must pass: the genre alone is "Animation", which is as true of The
+// Simpsons as of Cowboy Bebop, so the original language is what separates the
+// two. An empty rule set means that test is not applied.
+func (e *TVGoEngine) isAnimeShow(show tmdb.TVShow) bool {
+	return e.animeEnabled && animeRule(e.animeGenreIDs, e.animeLanguages, show.Language, show.GenreIDs)
+}
+
+// AnimeShow is isAnimeShow for a caller outside a sync, with the configuration's lists.
+func AnimeShow(genreIDs []int, languages []string, language string, showGenres []int) bool {
+	return animeRule(intSet(genreIDs), langSet(languages), language, showGenres)
+}
+
+func animeRule(genres map[int]bool, langs map[string]bool, language string, showGenres []int) bool {
+	if len(langs) > 0 && !langs[strings.ToLower(language)] {
+		return false
+	}
+	if len(genres) == 0 {
+		return true
+	}
+	for _, gid := range showGenres {
+		if genres[gid] {
+			return true
+		}
+	}
+	return false
+}
+
+func intSet(ids []int) map[int]bool {
+	m := make(map[int]bool, len(ids))
+	for _, id := range ids {
+		m[id] = true
+	}
+	return m
+}
+
+func langSet(langs []string) map[string]bool {
+	m := make(map[string]bool, len(langs))
+	for _, l := range langs {
+		m[strings.ToLower(strings.TrimSpace(l))] = true
+	}
+	return m
+}
+
+// showDir is the tree a show's stubs belong in.
+func (e *TVGoEngine) showDir(show tmdb.TVShow) string {
+	if e.isAnimeShow(show) {
+		return e.animeDir
+	}
+	return e.tvDir
+}
+
+// roots is every tree this engine writes into. Walks that reconcile the
+// registry against disk must cover all of them: one that walked only tvDir
+// would find every anime stub unregistered and delete it as orphaned.
+func (e *TVGoEngine) roots() []string {
+	if e.animeEnabled && e.animeDir != "" && e.animeDir != e.tvDir {
+		return []string{e.tvDir, e.animeDir}
+	}
+	return []string{e.tvDir}
+}
+
+// walkRoots walks every tree the engine writes into, skipping any that does not
+// exist yet. Every reconciliation pass must go through this rather than walking
+// tvDir directly: cleanupOrphanedFiles deletes each .mkv it finds that is not in
+// the registry, so a walk that missed the anime tree would be harmless, but one
+// that missed it while the registry held its episodes would not — and
+// populateRegistryFromExisting would silently rebuild a registry with no anime
+// in it at all.
+func (e *TVGoEngine) walkRoots(fn filepath.WalkFunc) {
+	for _, root := range e.roots() {
+		if _, err := os.Stat(root); err != nil {
+			continue
+		}
+		filepath.Walk(root, fn)
+	}
+}
+
+// isRoot reports whether path is one of the trees themselves, as opposed to
+// something inside one. The empty-directory sweep uses it so it never removes a
+// tree root that happens to be empty.
+func (e *TVGoEngine) isRoot(path string) bool {
+	for _, r := range e.roots() {
+		if path == r {
+			return true
+		}
+	}
+	return false
+}
+
 // NewTVGoEngine creates a new Go TV sync engine.
 func NewTVGoEngine(cfg TVEngineConfig, db *metadb.DB) *TVGoEngine {
-	logPath := filepath.Join(cfg.LogsDir, "tv-sync.log")
+	// Each job logs to its own file: tv-sync.log, anime-sync.log.
+	name := cfg.Name
+	if name == "" {
+		name = "tv"
+	}
+	prefix := "[TVSync] "
+	if name != "tv" {
+		prefix = "[" + strings.ToUpper(name[:1]) + name[1:] + "Sync] "
+	}
+	logPath := filepath.Join(cfg.LogsDir, name+"-sync.log")
 	logFile, _ := os.OpenFile(logPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
-	logger := log.New(io.MultiWriter(os.Stdout, logFile), "[TVSync] ", log.LstdFlags)
+	logger := log.New(io.MultiWriter(os.Stdout, logFile), prefix, log.LstdFlags)
+
+	// Anime routing rules, resolved once. The split stays off unless a tree is
+	// configured: with no AnimeDir there is nowhere to file to.
+	animeGenres, animeLangs := intSet(cfg.AnimeGenreIDs), langSet(cfg.AnimeLanguages)
 
 	e := &TVGoEngine{
 		gostorm:          NewGoStormClient(cfg.Torrents, cfg.GoStormURL),
@@ -200,6 +338,10 @@ func NewTVGoEngine(cfg TVEngineConfig, db *metadb.DB) *TVGoEngine {
 		plexTVLib:        cfg.PlexTVLib,
 		mediasrv:         mediaserver.New(cfg.MediaServerType, cfg.PlexURL, cfg.PlexToken),
 		tvDir:            cfg.TVDir,
+		animeDir:         cfg.AnimeDir,
+		animeEnabled:     cfg.AnimeEnabled && cfg.AnimeDir != "",
+		animeGenreIDs:    animeGenres,
+		animeLanguages:   animeLangs,
 		stateDir:         cfg.StateDir,
 		limiter:          rate.NewLimiter(rate.Every(500*time.Millisecond), 1),
 		logger:           logger,
@@ -213,6 +355,7 @@ func NewTVGoEngine(cfg TVEngineConfig, db *metadb.DB) *TVGoEngine {
 		reExclLang:       CompileLanguageRegex(ExcludedTitleTerms(cfg.Language.ExcludedFlags), cfg.Language.ExcludedFlags),
 		exclLanguages:    ExcludedLanguageSet(cfg.Language.ExcludedFlags),
 		weights:          cfg.Weights,
+		maxSeasons:       cfg.MaxSeasons,
 		tmdbLangs:        TMDBEpisodeLanguages(cfg.Language.PreferredFlags),
 	}
 
@@ -316,6 +459,14 @@ func (e *TVGoEngine) Run(ctx context.Context) error {
 		e.runMu.Unlock()
 		e.kickFocus() // a request that arrived between the drain and the unlock
 	}()
+	for !seriesMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	defer seriesMu.Unlock() // before the drain above, which takes it per request
 	e.logger.Printf("Starting TV sync...")
 	// Re-read every run: entries added since the start (unlink, Library API) count.
 	e.reloadBlacklist()
@@ -377,14 +528,16 @@ func (e *TVGoEngine) Run(ctx context.Context) error {
 	// torrent is missing from Tentacle, restore it first. cleanupOrphanedFiles
 	// runs after so it cannot delete a file that rehydrate still needs.
 	e.rehydrateMissingTorrents(ctx)
-	e.cleanupOrphanedFiles(ctx)
-	_ = e.cleanupOrphanedTorrents(ctx)
+	if e.mergeRegistryFromDB() {
+		e.cleanupOrphanedFiles(ctx)
+		_ = e.cleanupOrphanedTorrents(ctx)
+	}
 
 	e.logger.Printf("TV sync complete: %d shows, %d episodes created, %d skipped, %d upgrades",
 		e.stats.Shows, e.stats.EpisodesCreated, e.stats.EpisodesSkipped, e.stats.Upgrades)
 
-	// Notify the media server. Plex skips this without a section ID; Jellyfin refreshes
-	// every library and ignores it.
+	// Notify the media server. Plex skips this without a section ID; Jellyfin skips
+	// it too, because each stub written or removed was already reported to it.
 	if e.stats.EpisodesCreated > 0 {
 		if err := e.mediasrv.RefreshLibrary(context.Background(), e.plexTVLib); err != nil {
 			e.logger.Printf("Warning: media server library refresh failed: %v", err)
@@ -392,6 +545,35 @@ func (e *TVGoEngine) Run(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// mergeRegistryFromDB reads into the registry the episodes filed since the run
+// loaded it, and reports whether cleanup is safe. Cleanup deletes every stub the
+// registry does not list, and the Seerr bridge and the hourly episode job file
+// episodes through the Library API while a run of several hours is working: from
+// the copy loaded at the start, cleanup would delete all of them. Database rows
+// win over this run's copy; entries only the copy holds, such as the stubs
+// adopted at the start of the run, stay. Without a readable database, cleanup is
+// skipped rather than run blind.
+func (e *TVGoEngine) mergeRegistryFromDB() bool {
+	if e.db == nil {
+		return true
+	}
+	entries, err := e.db.AllEpisodes()
+	if err != nil {
+		e.logger.Printf("Warning: cannot reread the registry, skipping cleanup: %v", err)
+		return false
+	}
+	for _, entry := range entries {
+		e.registry[entry.EpisodeKey] = TVEpisodeEntry{
+			QualityScore: entry.QualityScore,
+			Hash:         entry.Hash,
+			FilePath:     entry.FilePath,
+			Source:       entry.Source,
+			Created:      entry.Created,
+		}
+	}
+	return true
 }
 
 // loadRegistry reads tv_episodes: the Library API and MCP write it while the engine is idle.
@@ -433,14 +615,10 @@ func (e *TVGoEngine) prepareRegistry() error {
 }
 
 func (e *TVGoEngine) populateRegistryFromExisting() {
-	if _, err := os.Stat(e.tvDir); err != nil {
-		return
-	}
-
 	var torrents []TorrentRef
 	var tsLoaded bool
 
-	filepath.Walk(e.tvDir, func(path string, info os.FileInfo, err error) error {
+	e.walkRoots(func(path string, info os.FileInfo, err error) error {
 		if err != nil || !strings.HasSuffix(strings.ToLower(path), ".mkv") {
 			return nil
 		}
@@ -600,7 +778,7 @@ func (e *TVGoEngine) discoverShows(ctx context.Context) ([]tmdb.TVShow, error) {
 			continue
 		}
 		for _, s := range shows {
-			if !seen[s.ID] && e.passesShowFilters(s) {
+			if !seen[s.ID] && e.wants(s) && e.passesShowFilters(s) {
 				seen[s.ID] = true
 				all = append(all, s)
 			}
@@ -611,7 +789,7 @@ func (e *TVGoEngine) discoverShows(ctx context.Context) ([]tmdb.TVShow, error) {
 	discShows, err := e.tmdb.DiscoverTV(ctx, "en", cutoff, "", 5)
 	if err == nil {
 		for _, s := range discShows {
-			if !seen[s.ID] && e.passesShowFilters(s) {
+			if !seen[s.ID] && e.wants(s) && e.passesShowFilters(s) {
 				seen[s.ID] = true
 				all = append(all, s)
 			}
@@ -645,11 +823,20 @@ func isShowRecent(details *tmdb.TVDetail) bool {
 }
 
 func (e *TVGoEngine) passesShowFilters(show tmdb.TVShow) bool {
-	// Genre filter
+	// Genre filter. Animation is exempt for a show this engine would file as
+	// anime: excluding it is only right while there is nowhere to put it, and
+	// with an anime tree configured the exclusion would keep that library
+	// permanently empty. Documentary, news, talk and reality stay excluded
+	// either way.
+	isAnime := e.isAnimeShow(show)
 	for _, gid := range show.GenreIDs {
-		if tvExcludedGenreIDs[gid] {
-			return false
+		if !tvExcludedGenreIDs[gid] {
+			continue
 		}
+		if isAnime && gid == tmdbGenreAnimation {
+			continue
+		}
+		return false
 	}
 
 	// Language: explicitly excluded languages are a hard reject regardless of
@@ -724,7 +911,7 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 	if numSeasons == 0 {
 		numSeasons = 5
 	}
-	maxSeasons := 2
+	maxSeasons := e.seasonWindow(numSeasons)
 	startSeason := numSeasons - maxSeasons + 1
 	if startSeason < 1 {
 		startSeason = 1
@@ -819,7 +1006,7 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 		}
 
 		t2 := time.Now()
-		count := e.processFullpack(ctx, showName, imdbID, stream, show.FirstAirDate, knownTitles)
+		count := e.processFullpack(ctx, showName, imdbID, e.showDir(show), stream, show.FirstAirDate, knownTitles)
 		e.logger.Printf("    fullpack S%02d: %d created in %v (%s)", stream.Season, count, time.Since(t2).Round(time.Millisecond), stream.Title[:min(60, len(stream.Title))])
 		if count > 0 {
 			created += count
@@ -850,7 +1037,7 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 			continue
 		}
 
-		count, tried := e.processSingle(ctx, showName, imdbID, stream, show.FirstAirDate, knownTitles)
+		count, tried := e.processSingle(ctx, showName, imdbID, e.showDir(show), stream, show.FirstAirDate, knownTitles)
 		created += count
 		// Only a release that reached the swarm counts: one skipped because its episode is
 		// already on disk costs nothing, and counting it let the episodes on disk use up the
@@ -891,6 +1078,16 @@ type TVStream struct {
 	DownloadURL   string // the indexer's link, for the .torrent of the release picked
 }
 
+// seasonWindow returns how many trailing seasons to consider. A configured
+// value of 0 or less means the whole show, expressed as numSeasons so the
+// caller's startSeason arithmetic still lands on 1.
+func (e *TVGoEngine) seasonWindow(numSeasons int) int {
+	if e.maxSeasons <= 0 {
+		return numSeasons
+	}
+	return e.maxSeasons
+}
+
 // seasonSearch is what one season's search established. Complete means every source
 // that should have answered did; RawSeen means releases naming that season came back
 // at all, before any quality gate. They are kept apart because they answer different
@@ -910,8 +1107,8 @@ type seasonSearch struct {
 // uncovered. A single show-level flag would call a season searched when nothing ever
 // asked for it.
 //
-// seasons, when non-empty, replaces the default window of the last two seasons: the
-// reaper needs the seasons a dead release actually covers, which for an old pack are
+// seasons, when non-empty, replaces the default window (seasonWindow): the reaper
+// needs the seasons a dead release actually covers, which for an old pack are
 // nowhere near the end of the show.
 func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tmdbID int, showName string, details *tmdb.TVDetail, seasons ...int) ([]TVStream, map[int]seasonSearch) {
 	numSeasons := details.NumberOfSeasons
@@ -919,7 +1116,7 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tmdbID int, 
 		numSeasons = 5
 	}
 
-	maxSeasons := 2
+	maxSeasons := e.seasonWindow(numSeasons)
 	startSeason := numSeasons - maxSeasons + 1
 	if startSeason < 1 {
 		startSeason = 1
@@ -1384,7 +1581,10 @@ func (e *TVGoEngine) pickedMagnet(ctx context.Context, stream TVStream, title st
 	return releaseMagnetFrom(ctx, e.gostorm, hash, title, src, e.logger.Printf), true
 }
 
-func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB string, stream TVStream, firstAirDate string, knownTitles []string) int {
+// targetDir is the tree this show's stubs go in: tvDir, or animeDir when the
+// show is anime. It is passed rather than read from the engine because the
+// choice is per show, and processShow is the only place that knows which.
+func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB, targetDir string, stream TVStream, firstAirDate string, knownTitles []string) int {
 	magnet, ok := e.pickedMagnet(ctx, stream, stream.Title)
 	if !ok {
 		return 0
@@ -1421,7 +1621,7 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB str
 
 	created := 0
 	skipped := 0
-	showDir := library.ShowDir(e.tvDir, showName, firstAirDate)
+	showDir := library.ShowDir(targetDir, showName, firstAirDate)
 
 	for _, vf := range videoFiles {
 		season, episode, last := library.ParseEpisodeRange(filepath.Base(vf.Path))
@@ -1478,7 +1678,7 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB str
 }
 
 // processSingle returns the episodes it created and whether it reached the swarm for this release.
-func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB string, stream TVStream, firstAirDate string, knownTitles []string) (int, bool) {
+func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targetDir string, stream TVStream, firstAirDate string, knownTitles []string) (int, bool) {
 	title := stream.Title
 	m := reTVEpNum.FindStringSubmatch(title)
 	if len(m) < 3 {
@@ -1528,7 +1728,7 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB strin
 		return 0, true
 	}
 
-	seasonDir := filepath.Join(library.ShowDir(e.tvDir, showName, firstAirDate), fmt.Sprintf("Season.%02d", season))
+	seasonDir := filepath.Join(library.ShowDir(targetDir, showName, firstAirDate), fmt.Sprintf("Season.%02d", season))
 	epFilename := library.EpisodeRangeFilename(showName, season, episode, last, hash[:8])
 	epPath := filepath.Join(seasonDir, epFilename)
 	streamURL := fmt.Sprintf("%s/stream?link=%s&index=%d&play", e.gostorm.baseURL, hash, bestFile.ID)
@@ -1686,16 +1886,12 @@ func (e *TVGoEngine) registeredElsewhere(path string, info os.FileInfo) bool {
 }
 
 func (e *TVGoEngine) cleanupOrphanedFiles(ctx context.Context) {
-	if _, err := os.Stat(e.tvDir); err != nil {
-		return
-	}
-
 	regPaths := make(map[string]bool)
 	for _, entry := range e.registry {
 		regPaths[entry.FilePath] = true
 	}
 
-	filepath.Walk(e.tvDir, func(path string, info os.FileInfo, err error) error {
+	e.walkRoots(func(path string, info os.FileInfo, err error) error {
 		if err != nil || !strings.HasSuffix(strings.ToLower(path), ".mkv") {
 			return nil
 		}
@@ -1707,8 +1903,8 @@ func (e *TVGoEngine) cleanupOrphanedFiles(ctx context.Context) {
 
 	// Remove empty season and show directories (deepest first)
 	var dirs []string
-	filepath.Walk(e.tvDir, func(path string, info os.FileInfo, err error) error {
-		if err == nil && info.IsDir() && path != e.tvDir {
+	e.walkRoots(func(path string, info os.FileInfo, err error) error {
+		if err == nil && info.IsDir() && !e.isRoot(path) {
 			dirs = append(dirs, path)
 		}
 		return nil
@@ -1731,14 +1927,10 @@ func (e *TVGoEngine) rehydrateMissingTorrents(ctx context.Context) {
 		activeHashes[t.Hash] = true
 	}
 
-	if _, err := os.Stat(e.tvDir); err != nil {
-		return
-	}
-
 	rehydrated := 0
 	e.logger.Printf("Scanning for missing torrents to rehydrate...")
 
-	filepath.Walk(e.tvDir, func(path string, info os.FileInfo, err error) error {
+	e.walkRoots(func(path string, info os.FileInfo, err error) error {
 		if err != nil || !strings.HasSuffix(strings.ToLower(path), ".mkv") {
 			return nil
 		}
@@ -1818,7 +2010,7 @@ func (e *TVGoEngine) cleanupOrphanedTorrents(ctx context.Context) int {
 
 	// Also collect hashes from disk files
 	diskHashes := make(map[string]bool)
-	filepath.Walk(e.tvDir, func(path string, info os.FileInfo, err error) error {
+	e.walkRoots(func(path string, info os.FileInfo, err error) error {
 		if err != nil || !strings.HasSuffix(strings.ToLower(path), ".mkv") {
 			return nil
 		}
@@ -1936,14 +2128,20 @@ func (e *TVGoEngine) sanitizeName(name string) string {
 // what a generic show title matched to the wrong torrent produces. Moving this episode's own stub
 // (its registry entry points at the duplicate) stays allowed.
 func (e *TVGoEngine) servedElsewhere(key, epPath, streamURL string) bool {
-	dup, ok := library.DuplicateStub(e.tvDir, epPath, streamURL)
+	var dup string
+	ok := false
+	for _, root := range e.roots() {
+		if dup, ok = library.DuplicateStub(root, epPath, streamURL); ok {
+			break
+		}
+	}
 	if !ok {
 		return false
 	}
 	if existing, ok := e.registry[key]; ok && existing.FilePath == dup {
 		return false
 	}
-	e.logger.Printf("[TVSync] skip %s: the same torrent file is already %s", filepath.Base(epPath), dup)
+	e.logger.Printf("skip %s: the same torrent file is already %s", filepath.Base(epPath), dup)
 	return true
 }
 

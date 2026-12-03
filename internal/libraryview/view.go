@@ -112,9 +112,12 @@ type Film struct {
 	fileIdx  int
 }
 
-// Season holds one state per episode, index 0 = E01: "disk" or "missing".
+// Season holds one state per episode, index 0 = E01 (or E<First>): "disk" or "missing".
 type Season struct {
-	N        int      `json:"n"`
+	N int `json:"n"`
+	// First is the season's first episode number when it continues the numbering of the
+	// season before (TMDB's Naruto Shippūden: S02E33-S02E53); omitted when it is 1.
+	First    int      `json:"first,omitempty"`
 	Episodes []string `json:"episodes"`
 }
 
@@ -385,6 +388,12 @@ func (v *View) build() (*Overview, *index, error) {
 	if err != nil {
 		return nil, nil, fmt.Errorf("tv: %w", err)
 	}
+	// The fork's anime tree is filed like tv; List answers it empty when the split is off.
+	anime, err := v.d.Library.List("anime")
+	if err != nil {
+		return nil, nil, fmt.Errorf("anime: %w", err)
+	}
+	eps = append(eps, anime...)
 	type showAcc struct {
 		Show
 		eps      map[int]map[int]bool
@@ -420,7 +429,11 @@ func (v *View) build() (*Overview, *index, error) {
 		if s.eps[n] == nil {
 			s.eps[n] = map[int]bool{}
 		}
-		s.eps[n][it.Episode] = true
+		// A multi-episode stub (the fork's S01E01-E02) holds every episode of its range.
+		_, _, last := library.ParseEpisodeRange(filepath.Base(it.FusePath))
+		for e := it.Episode; e <= max(last, it.Episode); e++ {
+			s.eps[n][e] = true
+		}
 	}
 	var gaps []metadb.EpisodeGap
 	if v.dbOK() {
@@ -465,24 +478,38 @@ func (v *View) build() (*Overview, *index, error) {
 		sort.Ints(seasons)
 		var holes, dead, hit []string
 		hitHave, hitTotal := 0, 0
+		prevTop := 0
 		for _, n := range seasons {
 			missing0 := len(holes) + len(dead)
 			have0 := s.Have
-			top := 0
-			for e := range s.eps[n] {
-				top = max(top, e)
+			top, low := 0, 0
+			for _, m := range []map[int]bool{s.eps[n], s.removed[n]} {
+				for e := range m {
+					top = max(top, e)
+					if low == 0 || e < low {
+						low = e
+					}
+				}
 			}
-			for e := range s.removed[n] {
-				top = max(top, e)
+			// A season that numbers on from the season before (TMDB's Naruto Shippūden:
+			// S02E33-S02E53) starts there, not at E01: its first episode on disk follows the last
+			// one before it, or is past where a season numbered from E01 runs (26).
+			// ponytail: read off the disk, so a sparse per-season show whose next season happens
+			// to start one past the last can read as continuing; TMDB's season lists would settle
+			// it at a request per show.
+			first := 1
+			if n > 1 && prevTop > 0 && low > prevTop && (low == prevTop+1 || low > 26) {
+				first = prevTop + 1
 			}
-			states := make([]string, top)
-			for e := 1; e <= top; e++ {
+			prevTop = top
+			states := make([]string, top-first+1)
+			for e := first; e <= top; e++ {
 				if s.eps[n][e] {
-					states[e-1] = "disk"
+					states[e-first] = "disk"
 					s.Have++
 					continue
 				}
-				states[e-1] = "missing"
+				states[e-first] = "missing"
 				code := fmt.Sprintf("S%02dE%02d", n, e)
 				if s.removed[n][e] {
 					dead = append(dead, code)
@@ -490,12 +517,16 @@ func (v *View) build() (*Overview, *index, error) {
 					holes = append(holes, code)
 				}
 			}
-			s.Total += top
-			s.Seasons = append(s.Seasons, Season{N: n, Episodes: states})
+			s.Total += len(states)
+			se := Season{N: n, Episodes: states}
+			if first > 1 {
+				se.First = first
+			}
+			s.Seasons = append(s.Seasons, se)
 			if len(holes)+len(dead) > missing0 { // the issue line counts only the seasons with holes
 				hit = append(hit, fmt.Sprintf("S%02d", n))
 				hitHave += s.Have - have0
-				hitTotal += top
+				hitTotal += len(states)
 			}
 		}
 		s.Ready = ready(s.latest, s.latestIx)
@@ -659,11 +690,12 @@ func mtimeNS(path string) int64 {
 	return 0
 }
 
-// showKeyFromPhysical reads the show folder out of a physical .../tv/<Show>/Season.NN/<file>.
+// showKeyFromPhysical reads the show folder out of a physical .../tv/<Show>/Season.NN/<file>
+// (or .../anime/<Show>/...).
 func showKeyFromPhysical(path string) string {
 	parts := strings.Split(filepath.ToSlash(path), "/")
 	for i := len(parts) - 1; i >= 0; i-- {
-		if parts[i] == "tv" && i+1 < len(parts) {
+		if (parts[i] == "tv" || parts[i] == "anime") && i+1 < len(parts) {
 			return parts[i+1]
 		}
 	}

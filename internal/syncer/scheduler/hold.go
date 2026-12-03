@@ -15,7 +15,8 @@ var ErrHeld = errors.New("held by the library master")
 const msgHeld = "Movies, TV and Watchlist syncs are off while %s sends you its library. Your schedule is kept and comes back when you leave."
 
 // heldJobs are the syncs a library master replaces; music is not part of the shared library.
-var heldJobs = map[string]bool{"movies": true, "tv": true, "watchlist": true}
+// anime is the fork's own TV sync for the anime tree.
+var heldJobs = map[string]bool{"movies": true, "tv": true, "anime": true, "watchlist": true}
 
 // SetHold makes movies, tv and watchlist wait while hold returns a master's name.
 func (s *Scheduler) SetHold(hold func() string) { s.hold.Store(&hold) }

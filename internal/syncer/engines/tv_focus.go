@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"tiramisu/internal/library"
@@ -14,6 +15,11 @@ import (
 
 // focusTimeout bounds one search started from the Library page, outside the scheduler.
 const focusTimeout = 30 * time.Minute
+
+// seriesMu keeps a Library search off the trees while the other series job runs: the
+// scheduler never runs the TV and anime jobs at once, but a search starts outside it, and
+// a run's cleanup removes the stubs and torrents its registry does not list.
+var seriesMu sync.Mutex
 
 // FocusRequest asks the TV engine to search one show now, as the full sync would, but only
 // that show and only those seasons.
@@ -117,9 +123,11 @@ func (e *TVGoEngine) drainFocus() {
 				continue
 			}
 		}
+		seriesMu.Lock()
 		ctx, cancel := context.WithTimeout(context.Background(), focusTimeout)
 		e.focusRun(ctx, req)
 		cancel()
+		seriesMu.Unlock()
 	}
 }
 

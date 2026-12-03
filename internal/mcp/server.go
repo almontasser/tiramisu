@@ -42,6 +42,8 @@ type Backend interface {
 	SearchShow(ctx context.Context, cfg engines.SearchConfig, imdb string, tmdbID int, seasons ...int) (engines.SearchResult, error)
 	ShowTitles(ctx context.Context, cfg engines.SearchConfig, tmdbID int) (name, firstAirDate string, known []string, err error)
 	ShowMatcher(cfg engines.SearchConfig, showName string, known []string, releaseTitle string) func([]string) error
+	// ShowIsAnime applies the anime tree's rule to the show; false while the split is off.
+	ShowIsAnime(ctx context.Context, tmdbID int) (bool, error)
 	FetchTorrent(ctx context.Context, cfg engines.SearchConfig, downloadURL string) (library.TorrentSource, error)
 
 	// Music: MusicBrainz identity, the sync's lossless search, and its filing.

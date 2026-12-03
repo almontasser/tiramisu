@@ -67,6 +67,9 @@ func (e *TVGoEngine) followLibraryShows(ctx context.Context, handled map[int]boo
 			return
 		default:
 		}
+		if !e.followsFolder(g.folder) {
+			continue
+		}
 		show, ok := e.libraryShowIdentity(ctx, g)
 		if !ok || handled[show.ID] {
 			continue
@@ -77,6 +80,19 @@ func (e *TVGoEngine) followLibraryShows(ctx context.Context, handled map[int]boo
 		e.processShow(ctx, show)
 	}
 	e.logger.Printf("[TVSync] Library: %d show(s) outside discovery checked, %d folder(s)", followed, len(groups))
+}
+
+// followsFolder: with the anime job on, the TV job follows the shows of the TV tree and the
+// anime job those of the anime tree, as discovery splits them.
+func (e *TVGoEngine) followsFolder(folder string) bool {
+	inAnime := e.animeDir != "" && filepath.Dir(filepath.Clean(folder)) == filepath.Clean(e.animeDir)
+	switch e.currentMode() {
+	case TVModeTV:
+		return !inAnime
+	case TVModeAnime:
+		return inAnime
+	}
+	return true
 }
 
 // libraryShowIdentity finds the TMDB show of a folder: by its stored IMDB id when it

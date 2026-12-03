@@ -82,7 +82,6 @@
         .day-picker { display: flex; gap: 6px; }
         .day-pill { width: 30px; height: 30px; border-radius: 50%; border: 1px solid var(--hair2); background: var(--panel); color: var(--ink2); font-size: 10px; font-weight: 500; cursor: pointer; padding: 0; }
         .day-pill.selected { background: var(--ink); border-color: var(--ink); color: var(--inv); }
-        .day-pill.conflict { opacity: .3; text-decoration: line-through; cursor: not-allowed; }
         .managed-note { display: flex; align-items: center; gap: 12px; padding: 14px 16px; background: var(--panel); border: 1px solid var(--hair); border-radius: 6px; }
         .managed-note .bar { align-self: stretch; width: 2px; min-height: 10px; background: var(--friend); border-radius: 1px; }
         .managed-note .small { flex: 1; color: var(--ink2); }
@@ -972,17 +971,27 @@
                             <div id="sched-body">
                                 <div class="job">
                                     <div class="who"><div class="t"><span class="lamp off" id="sched-movies-lamp"></span>Movies Library Sync</div><div class="sched-meta" id="sched-movies-meta"></div></div>
-                                    <div class="field"><span class="flabel">Weekdays</span><div class="day-picker" id="sched-movies-days"></div></div>
-                                    <div class="field"><label for="sched-movies-time">Start time</label><div class="input" style="width:110px"><input type="time" id="sched-movies-time" data-label="Movies start time"></div></div>
+                                    <div class="field"><label for="sched-movies-repeat">Repeat</label><div class="input select" style="width:150px"><select id="sched-movies-repeat" data-label="Movies repeat" onchange="_toggleRepeat('movies')"></select></div></div>
+                                    <div class="field" id="sched-movies-weekly-days"><span class="flabel">Weekdays</span><div class="day-picker" id="sched-movies-days"></div></div>
+                                    <div class="field" id="sched-movies-weekly-time"><label for="sched-movies-time">Start time</label><div class="input" style="width:110px"><input type="time" id="sched-movies-time" data-label="Movies start time"></div></div>
                                     <span class="spacer"></span>
                                     <button type="button" id="sched-movies-btn" class="btn sm" onclick="runSyncNow('movies')">▶ Run now</button>
                                 </div>
                                 <div class="job">
-                                    <div class="who"><div class="t"><span class="lamp off" id="sched-tv-lamp"></span>TV Series Library Sync</div><div class="sched-meta" id="sched-tv-meta"></div></div>
-                                    <div class="field"><span class="flabel">Weekdays</span><div class="day-picker" id="sched-tv-days"></div></div>
-                                    <div class="field"><label for="sched-tv-time">Start time</label><div class="input" style="width:110px"><input type="time" id="sched-tv-time" data-label="TV start time"></div></div>
+                                    <div class="who"><div class="t"><span class="lamp off" id="sched-tv-lamp"></span>TV Series Library Sync</div><div class="sched-meta" id="sched-tv-meta"></div><div class="small faint">While the anime job is on, this job leaves anime to it.</div></div>
+                                    <div class="field"><label for="sched-tv-repeat">Repeat</label><div class="input select" style="width:150px"><select id="sched-tv-repeat" data-label="TV repeat" onchange="_toggleRepeat('tv')"></select></div></div>
+                                    <div class="field" id="sched-tv-weekly-days"><span class="flabel">Weekdays</span><div class="day-picker" id="sched-tv-days"></div></div>
+                                    <div class="field" id="sched-tv-weekly-time"><label for="sched-tv-time">Start time</label><div class="input" style="width:110px"><input type="time" id="sched-tv-time" data-label="TV start time"></div></div>
                                     <span class="spacer"></span>
                                     <button type="button" id="sched-tv-btn" class="btn sm" onclick="runSyncNow('tv')">▶ Run now</button>
+                                </div>
+                                <div class="job">
+                                    <div class="who"><div class="t"><span class="lamp off" id="sched-anime-lamp"></span>Anime Library Sync</div><div class="sched-meta" id="sched-anime-meta"></div><div class="small faint">Never runs at the same time as the TV job: whichever is due second starts when the first finishes.</div></div>
+                                    <div class="field"><label for="sched-anime-repeat">Repeat</label><div class="input select" style="width:150px"><select id="sched-anime-repeat" data-label="Anime repeat" onchange="_toggleRepeat('anime')"></select></div></div>
+                                    <div class="field" id="sched-anime-weekly-days"><span class="flabel">Weekdays</span><div class="day-picker" id="sched-anime-days"></div></div>
+                                    <div class="field" id="sched-anime-weekly-time"><label for="sched-anime-time">Start time</label><div class="input" style="width:110px"><input type="time" id="sched-anime-time" data-label="Anime start time"></div></div>
+                                    <span class="spacer"></span>
+                                    <button type="button" id="sched-anime-btn" class="btn sm" onclick="runSyncNow('anime')">▶ Run now</button>
                                 </div>
                                 <div class="job">
                                     <div class="who"><div class="t"><span class="lamp off" id="sched-wl-lamp"></span>Plex Watchlist Sync</div><div class="sched-meta" id="sched-wl-meta"></div></div>
@@ -2163,6 +2172,15 @@
         // =============================================================
 
         const DAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+        // Movies, TV and anime share one schedule shape: weekdays at a start time, or
+        // every N hours. A repeat of 0 means weekdays. Jobs that must not overlap wait
+        // for each other in the scheduler, so weekdays may be shared.
+        const SCHED_JOBS = [
+            { key: 'movies', cfg: 'movies_sync', hour: 3, label: 'Movies' },
+            { key: 'tv', cfg: 'tv_sync', hour: 4, label: 'TV' },
+            { key: 'anime', cfg: 'anime_sync', hour: 5, label: 'Anime' },
+        ];
+        const REPEAT_HOURS = [1, 2, 3, 4, 6, 8, 12, 24];
         const monitorBase = window.location.origin;
 
         function _toggleSchedBody(enabled) {
@@ -2184,37 +2202,24 @@
                 btn.setAttribute('aria-label', label);
                 btn.dataset.day = idx;
                 btn.addEventListener('click', () => {
-                    if (btn.classList.contains('conflict')) return;
                     btn.classList.toggle('selected');
-                    _updateDayConflicts();
                     refreshDirty();
                 });
                 container.appendChild(btn);
             });
         }
 
-        function _updateDayConflicts() {
-            const moviesDays = new Set(
-                [...document.querySelectorAll('#sched-movies-days .day-pill.selected')].map(b => +b.dataset.day)
-            );
-            const tvDays = new Set(
-                [...document.querySelectorAll('#sched-tv-days .day-pill.selected')].map(b => +b.dataset.day)
-            );
+        function buildRepeat(key) {
+            const select = document.getElementById(`sched-${key}-repeat`);
+            if (!select) return;
+            select.innerHTML = '<option value="0">On weekdays</option>' +
+                REPEAT_HOURS.map(h => `<option value="${h}">Every ${h === 1 ? 'hour' : h + ' hours'}</option>`).join('');
+        }
 
-            document.querySelectorAll('#sched-movies-days .day-pill').forEach(btn => {
-                const day = +btn.dataset.day;
-                const conflict = tvDays.has(day) && !moviesDays.has(day);
-                btn.classList.toggle('conflict', conflict);
-                btn.title = conflict ? 'TV sync runs on this day' : '';
-                if (conflict) btn.classList.remove('selected');
-            });
-            document.querySelectorAll('#sched-tv-days .day-pill').forEach(btn => {
-                const day = +btn.dataset.day;
-                const conflict = moviesDays.has(day) && !tvDays.has(day);
-                btn.classList.toggle('conflict', conflict);
-                btn.title = conflict ? 'Movies sync runs on this day' : '';
-                if (conflict) btn.classList.remove('selected');
-            });
+        function _toggleRepeat(key) {
+            const weekly = document.getElementById(`sched-${key}-repeat`).value === '0';
+            document.getElementById(`sched-${key}-weekly-days`).style.display = weekly ? '' : 'none';
+            document.getElementById(`sched-${key}-weekly-time`).style.display = weekly ? '' : 'none';
         }
 
         function setDayPicker(containerId, selectedDays) {
@@ -2274,7 +2279,7 @@
             const lamp = document.getElementById(id.replace('-meta', '-lamp'));
             if (lamp) lamp.className = 'lamp ' + (rt.running ? 'run' : rt.held_by ? 'off' : failed ? 'err' : rt.last_run ? '' : 'off');
             // Sync button state with API
-            const jobMap = { 'sched-movies-meta': 'movies', 'sched-tv-meta': 'tv', 'sched-wl-meta': 'watchlist' };
+            const jobMap = { 'sched-movies-meta': 'movies', 'sched-tv-meta': 'tv', 'sched-anime-meta': 'anime', 'sched-wl-meta': 'watchlist' };
             const job = jobMap[id];
             const btnEl = document.getElementById(id.replace('-meta', '-btn'));
             if (btnEl && job) {
@@ -2327,38 +2332,27 @@
                 document.getElementById('sched-enabled').checked = sched.enabled || false;
                 _toggleSchedBody(sched.enabled || false);
 
-                setDayPicker('sched-movies-days', sched.movies_sync?.days_of_week || []);
-                document.getElementById('sched-movies-time').value =
-                    _toTimeInput(sched.movies_sync?.hour ?? 3, sched.movies_sync?.minute ?? 0);
-
-                setDayPicker('sched-tv-days', sched.tv_sync?.days_of_week || []);
-                document.getElementById('sched-tv-time').value =
-                    _toTimeInput(sched.tv_sync?.hour ?? 4, sched.tv_sync?.minute ?? 0);
+                SCHED_JOBS.forEach(job => {
+                    const c = sched[job.cfg] || {};
+                    const hours = c.enabled && c.interval_hours > 0 ? c.interval_hours : 0;
+                    document.getElementById(`sched-${job.key}-repeat`).value = String(hours);
+                    setDayPicker(`sched-${job.key}-days`, c.days_of_week || []);
+                    document.getElementById(`sched-${job.key}-time`).value =
+                        _toTimeInput(c.hour ?? job.hour, c.minute ?? 0);
+                    _toggleRepeat(job.key);
+                });
 
                 document.getElementById('sched-wl-interval').value =
                     sched.watchlist_sync?.interval_hours || 1;
 
-                _updateDayConflicts();
                 snapshot('sched');
             }
 
-            _renderMeta('sched-movies-meta', rt.movies);
-            _renderMeta('sched-tv-meta', rt.tv);
+            SCHED_JOBS.forEach(job => _renderMeta(`sched-${job.key}-meta`, rt[job.key]));
             _renderMeta('sched-wl-meta', rt.watchlist);
         }
 
         async function saveScheduler() {
-            const moviesDays = getDayPicker('sched-movies-days');
-            const tvDays = getDayPicker('sched-tv-days');
-
-            const overlap = moviesDays.filter(d => tvDays.includes(d));
-            if (overlap.length > 0) {
-                return { ok: false, message: `Schedule: days overlap between Movies and TV (${overlap.map(d => DAY_LABELS[d]).join(', ')})` };
-            }
-
-            const moviesTime = document.getElementById('sched-movies-time').value.split(':');
-            const tvTime = document.getElementById('sched-tv-time').value.split(':');
-
             const cfgRes = await fetch('/api/config');
             const data = await cfgRes.json();
 
@@ -2367,23 +2361,24 @@
             data.scheduler = {
                 enabled: document.getElementById('sched-enabled').checked,
                 music_sync: musicSync,
-                movies_sync: {
-                    enabled: moviesDays.length > 0,
-                    days_of_week: moviesDays,
-                    hour: parseInt(moviesTime[0]) || 3,
-                    minute: parseInt(moviesTime[1]) || 0
-                },
-                tv_sync: {
-                    enabled: tvDays.length > 0,
-                    days_of_week: tvDays,
-                    hour: parseInt(tvTime[0]) || 4,
-                    minute: parseInt(tvTime[1]) || 0
-                },
                 watchlist_sync: {
                     enabled: true,
                     interval_hours: parseInt(document.getElementById('sched-wl-interval').value) || 1
                 }
             };
+            // Weekdays with none selected turns a job off, as before.
+            SCHED_JOBS.forEach(job => {
+                const days = getDayPicker(`sched-${job.key}-days`);
+                const hours = parseInt(document.getElementById(`sched-${job.key}-repeat`).value) || 0;
+                const [h, m] = document.getElementById(`sched-${job.key}-time`).value.split(':').map(v => parseInt(v));
+                data.scheduler[job.cfg] = {
+                    enabled: hours > 0 || days.length > 0,
+                    days_of_week: days,
+                    hour: Number.isNaN(h) ? job.hour : h,
+                    minute: Number.isNaN(m) ? 0 : m,
+                    interval_hours: hours
+                };
+            });
 
             const res = await fetch('/api/config', {
                 method: 'POST',
@@ -2444,8 +2439,9 @@
             if (group === 'core') {
                 return [...document.getElementById('gostorm-form').elements].filter(el => el.name && el.type !== 'button');
             }
-            return [document.getElementById('sched-enabled'), document.getElementById('sched-movies-time'),
-            document.getElementById('sched-tv-time'), document.getElementById('sched-wl-interval')];
+            return [document.getElementById('sched-enabled'),
+            ...SCHED_JOBS.flatMap(job => [document.getElementById(`sched-${job.key}-repeat`), document.getElementById(`sched-${job.key}-time`)]),
+            document.getElementById('sched-wl-interval')];
         }
 
         function controlValue(el) {
@@ -2469,8 +2465,9 @@
                 values['__excl'] = { label: 'Excluded flags', v: currentLangCodes('excluded-flags-row').join(',') };
             }
             if (group === 'sched') {
-                values['__mdays'] = { label: 'Movies weekdays', v: getDayPicker('sched-movies-days').join(',') };
-                values['__tdays'] = { label: 'TV weekdays', v: getDayPicker('sched-tv-days').join(',') };
+                SCHED_JOBS.forEach(job => {
+                    values[`__${job.key}days`] = { label: `${job.label} weekdays`, v: getDayPicker(`sched-${job.key}-days`).join(',') };
+                });
             }
             return values;
         }
@@ -2886,8 +2883,10 @@
         });
 
         // Build pickers then load data
-        buildDayPicker('sched-movies-days');
-        buildDayPicker('sched-tv-days');
+        SCHED_JOBS.forEach(job => {
+            buildDayPicker(`sched-${job.key}-days`);
+            buildRepeat(job.key);
+        });
         loadScheduler();
         setInterval(loadScheduler, 30000);
 

@@ -28,6 +28,9 @@ type DailyJobConfig struct {
 	DaysOfWeek []int `json:"days_of_week"` // 0=Sun, 1=Mon, …, 6=Sat
 	Hour       int   `json:"hour"`
 	Minute     int   `json:"minute"`
+	// IntervalHours, above zero, runs the job every that many hours, measured
+	// from the end of its last run, instead of on DaysOfWeek at Hour:Minute.
+	IntervalHours int `json:"interval_hours,omitempty"`
 }
 
 type WatchlistSyncConfig struct {
@@ -113,9 +116,13 @@ func DefaultMusicDiscovery() MusicDiscoveryConfig {
 }
 
 type SchedulerConfig struct {
-	Enabled       bool                `json:"enabled"`
-	MoviesSync    DailyJobConfig      `json:"movies_sync"`
-	TVSync        DailyJobConfig      `json:"tv_sync"`
+	Enabled    bool           `json:"enabled"`
+	MoviesSync DailyJobConfig `json:"movies_sync"`
+	TVSync     DailyJobConfig `json:"tv_sync"`
+	// AnimeSync runs the TV engine over anime alone. While it is enabled, the
+	// TV job leaves anime out; while it is not, the TV job covers both, as
+	// upstream does.
+	AnimeSync     DailyJobConfig      `json:"anime_sync"`
 	MusicSync     DailyJobConfig      `json:"music_sync"`
 	WatchlistSync WatchlistSyncConfig `json:"watchlist_sync"`
 }
@@ -394,6 +401,29 @@ type Config struct {
 	// --- Media Server ---
 	MediaServerType string `json:"media_server_type"` // "plex" | "jellyfin"
 
+	// --- TV Sync ---
+	// How many of the most recent seasons the TV sync considers per show.
+	// Default 0, meaning every season. Upstream hard-codes a window of 2,
+	// which silently truncates back catalogues: a show is in the library but
+	// only its two newest seasons are. The window does buy real sync time —
+	// every extra season is a full per-episode Torrentio sweep (Coronation
+	// Street: 321 episodes over 2 seasons took 5m20s) — so set a positive
+	// value to cap it where sync duration matters more than completeness.
+	TVMaxSeasons int `json:"tv_max_seasons"`
+
+	// --- Anime ---
+	// Anime series are filed into their own tree, anime/, beside movies/ and
+	// tv/, so a media server can carry them as a separate library with its own
+	// metadata providers. Upstream has no such split: every series lands in tv/.
+	//
+	// Detection deliberately takes genre AND original language together. TMDB
+	// genre 16 on its own is "Animation", which is equally true of The Simpsons
+	// and Bluey; requiring the original language is what separates anime from
+	// Western animation. A show matching neither test stays in tv/.
+	AnimeEnabled   bool     `json:"anime_enabled"`
+	AnimeGenreIDs  []int    `json:"anime_genre_ids"`
+	AnimeLanguages []string `json:"anime_languages"`
+
 	// --- File ownership ---
 	// Who the stubs and directories written into the source tree belong to.
 	// The process runs as root because mounting FUSE requires it, but files
@@ -516,6 +546,7 @@ func defaults() Config {
 			Enabled:       false, // off by default — won't break installs using cron
 			MoviesSync:    DailyJobConfig{Enabled: true, DaysOfWeek: []int{1, 4}, Hour: 3, Minute: 0},
 			TVSync:        DailyJobConfig{Enabled: true, DaysOfWeek: []int{3, 5}, Hour: 4, Minute: 0},
+			AnimeSync:     DailyJobConfig{Enabled: false, DaysOfWeek: []int{3, 5}, Hour: 5, Minute: 0},
 			MusicSync:     DailyJobConfig{Enabled: true, DaysOfWeek: []int{0}, Hour: 15, Minute: 0},
 			WatchlistSync: WatchlistSyncConfig{Enabled: true, IntervalHours: 1},
 		},
@@ -523,6 +554,10 @@ func defaults() Config {
 		MusicDiscovery: DefaultMusicDiscovery(),
 
 		TorrentioURL:     "https://torrentio.strem.fun",
+		TVMaxSeasons:     0,
+		AnimeEnabled:     true,
+		AnimeGenreIDs:    []int{16},      // TMDB "Animation"
+		AnimeLanguages:   []string{"ja"}, // original_language
 		GoStormBaseURL:   "http://127.0.0.1:8090",
 		ProxyListenPort:  8080,
 		MetricsPort:      9080,

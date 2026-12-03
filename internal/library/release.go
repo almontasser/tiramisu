@@ -37,7 +37,7 @@ func (m *Manager) ReleaseIfUnused(ctx context.Context, hash string) (released bo
 	}
 	defer unlock()
 
-	for _, kind := range []string{"movie", "tv"} {
+	for _, kind := range []string{"movie", "tv", "anime"} {
 		found, err := m.findByHash(kind, hash)
 		if err != nil {
 			return false, fmt.Errorf("cannot check its %s stubs: %w", kind, err)

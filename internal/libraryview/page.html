@@ -473,10 +473,10 @@
       <span class="me">${esc(join(f.year, gb(f.size)))}</span>
       <span class="te"><span class="${lampCls(f.ready)}" title="${readyTxt(f.ready)}"></span>${esc((f.tags || []).join(' · '))}</span>
     </button>`;
-  const epCode = (n, i) => `S${String(n).padStart(2, '0')}E${String(i + 1).padStart(2, '0')}`;
+  const epCode = (se, i) => `S${String(se.n).padStart(2, '0')}E${String((se.first || 1) + i).padStart(2, '0')}`;
   const showRow = s => `<div class="show" role="button" tabindex="0" data-series="${esc(s.key)}"><span class="sp">${showArt(s.key)}</span><div class="sbody"><div><div class="nm"><span class="${lampCls(s.ready)}" title="${readyTxt(s.ready)}"></span><span title="${esc(s.name)}">${esc(s.name)}</span></div>
       <div class="su${s.have < s.total ? ' miss' : ''}">${esc(join(s.year, `${s.have} of ${s.total} episodes`))}</div></div>
-      <div class="strip">${(s.seasons || []).map(se => `<div class="season"><span class="sn">S${se.n}</span><div class="eps">${se.episodes.map((e, i) => `<i class="ep${e === 'missing' ? ' missing' : ''}" title="${epCode(se.n, i)}${e === 'missing' ? ' missing' : ''}"></i>`).join('')}</div></div>`).join('')}</div></div></div>`;
+      <div class="strip">${(s.seasons || []).map(se => `<div class="season"><span class="sn">S${se.n}</span><div class="eps">${se.episodes.map((e, i) => `<i class="ep${e === 'missing' ? ' missing' : ''}" title="${epCode(se, i)}${e === 'missing' ? ' missing' : ''}"></i>`).join('')}</div></div>`).join('')}</div></div></div>`;
   const coverImg = a => `<img src="/api/library-view/art?artist=${encodeURIComponent(a.artist)}&album=${encodeURIComponent(a.album)}" loading="lazy" alt="" onerror="this.remove()">`;
   const albumRow = a => `<div class="album" role="button" tabindex="0" data-album="${esc(a.album)}" data-by="${esc(a.artist)}"><span class="cv">${coverImg(a)}</span><div class="na"><span class="al"><span>${esc(a.album)}</span>${a.new ? '<span class="chip-tag sig-yellow">New</span>' : ''}</span>
       <span class="ar"><button type="button" class="lk" data-artist="${esc(a.artist)}">${esc(a.artist)}</button>${a.failing ? ` · <span class="bad">${a.failing} failing</span>` : ''}</span></div>
@@ -816,7 +816,7 @@
     const seasons = (d.seasons || []).map(se => {
       const have = se.episodes.filter(e => e === 'disk').length, tot = se.episodes.length;
       return `<div><div class="sea-head"><span>S${String(se.n).padStart(2, '0')}</span><span class="${have < tot ? 'miss' : ''}">${have} of ${tot} on disk</span></div>
-        <div class="eps">${se.episodes.map((e, i) => `<i class="ep${e === 'missing' ? ' missing' : ''}" title="${epCode(se.n, i)}${e === 'missing' ? ' missing' : ''}"></i>`).join('')}</div></div>`;
+        <div class="eps">${se.episodes.map((e, i) => `<i class="ep${e === 'missing' ? ' missing' : ''}" title="${epCode(se, i)}${e === 'missing' ? ' missing' : ''}"></i>`).join('')}</div></div>`;
     }).join('');
     const nSeasons = (d.seasons || []).length;
     const swarm = d.failing ? `${d.failing} release${d.failing === 1 ? '' : 's'} with failed checks · last ${when(d.last_fail)}` : 'no failed checks';

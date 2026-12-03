@@ -56,6 +56,7 @@ func legacyLoadConfig() Config {
 			Enabled:       false, // off by default — won't break installs using cron
 			MoviesSync:    DailyJobConfig{Enabled: true, DaysOfWeek: []int{1, 4}, Hour: 3, Minute: 0},
 			TVSync:        DailyJobConfig{Enabled: true, DaysOfWeek: []int{3, 5}, Hour: 4, Minute: 0},
+			AnimeSync:     DailyJobConfig{Enabled: false, DaysOfWeek: []int{3, 5}, Hour: 5, Minute: 0}, // fork
 			MusicSync:     DailyJobConfig{Enabled: true, DaysOfWeek: []int{0}, Hour: 15, Minute: 0},
 			WatchlistSync: WatchlistSyncConfig{Enabled: true, IntervalHours: 1},
 		},
@@ -63,6 +64,9 @@ func legacyLoadConfig() Config {
 		MusicDiscovery: DefaultMusicDiscovery(),
 
 		TorrentioURL:     "https://torrentio.strem.fun",
+		AnimeEnabled:     true,           // fork
+		AnimeGenreIDs:    []int{16},      // fork
+		AnimeLanguages:   []string{"ja"}, // fork
 		GoStormBaseURL:   "http://127.0.0.1:8090",
 		ProxyListenPort:  8080,
 		MetricsPort:      9080,

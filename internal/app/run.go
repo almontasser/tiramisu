@@ -719,18 +719,54 @@ func Run(version string) {
 	// automatic cron loop (sched.Run) is gated by Scheduler.Enabled, since that's
 	// what could collide with a user's own external cron setup.
 	{
-		schedCfg := scheduler.SchedulerConfig{
-			Enabled:       gc().Scheduler.Enabled,
-			MoviesSync:    scheduler.DailyJobConfig(gc().Scheduler.MoviesSync),
-			TVSync:        scheduler.DailyJobConfig(gc().Scheduler.TVSync),
-			MusicSync:     scheduler.DailyJobConfig(gc().Scheduler.MusicSync),
-			WatchlistSync: scheduler.WatchlistSyncConfig(gc().Scheduler.WatchlistSync),
+		// Read on every scheduler tick, so a schedule saved from the control panel
+		// applies within a minute.
+		schedCfg := func() scheduler.SchedulerConfig {
+			return scheduler.SchedulerConfig{
+				Enabled:       gc().Scheduler.Enabled,
+				MoviesSync:    scheduler.DailyJobConfig(gc().Scheduler.MoviesSync),
+				TVSync:        scheduler.DailyJobConfig(gc().Scheduler.TVSync),
+				AnimeSync:     scheduler.DailyJobConfig(gc().Scheduler.AnimeSync),
+				MusicSync:     scheduler.DailyJobConfig(gc().Scheduler.MusicSync),
+				WatchlistSync: scheduler.WatchlistSyncConfig(gc().Scheduler.WatchlistSync),
+			}
 		}
 
 		logsDir := gc().LogDir
 
 		// Start midnight log truncation
 		engines.StartLogTruncator(logsDir, backgroundStopChan)
+
+		// The TV and anime jobs run the same engine, each over its own series.
+		newSeriesSyncer := func(name, logsDir string, mode func() engines.TVSyncMode) scheduler.Syncer {
+			return engines.NewTVSyncer(engines.TVSyncerConfig{
+				Name:            name,
+				Mode:            mode,
+				GoStormURL:      gc().GoStormBaseURL,
+				Torrents:        engines.EngineBackend(eng),
+				TMDBAPIKey:      gc().TMDBAPIKey,
+				TorrentioURL:    gc().TorrentioURL,
+				PlexURL:         gc().Plex.URL,
+				PlexToken:       gc().Plex.Token,
+				PlexTVLib:       gc().Plex.TVLibraryID,
+				MediaServerType: gc().MediaServerType,
+				TVDir:           filepath.Join(gc().PhysicalSourcePath, "tv"),
+				AnimeDir:        filepath.Join(gc().PhysicalSourcePath, "anime"),
+				AnimeEnabled:    gc().AnimeEnabled,
+				AnimeGenreIDs:   gc().AnimeGenreIDs,
+				AnimeLanguages:  gc().AnimeLanguages,
+				StateDir:        GetStateDir(),
+				LogsDir:         logsDir,
+				ProwlarrCfg:     gc().Prowlarr,
+				Language:        gc().Language,
+				QualityScoring:  gc().QualityScoringConfig,
+				MaxSeasons:      gc().TVMaxSeasons,
+				DB:              stateDB,
+				AudioRegistry:   audioOwnershipRegistry(),
+				Release:         releaseTorrent,
+				InvalidatePath:  invalidateSyncRemovedPath,
+			})
+		}
 
 		syncers := map[string]scheduler.Syncer{
 			"movies": engines.NewMoviesSyncer(engines.MoviesSyncerConfig{
@@ -758,26 +794,16 @@ func Run(version string) {
 					}
 				},
 			}),
-			"tv": engines.NewTVSyncer(engines.TVSyncerConfig{
-				GoStormURL:      gc().GoStormBaseURL,
-				Torrents:        engines.EngineBackend(eng),
-				TMDBAPIKey:      gc().TMDBAPIKey,
-				TorrentioURL:    gc().TorrentioURL,
-				PlexURL:         gc().Plex.URL,
-				PlexToken:       gc().Plex.Token,
-				PlexTVLib:       gc().Plex.TVLibraryID,
-				MediaServerType: gc().MediaServerType,
-				TVDir:           filepath.Join(gc().PhysicalSourcePath, "tv"),
-				StateDir:        GetStateDir(),
-				LogsDir:         logsDir,
-				ProwlarrCfg:     gc().Prowlarr,
-				Language:        gc().Language,
-				QualityScoring:  gc().QualityScoringConfig,
-				DB:              stateDB,
-				AudioRegistry:   audioOwnershipRegistry(),
-				Release:         releaseTorrent,
-				InvalidatePath:  invalidateSyncRemovedPath,
+			// While the anime job is enabled, the TV job leaves anime to it; while it
+			// is not, the TV job covers both, as upstream does. The scheduler never
+			// runs the two at once.
+			"tv": newSeriesSyncer("tv", logsDir, func() engines.TVSyncMode {
+				if gc().Scheduler.AnimeSync.Enabled {
+					return engines.TVModeTV
+				}
+				return engines.TVModeAll
 			}),
+			"anime": newSeriesSyncer("anime", logsDir, func() engines.TVSyncMode { return engines.TVModeAnime }),
 			"music": engines.NewMusicSyncEngine(engines.MusicSyncConfig{
 				PlexURL:      gc().Plex.URL,
 				PlexToken:    gc().Plex.Token,
@@ -816,14 +842,12 @@ func Run(version string) {
 		http.HandleFunc("/api/scheduler/status", sched.ServeStatus)
 		http.HandleFunc("/api/scheduler/", sched.ServeAction)
 
-		if gc().Scheduler.Enabled {
-			safeGo(func() {
-				sched.Run(backgroundStopChan)
-			})
-			logger.Printf("[Scheduler] enabled (Go native)")
-		} else {
-			logger.Printf("[Scheduler] auto-run disabled, manual API available")
-		}
+		// The loop always runs and reads Scheduler.Enabled on every tick, so
+		// turning the scheduler on or off in the control panel needs no restart.
+		safeGo(func() {
+			sched.Run(backgroundStopChan)
+		})
+		logger.Printf("[Scheduler] started (Go native), auto-run enabled: %v", gc().Scheduler.Enabled)
 	}
 
 	// Library API (external clients)
@@ -836,8 +860,16 @@ func Run(version string) {
 			registry = stateDB
 		}
 		libMgr := library.New(library.Config{
-			MoviesDir:  filepath.Join(gc().PhysicalSourcePath, "movies"),
-			TVDir:      filepath.Join(gc().PhysicalSourcePath, "tv"),
+			MoviesDir: filepath.Join(gc().PhysicalSourcePath, "movies"),
+			TVDir:     filepath.Join(gc().PhysicalSourcePath, "tv"),
+			// Left empty when the split is off, which is what makes the Library
+			// API reject an anime request rather than file it into tv/.
+			AnimeDir: func() string {
+				if !gc().AnimeEnabled {
+					return ""
+				}
+				return filepath.Join(gc().PhysicalSourcePath, "anime")
+			}(),
 			GoStormURL: gc().GoStormBaseURL,
 			GoStorm:    engines.NewGoStormClient(engines.EngineBackend(eng), gc().GoStormBaseURL),
 			ReadRange:  nativeBridge.ReadRange,

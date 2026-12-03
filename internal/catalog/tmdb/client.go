@@ -541,6 +541,11 @@ type TVDetail struct {
 	NumberOfSeasons int         `json:"number_of_seasons"`
 	Seasons         []Season    `json:"seasons"`
 	WatchProviders  interface{} `json:"watch/providers"`
+	// What the fork's anime rule reads (engines.AnimeShow).
+	OriginalLanguage string `json:"original_language"`
+	Genres           []struct {
+		ID int `json:"id"`
+	} `json:"genres"`
 }
 
 // NextEpisode is TMDB's next_episode_to_air: the first episode of the show that

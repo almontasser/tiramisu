@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
@@ -79,7 +78,7 @@ func (m *Manager) CollectOrphans(ctx context.Context, req OrphanRequest) (*Orpha
 
 	// A missing or empty media dir (an unmounted share) reads as "no stubs": every torrent
 	// would look unreferenced.
-	for _, dir := range []string{m.cfg.MoviesDir, m.cfg.TVDir} {
+	for _, dir := range m.mediaDirs() {
 		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
 			return nil, errf(http.StatusConflict, "media directory %s is not readable: refusing to collect", dir)
 		}
@@ -99,7 +98,7 @@ func (m *Manager) CollectOrphans(ctx context.Context, req OrphanRequest) (*Orpha
 	}
 	movieStubs, tvStubs := 0, 0
 	for _, s := range snap.stubs {
-		if strings.HasPrefix(s.Path, m.cfg.TVDir+string(filepath.Separator)) {
+		if m.episodeStub(s.Path) {
 			tvStubs++
 		} else {
 			movieStubs++

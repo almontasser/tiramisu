@@ -113,6 +113,22 @@ func (b *realBackend) ShowTitles(ctx context.Context, cfg engines.SearchConfig, 
 	return name, details.FirstAirDate, known, nil
 }
 
+func (b *realBackend) ShowIsAnime(ctx context.Context, tmdbID int) (bool, error) {
+	c := b.config()
+	if !c.AnimeEnabled {
+		return false, nil
+	}
+	d, err := b.tmdb().TVDetails(ctx, tmdbID)
+	if err != nil {
+		return false, fmt.Errorf("tmdb details for %d: %w", tmdbID, err)
+	}
+	genres := make([]int, len(d.Genres))
+	for i, g := range d.Genres {
+		genres[i] = g.ID
+	}
+	return engines.AnimeShow(c.AnimeGenreIDs, c.AnimeLanguages, d.OriginalLanguage, genres), nil
+}
+
 func (b *realBackend) ShowMatcher(cfg engines.SearchConfig, show string, known []string, release string) func([]string) error {
 	return engines.NewShowSearcher(cfg).ShowMatcher(show, known, release)
 }
