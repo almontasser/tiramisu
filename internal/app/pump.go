@@ -82,6 +82,48 @@ func terminateOrphanPump(path string) bool {
 
 // startNativePump acquires a slot and starts the background pump.
 // Called from Open (proactive) or Read (rescue for late resolution).
+// A read past deferredStartOffset, or the deferredStartReads-th read of a handle, is more
+// than a look at the header.
+const (
+	deferredStartOffset = 1 << 20
+	deferredStartReads  = 3
+)
+
+// startDeferred wakes the torrent and starts the pump that Open held back because the head
+// warmup could serve the first reads. A player or a probe reads past the first MiB within a
+// few reads; a client that only looks at the header never does, and costs no torrent.
+func (h *MkvHandle) startDeferred(off int64) {
+	if !h.deferredStart.Load() || (off < deferredStartOffset && h.reads.Add(1) < deferredStartReads) {
+		return
+	}
+	if !h.deferredStart.CompareAndSwap(true, false) {
+		return
+	}
+	hash, fileID, magnet := h.hash, h.fileID, h.magnet
+	if nativeBridge != nil && magnet != "" {
+		safeGo(func() {
+			if err := nativeBridge.Wake(context.Background(), magnet, fileID); err != nil {
+				logger.Printf("[VFS] background activation failed for %s: %v", h.path, err)
+			}
+		})
+	}
+	safeGo(func() {
+		h.pumpOnce.Do(func() {
+			h.startNativePump(hash, fileID)
+		})
+	})
+}
+
+// isPlaying reports whether the media server confirmed playback of path, or its reads show it.
+func isPlaying(path string) bool {
+	val, ok := playbackRegistry.Load(path)
+	if !ok {
+		return false
+	}
+	ps, ok := val.(*PlaybackState)
+	return ok && (ps.GetStatus() || ps.IsInferredPlayback())
+}
+
 func (h *MkvHandle) startNativePump(finalHash string, fileIdx int) {
 	// 1. Verify we don't already have a slot or an active pump
 	if h.hasSlot.Load() {

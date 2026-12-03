@@ -159,6 +159,13 @@ func Run(version string) {
 	// server and the host user, both ordinary users, cannot prune the library
 	// these files make up.
 	library.SetOwner(gc().FileUID, gc().FileGID, source)
+
+	// Same bound the FUSE read uses, applied where the wait actually happens: a
+	// block fetch that never receives its first bytes. Wrapping the read in a
+	// context achieves nothing on its own, because the fetch does not consult one.
+	if d := time.Duration(gc().FuseReadTimeoutSeconds) * time.Second; d > 0 {
+		bridge.FetchReadyTimeout = d
+	}
 	if uid, gid := library.Owner(); uid >= 0 {
 		logger.Printf("[Startup] writing stubs as %d:%d", uid, gid)
 	}
@@ -200,9 +207,9 @@ func Run(version string) {
 	stallNotices = stallnotice.Boot(stallnotice.Options{Enabled: func() bool { return gc().StallNotice },
 		Goodput: host.Streamer.Goodput, GoodputSeq: host.Streamer.GoodputSeq, CopyAny: raCache.CopyAny, Tick: host.Streamer.Tick(), Logf: logger.Printf,
 		Peers: nativeBridge.ActivePeers, UnchokeSettle: nativeBridge.UnchokeSettle, Announce: announceForNotice, Failed: ttffNoticeShown, OnCorrupt: eng.SetOnCorrupt, DropCache: raCache.Drop, AbortReads: invalidatePumps, Settle: bridge.FetchTimeout()})
-	// Lets the warmup package pull the tail window itself (EnsureTail): a prefetch nobody
-	// waits on; it cannot import the bridge, so the dependency is injected.
-	warmup.TailFetch = nativeBridge.PrefetchBlock
+	// Lets the warmup package pull the tail and head windows itself (EnsureTail, HeadGate): a
+	// prefetch nobody waits on; it cannot import the bridge, so the dependency is injected.
+	warmup.Fetch = nativeBridge.PrefetchBlock
 	warmup.TailFillYield = func(hash string, _ int) bool { return hashInPlayback(hash) }
 	warmup.TailPaused = streamer.ErrPaused
 	go natpmp.NatpmpLoop(backgroundStopChan, gc().NatPMP, logger, host.PeerPort())

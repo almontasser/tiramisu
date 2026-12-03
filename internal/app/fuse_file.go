@@ -5,6 +5,7 @@ import (
 	"fmt"
 	_ "net/http/pprof"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -93,63 +94,54 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 		magnetCandidate = "magnet:?xt=urn:btih:" + hashStr
 	}
 
-	// Async Wake when head warmup is ready (Open returns instantly), and for audio, whose
-	// identity comes from the registry and whose pump can start while the wake runs behind it;
-	// sync Wake otherwise.
+	// With the head warmup ready, waking the torrent waits for a read past the header (see
+	// startDeferred): the SSD serves the first bytes, and a Jellyfin home screen opens every
+	// movie it shows and reads 4KB, which woke 20 torrents and started 20 pumps per refresh.
+	// Audio wakes in the background, its identity coming from the registry so its pump can
+	// start while the wake runs behind it. Otherwise the torrent is needed now.
 	wake := n.wake
 	if wake == nil && nativeBridge != nil {
 		wake = nativeBridge.Wake
 	}
 	var wakeWait *pendingWake
-	if wake != nil && magnetCandidate != "" {
-		if headReady {
-			// Open returns instantly here, so the activation must not inherit the
-			// request context: the kernel tears it down as soon as Open returns, and
-			// a background context lets the wake finish for the reader that is about
-			// to open the same path.
-			safeGo(func() {
-				if err := wake(context.Background(), magnetCandidate, urlFileIdx); err != nil {
-					logger.Printf("[VFS] background activation failed for %s: %v", n.vMeta.Path, err)
+	if wake != nil && magnetCandidate != "" && !headReady && isAudio {
+		// Audio has no SSD head to serve the first reads, so an activation that fails at
+		// once (semaphore exhausted mid-scan) must fail Open as the synchronous path does;
+		// a slower one keeps running behind the pump.
+		if err := vfs.StartWake(func(c context.Context) error {
+			return wake(c, magnetCandidate, urlFileIdx)
+		}, audioWakeGrace, logger.Printf); err != nil {
+			logger.Printf("[VFS] activation failed for %s: %v", n.vMeta.Path, err)
+			return nil, 0, syscall.EIO
+		}
+	} else if wake != nil && magnetCandidate != "" && !headReady {
+		if ctx.Err() != nil {
+			return nil, 0, syscall.EINTR
+		}
+		// Samba runs CREATE on the client's single smbd process, so waiting here for a cold
+		// activation (up to the 45s metadata timeout) froze every Plex session of that client.
+		// An activation that fails within the grace still fails Open; a slower one goes on in
+		// the background and the handle's first read waits for it, on Samba's aio threads.
+		pw := &pendingWake{done: make(chan struct{})}
+		if err := vfs.StartWake(func(c context.Context) (err error) {
+			// done must close even on panic, or the handle's reads would wait forever.
+			defer func() {
+				if r := recover(); r != nil {
+					logger.Printf("[PANIC] wake goroutine recovered for %s: %v\n%s", magnetCandidate, r, debug.Stack())
+					err = fmt.Errorf("activation panicked: %v", r)
 				}
-			})
-		} else if isAudio {
-			// Audio has no SSD head to serve the first reads, so an activation that fails at
-			// once (semaphore exhausted mid-scan) must fail Open as the synchronous path does;
-			// a slower one keeps running behind the pump.
-			if err := vfs.StartWake(func(c context.Context) error {
-				return wake(c, magnetCandidate, urlFileIdx)
-			}, audioWakeGrace, logger.Printf); err != nil {
-				logger.Printf("[VFS] activation failed for %s: %v", n.vMeta.Path, err)
-				return nil, 0, syscall.EIO
-			}
-		} else {
-			if ctx.Err() != nil {
-				return nil, 0, syscall.EINTR
-			}
-			// Samba runs CREATE on the client's single smbd process, so waiting here for a cold
-			// activation (up to the 45s metadata timeout) froze every Plex session of that client.
-			// An activation that fails within the grace still fails Open; a slower one goes on in
-			// the background and the handle's first read waits for it, on Samba's aio threads.
-			pw := &pendingWake{done: make(chan struct{})}
-			if err := vfs.StartWake(func(c context.Context) (err error) {
-				// done must close even on panic, or the handle's reads would wait forever.
-				defer func() {
-					if r := recover(); r != nil {
-						err = fmt.Errorf("activation panicked: %v", r)
-					}
-					pw.err = err
-					close(pw.done)
-				}()
-				return wake(c, magnetCandidate, urlFileIdx)
-			}, videoWakeGrace, logger.Printf); err != nil {
-				logger.Printf("[VFS] activation failed for %s: %v", n.vMeta.Path, err)
-				return nil, 0, syscall.EIO
-			}
-			select {
-			case <-pw.done:
-			default:
-				wakeWait = pw
-			}
+				pw.err = err
+				close(pw.done)
+			}()
+			return wake(c, magnetCandidate, urlFileIdx)
+		}, videoWakeGrace, logger.Printf); err != nil {
+			logger.Printf("[VFS] activation failed for %s: %v", n.vMeta.Path, err)
+			return nil, 0, syscall.EIO
+		}
+		select {
+		case <-pw.done:
+		default:
+			wakeWait = pw
 		}
 	}
 
@@ -233,9 +225,15 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 		}
 		// Gillian: proactive pump start at Open() — pump ready before first Read().
 		// pumpOnce ensures single start; late rescue path in Read() handles hash=='' case.
-		h.pumpOnce.Do(func() {
-			h.startNativePump(finalHash, fileIdx)
-		})
+		// With the head warmup ready the SSD serves the first reads, so the pump waits,
+		// with the wake, for a read that goes further (startDeferred).
+		if headReady {
+			h.deferredStart.Store(true)
+		} else {
+			h.pumpOnce.Do(func() {
+				h.startNativePump(finalHash, fileIdx)
+			})
+		}
 		if usesWarmup && !headReady {
 			// Real cold start: no warmup data present yet. Signal warmupActive here, at Open(),
 			// rather than waiting for the first WriteChunk - that first-connection burst is

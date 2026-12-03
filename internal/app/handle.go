@@ -65,16 +65,23 @@ type MkvHandle struct {
 	pumpOnce        sync.Once
 	isPrimaryHandle atomic.Bool  // pump creator, primary reconnects (refCount 0→1), proven readers
 	seqAdvances     atomic.Int32 // consecutive sequential streaming reads, feeds the promotion below
-	headerChainEnd  atomic.Int64 // end of the last header read skipped by streampolicy.IsHeaderRead, 0 if none
-	released        atomic.Bool  // Release ran once (orphan GC or kernel)
-	seqRun          atomic.Int32 // consecutive streaming advances, primary or not (feeds streamedOnce)
-	streamedOnce    atomic.Bool  // read sequentially like a player at least once
-	openedAt        time.Time    // set once at Open
-	wakeWait        *pendingWake // activation still running when Open returned; set once
-	bitrateKnown    atomic.Bool  // the film bitrate reached the pump reader
-	bitrateTried    atomic.Int64 // unix nanos of the last header parse attempt
-	mp4HeadTried    atomic.Bool  // an MP4's larger head was searched for its moov once
-	mp4TailTried    atomic.Bool  // an MP4's SSD tail was searched for its moov once
+	// deferredStart is set when Open left waking the torrent and starting the pump to
+	// the first read that goes past the header, and reads counts reads until then.
+	deferredStart atomic.Bool
+	reads         atomic.Int32
+	// scanWait is how long this handle's reads have waited while nothing marked the
+	// file as playing (see Read).
+	scanWait       atomic.Int64
+	headerChainEnd atomic.Int64 // end of the last header read skipped by streampolicy.IsHeaderRead, 0 if none
+	released       atomic.Bool  // Release ran once (orphan GC or kernel)
+	seqRun         atomic.Int32 // consecutive streaming advances, primary or not (feeds streamedOnce)
+	streamedOnce   atomic.Bool  // read sequentially like a player at least once
+	openedAt       time.Time    // set once at Open
+	wakeWait       *pendingWake // activation still running when Open returned; set once
+	bitrateKnown   atomic.Bool  // the film bitrate reached the pump reader
+	bitrateTried   atomic.Int64 // unix nanos of the last header parse attempt
+	mp4HeadTried   atomic.Bool  // an MP4's larger head was searched for its moov once
+	mp4TailTried   atomic.Bool  // an MP4's SSD tail was searched for its moov once
 }
 
 // pendingWake is a torrent activation Open stopped waiting for.

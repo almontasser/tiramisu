@@ -522,6 +522,13 @@ func (d *DiskWarmupCache) writeWorker() {
 }
 
 func (d *DiskWarmupCache) WriteChunk(hash string, fileID int, data []byte, off int64) {
+	d.enqueue(hash, fileID, data, off, false)
+}
+
+// enqueue copies data onto the write worker's queue. The read path drops a chunk when the
+// queue is full rather than wait; a background fill blocks instead, because a dropped chunk
+// leaves a hole, and processWrite refuses every write past a hole.
+func (d *DiskWarmupCache) enqueue(hash string, fileID int, data []byte, off int64, block bool) {
 	if off > d.headCap() || d.writeCh == nil {
 		return
 	}
@@ -536,8 +543,13 @@ func (d *DiskWarmupCache) WriteChunk(hash string, fileID int, data []byte, off i
 		copy(*bufPtr, data)
 	}
 
+	w := warmupWrite{hash: hash, fileID: fileID, buf: bufPtr, len: len(data), off: off}
+	if block {
+		d.writeCh <- w
+		return
+	}
 	select {
-	case d.writeCh <- warmupWrite{hash: hash, fileID: fileID, buf: bufPtr, len: len(data), off: off}:
+	case d.writeCh <- w:
 	default:
 		warmupWritePool.Put(bufPtr)
 	}
@@ -1042,9 +1054,10 @@ func (d *DiskWarmupCache) evictLocked(needed int64, onlyMids bool) bool {
 	return diskTotal+needed <= quota
 }
 
-// TailFetch fetches bytes from the torrent. Wired at startup to the native bridge: the
-// warmup package cannot import it, so the dependency is injected like OnWarmupStateChange.
-var TailFetch func(hash string, fileID int, off int64, buf []byte) (int, error)
+// Fetch fetches bytes from the torrent for the tail fill and HeadGate. Wired at startup to
+// the native bridge: the warmup package cannot import it, so the dependency is injected like
+// OnWarmupStateChange.
+var Fetch func(hash string, fileID int, off int64, buf []byte) (int, error)
 
 const tailFillChunk = 1024 * 1024 // per-request size of the sequential fill
 
@@ -1077,7 +1090,7 @@ func (d *DiskWarmupCache) EnsureTailWhenIdle(hash string, fileID int, fileSize i
 	})
 }
 
-// TailPaused is the error TailFetch returns while speculative reads are paused (a stream at risk
+// TailPaused is the error Fetch returns while speculative reads are paused (a stream at risk
 // of stalling): the fill waits and retries instead of giving up. Wired at startup.
 var TailPaused error
 
@@ -1101,7 +1114,7 @@ func tailFetchTransient(err error) bool {
 // partially downloaded file compete with the sequential download front and stall the
 // playhead (observed 2026-08-12).
 func (d *DiskWarmupCache) EnsureTail(hash string, fileID int, fileSize int64) {
-	if d == nil || TailFetch == nil || hash == "" || fileSize <= 0 {
+	if d == nil || Fetch == nil || hash == "" || fileSize <= 0 {
 		return
 	}
 	if d.TailReady(hash, fileID) {
@@ -1113,7 +1126,7 @@ func (d *DiskWarmupCache) EnsureTail(hash string, fileID int, fileSize int64) {
 	}
 
 	// Read once: tests swap them.
-	fetch, pacing, yield := TailFetch, tailFillPacing, TailFillYield
+	fetch, pacing, yield := Fetch, tailFillPacing, TailFillYield
 	paused, pausedRetry, pausedMax := TailPaused, tailPausedRetry, tailPausedMax
 	go func() {
 		defer d.tailFills.Delete(path)

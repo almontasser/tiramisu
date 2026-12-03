@@ -32,10 +32,11 @@ func legacyLoadConfig() Config {
 		MaxRetryAttempts: 6,
 		RetryDelayMS:     500,
 
-		PreloadWorkersCount:   4,
-		PreloadInitialDelayMS: 1000,
-		WarmStartIdleSeconds:  6,
-		MaxConcurrentPrefetch: 3,
+		PreloadWorkersCount:    4,
+		PreloadInitialDelayMS:  1000,
+		WarmStartIdleSeconds:   6,
+		FuseReadTimeoutSeconds: 120, // fork default
+		MaxConcurrentPrefetch:  3,
 
 		CacheCleanupIntervalMin: 5,
 		MaxCacheEntries:         10000,

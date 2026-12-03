@@ -30,7 +30,51 @@ func shortAwayFromEOF(n, want int, off, size int64) bool {
 // refetched; if they still cannot be produced, EIO is returned, which the kernel does not
 // cache, so the read is retried instead of a hole being made permanent.
 func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
-	res, errno := h.readInner(fuseCtx, dest, off)
+	// A read against a swarm with no seeders never returns on its own, and the
+	// caller inherits that: a media scanner's probe blocks forever, the scanner
+	// retries, and the blocked probes pile up until nothing else gets a slot.
+	// One dead torrent then stalls a whole library scan. Bound the wait instead.
+	ctx := fuseCtx
+	d := time.Duration(gc().FuseReadTimeoutSeconds) * time.Second
+	if d > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(fuseCtx, d)
+		defer cancel()
+	}
+
+	// The deadline bounds one read, and a probe makes hundreds. Against a swarm that
+	// trickles, each read came back inside it, and one ffprobe held its slot for ten
+	// minutes until a watchdog killed it. So the reads of a file nothing marks as
+	// playing share one budget of the same length, and after it the file answers EIO.
+	if d > 0 && !isPlaying(h.path) {
+		if time.Duration(h.scanWait.Load()) >= d {
+			return nil, syscall.EIO
+		}
+		start := time.Now()
+		defer func() {
+			waited := time.Since(start)
+			if total := time.Duration(h.scanWait.Add(int64(waited))); total >= d && total-waited < d {
+				logger.Printf("[ScanBudget] Reads of %s waited %s without playback - EIO from now on",
+					filepath.Base(h.path), total.Round(time.Second))
+			}
+		}()
+	}
+
+	res, errno := h.readInner(ctx, dest, off)
+
+	// Distinguish our own deadline from the caller going away. readInner reports
+	// both as EINTR, but only one of them means "this file cannot be served":
+	// EINTR invites a retry, which is what built the pile-up, so answer EIO and
+	// let the caller mark the item unreadable and move on.
+	if errno != 0 && fuseCtx.Err() == nil && ctx.Err() == context.DeadlineExceeded {
+		fuseReadTimeouts.Add(1)
+		logger.Printf("[ReadTimeout] No data in %ds at offset %d for %s - EIO (swarm cannot serve it)",
+			gc().FuseReadTimeoutSeconds, off, filepath.Base(h.path))
+		// The deadline usually lands in readInner's retry backoff, which answers EINTR, so the
+		// EAGAIN exit that marks the session never runs.
+		ttffReadFailed(h.path)
+		return nil, syscall.EIO
+	}
 	if errno != 0 || res == nil {
 		return res, errno
 	}
@@ -52,7 +96,7 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (fuse.
 		if time.Now().After(deadline) {
 			break // a blocked FUSE read puts smbd in D-state; bail out rather than hang
 		}
-		sub, subErrno := h.readInner(fuseCtx, dest[total:], off+int64(total))
+		sub, subErrno := h.readInner(ctx, dest[total:], off+int64(total))
 		if subErrno != 0 || sub == nil {
 			break
 		}
@@ -122,6 +166,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	if errno := h.awaitWake(fuseCtx); errno != 0 {
 		return nil, errno
 	}
+	h.startDeferred(off)
 
 	h.mu.Lock()
 	// Late hash recovery: if Open() failed to resolve (metadata lag), retry now.

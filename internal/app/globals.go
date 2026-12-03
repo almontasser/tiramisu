@@ -119,6 +119,11 @@ var fuseShortReadCount atomic.Int64
 var fuseShortReadRepaired atomic.Int64
 var fuseShortReadFailed atomic.Int64
 
+// fuseReadTimeouts counts reads abandoned by FuseReadTimeoutSeconds. A rising
+// count means torrents in the library have no seeders left, not that the
+// timeout is too tight - a healthy swarm answers a 128KB read in milliseconds.
+var fuseReadTimeouts atomic.Int64
+
 // A blocked FUSE read puts smbd in D-state, which is why fetch timeouts were cut to 8s in
 // V283; the refill must stay well inside that budget rather than stacking another 8s on top.
 const (

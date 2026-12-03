@@ -515,6 +515,12 @@ func (r *NativeReader) IsIdle(d time.Duration) bool {
 // fetchBlockTimeout bounds a demand read end to end (V283, T4), under the smbd watchdog.
 var fetchBlockTimeout = 8 * time.Second
 
+// FetchReadyTimeout bounds how long FetchAhead waits for its first bytes. A swarm with no
+// seeders never produces them, and the ctx/pipe-close chain has been seen not to unblock the
+// wait: a scanner probe sat ten minutes on one dead torrent and stalled a whole library scan.
+// Set from config at startup.
+var FetchReadyTimeout = 60 * time.Second
+
 // FetchTimeout bounds one fetch of the read path (a FetchAhead fill included).
 func FetchTimeout() time.Duration { return fetchBlockTimeout }
 
@@ -630,8 +636,21 @@ func (c *NativeClient) FetchAhead(hash string, fileID int, offset int64, buf, de
 		finish(total, nil)
 	}()
 
-	r := <-ready
-	return r.n, r.err
+	select {
+	case r := <-ready:
+		return r.n, r.err
+	case <-time.After(FetchReadyTimeout):
+		// Close the reader ourselves, then wait for the fill goroutine: returning while it is
+		// live would race the caller's reuse of dest, and a closed PipeReader fails its reads
+		// at once, so the wait is short.
+		cancel()
+		pr.Close()
+		r := <-ready
+		if r.err == nil {
+			r.err = fmt.Errorf("fetch stalled for %s at offset %d", FetchReadyTimeout, offset)
+		}
+		return r.n, r.err
+	}
 }
 
 // FetchBlockBlocking reads exactly [offset, offset+len(p)), one attempt bounded by
