@@ -706,6 +706,53 @@ func packEpisodes(files []FileStat) []episodeFile {
 	return out
 }
 
+// reBatchEpisode reads the number a fan-sub batch gives each file instead of an SxxEyy:
+// "Title - 03 [1080p].mkv", "Title - 03v2.mkv" or "Title [03][1080p].mkv".
+var reBatchEpisode = regexp.MustCompile(`\s-\s(\d{1,3})(?:v\d)?(?:[\s\[(.]|$)|\[(\d{1,3})(?:v\d)?\]`)
+
+// reBatchExtra names the files a batch carries beside its episodes: creditless openings and
+// endings, promos, menus.
+var reBatchExtra = regexp.MustCompile(`(?i)\bNC(OP|ED)|\b(OP|ED|PV|CM)\s?\d{0,2}\b|\b(preview|menu|trailer|teaser|ova|oad|special)s?\d*\b`)
+
+// reBatchExtraDir is the folder a batch keeps its extras in (VCB-Studio's "SPs").
+var reBatchExtraDir = regexp.MustCompile(`(?i)(^|/)(sps?|cds|scans)(/|$)`)
+
+// batchEpisodes numbers a batch whose files carry no SxxEyy ("[Group] Title - 01.mkv", the
+// Sukebei and Nyaa naming) as episodes of season. Only an unambiguous batch is numbered:
+// every episode file must carry one number, none twice, and the numbers must be exactly
+// 1..n. A batch numbered from 13 on (a second cour) or absolutely is refused, nil, since the
+// season's own numbering cannot be told from its names.
+func batchEpisodes(files []FileStat, season int) []episodeFile {
+	var out []episodeFile
+	seen := map[int]bool{}
+	for _, f := range files {
+		if !IsVideoFile(f.Path) || IsExtrasPath(f.Path) {
+			continue
+		}
+		base := filepath.Base(f.Path)
+		stem := strings.TrimSuffix(base, filepath.Ext(base))
+		if reBatchExtra.MatchString(stem) || reBatchExtraDir.MatchString(filepath.ToSlash(filepath.Dir(f.Path))) {
+			continue
+		}
+		m := reBatchEpisode.FindStringSubmatch(stem)
+		if m == nil {
+			return nil
+		}
+		n, _ := strconv.Atoi(m[1] + m[2])
+		if n <= 0 || seen[n] {
+			return nil
+		}
+		seen[n] = true
+		out = append(out, episodeFile{f, season, n, n})
+	}
+	for i := 1; i <= len(out); i++ {
+		if !seen[i] {
+			return nil
+		}
+	}
+	return out
+}
+
 func (m *Manager) addEpisodes(ctx context.Context, kind string, req AddRequest, hash, magnet string, info *TorrentStats, dropped map[string]bool) ([]AddedFile, error) {
 	var wanted []episodeFile
 
@@ -725,6 +772,9 @@ func (m *Manager) addEpisodes(ctx context.Context, kind string, req AddRequest, 
 		wanted = append(wanted, episodeFile{*file, req.Season, req.Episode, last})
 	} else {
 		wanted = packEpisodes(info.FileStats)
+		if len(wanted) == 0 && req.Season > 0 {
+			wanted = batchEpisodes(info.FileStats, req.Season)
+		}
 		if len(wanted) == 0 {
 			return nil, errf(http.StatusUnprocessableEntity, "no episode file could be named in this torrent")
 		}

@@ -139,30 +139,47 @@ func (c *Client) ExternalIDs(ctx context.Context, tmdbID int) (string, error) {
 
 // TVExternalIDs returns the IMDB ID for a TMDB TV show.
 func (c *Client) TVExternalIDs(ctx context.Context, tmdbID int) (string, error) {
+	ids, err := c.TVExternalIDSet(ctx, tmdbID)
+	return ids.IMDb, err
+}
+
+// ExternalIDs are a show's ids on other catalogues; empty or 0 when TMDB has none.
+type ExternalIDs struct {
+	IMDb string
+	TVDB int
+}
+
+// TVExternalIDSet returns a TMDB TV show's IMDb and TVDB ids: Usenet indexers search TV by
+// TVDB id (NZBGeek lists no IMDb search for TV).
+func (c *Client) TVExternalIDSet(ctx context.Context, tmdbID int) (ExternalIDs, error) {
 	if err := c.limiter.Wait(ctx); err != nil {
-		return "", err
+		return ExternalIDs{}, err
 	}
 
 	urlStr := fmt.Sprintf("%s/tv/%d/external_ids?api_key=%s", baseURL, tmdbID, c.apiKey)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
 	if err != nil {
-		return "", err
+		return ExternalIDs{}, err
 	}
 
 	resp, err := catalog.Do(ctx, c.http, req)
 	if err != nil {
-		return "", err
+		return ExternalIDs{}, err
 	}
 	defer resp.Body.Close()
 
 	var result struct {
 		IMDBID string `json:"imdb_id"`
+		TVDBID *int   `json:"tvdb_id"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", err
+		return ExternalIDs{}, err
 	}
-
-	return result.IMDBID, nil
+	ids := ExternalIDs{IMDb: result.IMDBID}
+	if result.TVDBID != nil {
+		ids.TVDB = *result.TVDBID
+	}
+	return ids, nil
 }
 
 // MovieDetails returns full movie details including watch providers.

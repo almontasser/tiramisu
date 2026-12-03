@@ -15,6 +15,7 @@ func applyConfig(cfg config.Config) {
 	oldFilter := gc().BlockListFilter
 	globalConfig.Store(&cfg)
 	prowlarrClient = prowlarr.NewClient(gc().Prowlarr)
+	prowlarr.SetDailyQueryBudget(gc().Usenet.DailyQueryBudget)
 
 	newEnabled := gc().BlockListEnabled
 	newURL := gc().BlockListURL

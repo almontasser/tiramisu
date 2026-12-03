@@ -145,6 +145,7 @@ func Run(version string) {
 	configBoot = boot
 	globalConfig.Store(&cfg)
 	prowlarrClient = prowlarr.NewClient(gc().Prowlarr)
+	prowlarr.SetDailyQueryBudget(gc().Usenet.DailyQueryBudget)
 	telemetry.SendHeartbeat(*gc(), AppVersion)
 	logger.Printf("[DEBUG] BlockListURL loaded: '%s'", gc().BlockListURL)
 

@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"slices"
 	"sort"
 	"strconv"
@@ -20,12 +21,20 @@ import (
 )
 
 const (
-	// searchTimeout bounds the whole parallel search. Measured: 3-7s idle, more under sync
-	// load, so the previous 25s turned a busy Prowlarr into "no releases found".
-	searchTimeout = 45 * time.Second
+	// requestTimeout bounds one request to one indexer (one page of it). Each request has its
+	// own: one deadline over a whole parallel search let a queue of slow requests fail as a
+	// timeout of the search. Measured: 3-7s idle, more under sync load.
+	defaultRequestTimeout = 45 * time.Second
 	// resolveHashTimeout bounds one 301->magnet lookup through Prowlarr's download proxy.
 	resolveHashTimeout = 20 * time.Second
+	// pageSize and maxResults page a request as Sonarr does (HttpIndexerBase: IsFullPage,
+	// MaxNumResultsPerQuery): while a page is full, the next offset, up to 1,000 results.
+	pageSize   = 100
+	maxResults = 1000
 )
+
+// requestTimeout is defaultRequestTimeout; a variable so tests can shorten it.
+var requestTimeout = defaultRequestTimeout
 
 // Client queries the Prowlarr API and returns results in Stremio/Torrentio format.
 // Thread-safe: all methods are safe for concurrent use.
@@ -33,14 +42,7 @@ type Client struct {
 	cfg        ConfigProwlarr
 	httpClient *http.Client
 	searchURL  string
-
-	capsMu     sync.Mutex
-	caps       indexerCaps
-	capsAt     time.Time
-	capsFailAt time.Time
-
-	idTextMu sync.Mutex
-	idText   map[int]*idTextStat // per indexer: does the IMDb id as free text find anything
+	shared     *shared // the indexers and what they showed, shared by every client of this Prowlarr
 }
 
 // NewClient creates a Prowlarr client from the given configuration.
@@ -52,9 +54,9 @@ func NewClient(cfg ConfigProwlarr) *Client {
 	return &Client{
 		cfg: cfg,
 		httpClient: &http.Client{
-			// Slightly above searchTimeout: the per-call deadline must fire first, or
+			// Slightly above requestTimeout: the per-request deadline must fire first, or
 			// every slow search would be retried up to three times by catalog.Do.
-			Timeout: searchTimeout + 5*time.Second,
+			Timeout: defaultRequestTimeout + 5*time.Second,
 			Transport: &http.Transport{
 				MaxIdleConns:        32,
 				MaxIdleConnsPerHost: 32, // one request per indexer and query, in parallel
@@ -62,7 +64,18 @@ func NewClient(cfg ConfigProwlarr) *Client {
 			},
 		},
 		searchURL: cfg.URL + "/api/v1/search",
+		shared:    sharedFor(cfg),
 	}
+}
+
+// Status is what a search established. Complete keeps upstream's meaning: every logical
+// query (the id searches, each title query) was answered by at least one of its indexers.
+// Strict is true only when every request the plan targeted answered HTTP 200 on every page,
+// Prowlarr lists none of their indexers as disabled, and the Usenet budget skipped none: a
+// drop without replacement needs it.
+type Status struct {
+	Complete bool
+	Strict   bool
 }
 
 // FetchTorrents queries Prowlarr and returns Stremio-format streams.
@@ -95,7 +108,8 @@ func (c *Client) FetchTorrentsFiltered(ctx context.Context, imdbID, contentType,
 // back: complete is false when some queries failed while others answered. The streams
 // are still usable, but "nothing found" cannot be read as "nothing exists".
 func (c *Client) FetchTorrentsStatus(ctx context.Context, imdbID, contentType, title string, year int, keep func(Stream) bool, seasons ...int) ([]Stream, bool, error) {
-	return c.fetchStatus(ctx, imdbID, contentType, title, year, keep, true, seasons...)
+	streams, st, err := c.fetchStatus(ctx, legacyQuery(imdbID, contentType, title, year, seasons), keep, true)
+	return streams, st.Complete, err
 }
 
 // FetchCandidates is FetchTorrentsStatus without resolving any hash: a release the
@@ -103,24 +117,45 @@ func (c *Client) FetchTorrentsStatus(ctx context.Context, imdbID, contentType, t
 // and the caller resolves it only if it picks it (FetchTorrent). Resolving is a round
 // trip per release, so resolving them all paid for every candidate to use one.
 func (c *Client) FetchCandidates(ctx context.Context, imdbID, contentType, title string, year int, keep func(Stream) bool, seasons ...int) ([]Stream, bool, error) {
-	return c.fetchStatus(ctx, imdbID, contentType, title, year, keep, false, seasons...)
+	streams, st, err := c.fetchStatus(ctx, legacyQuery(imdbID, contentType, title, year, seasons), keep, false)
+	return streams, st.Complete, err
 }
 
-func (c *Client) fetchStatus(ctx context.Context, imdbID, contentType, title string, year int, keep func(Stream) bool, resolve bool, seasons ...int) ([]Stream, bool, error) {
-	if c == nil {
-		return []Stream{}, true, nil
+// FetchQuery is FetchCandidates for a full Query (TVDB id, daily dates, extra tags), with
+// both completeness flags.
+func (c *Client) FetchQuery(ctx context.Context, q Query, keep func(Stream) bool) ([]Stream, Status, error) {
+	return c.fetchStatus(ctx, q, keep, false)
+}
+
+func legacyQuery(imdbID, contentType, title string, year int, seasons []int) Query {
+	q := Query{Type: contentType, IMDb: imdbID, Title: title, Seasons: seasons}
+	if contentType != "series" {
+		q.Type, q.Year = "movie", year
 	}
-	key := fmt.Sprint("prowlarr\x00", imdbID, "\x00", contentType, "\x00", title, "\x00", year, "\x00", seasons)
+	return q
+}
+
+// answer is what one search returned, as fetchcache keeps it.
+type answer struct {
+	results []ProwlarrResult
+	strict  bool
+}
+
+func (c *Client) fetchStatus(ctx context.Context, q Query, keep func(Stream) bool, resolve bool) ([]Stream, Status, error) {
+	if c == nil {
+		return []Stream{}, Status{Complete: true}, nil
+	}
+	key := q.cacheKey() + "\x00" + c.cfg.Key()
 	// Two Library searches of one title (the profile's and the kept-out releases) share one query.
-	results, whole, err := fetchcache.Do(ctx, key, func() ([]ProwlarrResult, bool, error) {
-		r, p, err := c.fetchFromProwlarrStatus(ctx, imdbID, contentType, title, year, seasons...)
-		return r, !p, err
+	ans, whole, err := fetchcache.Do(ctx, key, func() (answer, bool, error) {
+		r, p, strict, err := c.search(ctx, q)
+		return answer{r, strict}, !p, err
 	})
 	if err != nil {
-		return []Stream{}, false, err
+		return []Stream{}, Status{}, err
 	}
 	partial := !whole
-	results = slices.Clone(results) // the cached slice is shared
+	results := slices.Clone(ans.results) // the cached slice is shared
 	streams, unresolved := c.mapStreams(ctx, results, keep, resolve)
 	// A release whose hash never resolved was dropped in silence, and a search that
 	// produced nothing BECAUSE of that is an indexer or proxy failure, not proof the
@@ -128,188 +163,199 @@ func (c *Client) fetchStatus(ctx context.Context, imdbID, contentType, title str
 	// among usable ones is not enough to invalidate the search, though - an indexer
 	// that never resolves would otherwise switch the reaper off for good.
 	complete := !partial && (len(streams) > 0 || unresolved == 0)
-	return streams, complete, nil
+	return streams, Status{Complete: complete, Strict: complete && ans.strict}, nil
 }
 
-// fetchFromProwlarrStatus executes an API query using the IMDb ID and merges results by
-// infoHash. For a series with seasons it also runs keyword searches ("Show Name s01") in
-// parallel; for a movie it adds a single "Title Year" query, since indexers without
-// IMDb-ID search (1337x and friends) otherwise never contribute movie results at all.
-// partial=true means at least one query failed while another answered: the merged
-// results are usable, but incomplete.
-func (c *Client) fetchFromProwlarrStatus(ctx context.Context, imdbID, contentType, title string, year int, seasons ...int) ([]ProwlarrResult, bool, error) {
-	prowlarrType := "movie"
-	if contentType == "series" {
-		prowlarrType = "tvsearch"
+// requestOutcome is what one request (every page of it) returned.
+type requestOutcome struct {
+	items    []ProwlarrResult
+	answered bool // its first page answered HTTP 200
+	whole    bool // every page it asked for answered
+	skipped  bool // the Usenet budget sent no request at all
+	cut      bool // the Usenet budget stopped its paging
+}
+
+// search plans the query per indexer and runs every request in parallel, each with its own
+// deadline. partial means a logical query failed while another answered; strict, see Status.
+// An error means no search ran: the indexers are unknown, none carries the tags, none can
+// search this, or every query failed.
+func (c *Client) search(ctx context.Context, q Query) (results []ProwlarrResult, partial, strict bool, err error) {
+	cat, err := c.catalogue(ctx)
+	if err != nil {
+		return nil, false, false, err
+	}
+	targets, err := cat.targets(c.cfg.Tags(), q.ExtraTags, c.cfg.Usenet)
+	if err != nil {
+		return nil, false, false, err
+	}
+	reqs := plan(q, targets, c.shared.idTextWorth)
+	if len(reqs) == 0 {
+		return nil, false, false, fmt.Errorf("prowlarr: no tagged indexer can search this %s", q.Type)
 	}
 
-	baseParams := map[string]string{
-		"apikey":     c.cfg.APIKey,
-		"type":       prowlarrType,
-		"indexerIds": "-2",
-		"limit":      "100", // V1.7.4: Explicit limit to cover more releases in season searches
+	// Which indexers Prowlarr has backed off, read once per search and beside it.
+	type statusAnswer struct {
+		disabled map[int]bool
+		err      error
 	}
+	statusCh := make(chan statusAnswer, 1)
+	go func() {
+		d, err := c.disabledIndexers(ctx)
+		statusCh <- statusAnswer{d, err}
+	}()
 
-	type result struct {
-		items []ProwlarrResult
-		idx   int
-		err   error
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, searchTimeout)
-	defer cancel()
-
-	// The IMDb id goes as a structured search to the indexers that declare one (Torznab
-	// trackers often do), and as free text to the rest: there it only matches releases
-	// that print the id, and to an id-capable indexer free text is a slow, blind query.
-	caps := c.capabilities(ctx)
-	idIndexers, textIndexers := caps.movieIMDb, caps.movieText
-	if contentType == "series" {
-		idIndexers, textIndexers = caps.tvIMDb, caps.tvText
-	}
-
-	var queries []map[string]string
-	if len(idIndexers) > 0 && imdbID != "" {
-		ids := map[string]string{"indexerIds": indexerList(idIndexers)}
-		if contentType == "series" && len(seasons) > 0 {
-			for _, s := range seasons {
-				queries = append(queries, mergeParams(baseParams, mergeParams(ids, map[string]string{
-					"query": fmt.Sprintf("{ImdbId:%s}{Season:%d}", imdbID, s),
-				})))
-			}
-		} else {
-			queries = append(queries, mergeParams(baseParams, mergeParams(ids, map[string]string{
-				"query": fmt.Sprintf("{ImdbId:%s}", imdbID),
-			})))
-		}
-	}
-	switch textID := c.idTextTargets(textIndexers); {
-	case len(idIndexers) == 0 && len(textIndexers) == 0:
-		// Capabilities unknown: every indexer, as free text, as Prowlarr fans it out.
-		queries = append(queries, mergeParams(baseParams, map[string]string{
-			"query": imdbID,
-		}))
-	case len(textID) > 0 && imdbID != "":
-		queries = append(queries, mergeParams(baseParams, map[string]string{
-			"query": imdbID, "indexerIds": indexerList(textID),
-		}))
-	}
-	if len(queries) == 0 && len(textIndexers) > 0 {
-		// Every indexer was dropped from the id and there is no title query: the id as
-		// text is still a search, and some request must run.
-		queries = append(queries, mergeParams(baseParams, map[string]string{
-			"query": imdbID, "indexerIds": indexerList(textIndexers),
-		}))
-	}
-	if len(queries) == 0 {
-		return nil, false, nil // no id and no title: nothing to ask, nothing found
-	}
-	imdbQueries := len(queries)
-
-	// Secondary queries: Title + Season keywords (Series only)
-	if contentType == "series" && len(seasons) > 0 {
-		// Clean title for keyword search (remove colons)
-		cleanTitle := strings.ReplaceAll(title, ":", "")
-		for _, s := range seasons {
-			queries = append(queries, mergeParams(baseParams, map[string]string{
-				"query": fmt.Sprintf("%s s%02d", cleanTitle, s),
-			}))
-		}
-	}
-
-	// Secondary query: Title + Year keyword (Movies only) — narrows matches on indexers
-	// that do free-text search, and gives indexers without IMDb-ID search (1337x, etc.)
-	// a chance to return anything at all.
-	if contentType == "movie" && year > 0 {
-		cleanTitle := strings.ReplaceAll(title, ":", "")
-		queries = append(queries, mergeParams(baseParams, map[string]string{
-			"query": fmt.Sprintf("%s %d", cleanTitle, year),
-		}))
-	}
-
-	// One request per indexer: Prowlarr answers a multi-indexer search only when its
-	// slowest indexer has, so one indexer stuck on a challenge used to fail them all.
-	// Failures are judged per original query, as when each went to Prowlarr once with
-	// "-2": the IMDb requests (id and free text) are one query, each title query another.
-	queries, origin := splitPerIndexer(queries, append(append([]int(nil), idIndexers...), textIndexers...))
-	group := make([]int, len(origin))
-	logical := 0
-	for i, o := range origin {
-		group[i] = max(0, o-imdbQueries+min(imdbQueries, 1))
-		logical = max(logical, group[i]+1)
-	}
-
-	// All in parallel: a shared cap would fill with the stalled indexer's requests and
-	// starve the others. The indexers get the searches they got from Prowlarr's fan-out.
-	ch := make(chan result, len(queries))
-	for i, params := range queries {
+	// All in parallel: a shared cap would fill with a stalled indexer's requests and
+	// starve the others.
+	outs := make([]requestOutcome, len(reqs))
+	var wg sync.WaitGroup
+	for i := range reqs {
+		wg.Add(1)
 		go func() {
-			items, err := c.queryCtx(ctx, params)
-			ch <- result{items: items, idx: i, err: err}
+			defer wg.Done()
+			outs[i] = c.runRequest(ctx, reqs[i])
 		}()
 	}
+	wg.Wait()
+	st := <-statusCh
 
-	// Collect results preserving q1-first order for dedup
-	collected := make([][]ProwlarrResult, len(queries))
-	failed := make([]bool, len(queries))
-	answered := make([]bool, logical)
+	c.shared.recordIDText(reqs, outs)
+
+	// A logical query fails only when none of its indexers answered, as when Prowlarr fanned
+	// it out and skipped the failing ones: one indexer that is always down must not make
+	// every search partial and keep the reaper off for good. A request the budget skipped
+	// is in no query: it never ran.
+	answered := map[string]bool{}
+	strict = st.err == nil
 	var lastErr error
-	for range queries {
-		r := <-ch
-		collected[r.idx] = r.items
-		if r.err != nil {
-			lastErr = r.err
-			failed[r.idx] = true
-		} else {
-			answered[group[r.idx]] = true
+	for i, r := range reqs {
+		o := outs[i]
+		if st.err == nil && st.disabled[r.indexer] {
+			strict = false
+		}
+		if o.skipped || o.cut || !o.whole {
+			strict = false
+		}
+		if o.skipped {
+			continue
+		}
+		answered[r.group] = answered[r.group] || o.answered
+		if !o.answered {
+			lastErr = fmt.Errorf("indexer %d, query %q failed", r.indexer, r.query())
 		}
 	}
-	if imdbQueries > 0 && len(textIndexers)+len(idIndexers) > 0 {
-		c.recordIDText(imdbID, queries, group, collected, failed)
+	if st.err != nil {
+		log.Printf("[Prowlarr] indexer status unknown (%v): the search is not strict", st.err)
 	}
-	// A query fails only when none of its indexers answered, as when Prowlarr fanned it
-	// out and skipped the failing ones: one indexer that is always down must not make
-	// every search partial and keep the reaper off for good. A total failure is an
-	// error; a partial one still returns its results, but the caller is told the search
-	// was incomplete so "nothing found" is not mistaken for "nothing exists".
 	failures := 0
 	for _, ok := range answered {
 		if !ok {
 			failures++
 		}
 	}
-	if failures == logical {
-		return nil, false, fmt.Errorf("all %d Prowlarr queries failed: %w", failures, lastErr)
+	if len(answered) == 0 {
+		return nil, false, false, fmt.Errorf("prowlarr: the Usenet query budget (usenet.daily_query_budget) is spent and no other indexer was asked")
+	}
+	if failures == len(answered) {
+		return nil, false, false, fmt.Errorf("all %d Prowlarr queries failed: %w", failures, lastErr)
 	}
 
-	// Merge deduplicating by infoHash when available, or by guid for no-hash results.
-	// No-hash results with a downloadUrl are kept for later hash resolution.
-	var all []ProwlarrResult
-	for _, items := range collected {
-		all = append(all, items...)
+	// Merge, keeping the first copy of each release: by info hash, by the Usenet id, else by
+	// guid for a torrent listed without a hash (resolved later from its download link).
+	seen := map[string]bool{}
+	for _, o := range outs {
+		for _, r := range o.items {
+			// A malformed hash is treated as missing; some indexers give only the magnet.
+			var key string
+			if r.IsUsenet() {
+				if r.Guid == "" || r.DownloadUrl == "" {
+					continue
+				}
+				key, _ = UsenetID(r.Guid, r.Indexer)
+				r.InfoHash, r.MagnetUrl = "", ""
+			} else {
+				r.InfoHash = HexHash(r.InfoHash)
+				if r.InfoHash == "" {
+					r.InfoHash = HexHash(library.HashFromMagnet(r.MagnetUrl))
+				}
+				switch {
+				case r.InfoHash != "":
+					key = strings.ToLower(r.InfoHash)
+				case r.DownloadUrl != "":
+					key = r.Guid
+				default:
+					continue
+				}
+			}
+			if !seen[key] {
+				seen[key] = true
+				results = append(results, r)
+			}
+		}
 	}
-	seen := make(map[string]bool, len(all))
-	merged := make([]ProwlarrResult, 0, len(all))
-	for _, r := range all {
-		// A malformed hash is treated as missing; some indexers give only the magnet.
-		r.InfoHash = HexHash(r.InfoHash)
-		if r.InfoHash == "" {
-			r.InfoHash = HexHash(library.HashFromMagnet(r.MagnetUrl))
+	return results, failures > 0, strict && failures == 0, nil
+}
+
+// runRequest sends one request, paging while a page comes back full, up to maxResults. Each
+// page has its own deadline. A request to a Usenet indexer counts against the daily budget,
+// every page of it.
+func (c *Client) runRequest(ctx context.Context, r request) requestOutcome {
+	var out requestOutcome
+	seen := map[string]bool{}
+	for offset := 0; offset < maxResults; offset += pageSize {
+		if r.usenet && !budget.take() {
+			if offset == 0 {
+				out.skipped = true
+				log.Printf("[Prowlarr] Usenet query budget spent: indexer %d not asked for %q", r.indexer, r.query())
+			} else {
+				out.cut = true
+			}
+			return out
 		}
-		var key string
-		if r.InfoHash != "" {
-			key = strings.ToLower(r.InfoHash)
-		} else if r.DownloadUrl != "" {
-			key = r.Guid
-		} else {
-			continue
+		p := cloneValues(r.params)
+		p.Set("limit", strconv.Itoa(pageSize))
+		p.Set("offset", strconv.Itoa(offset))
+		page, err := c.page(ctx, p)
+		if err != nil {
+			return out
 		}
-		if !seen[key] {
-			seen[key] = true
-			merged = append(merged, r)
+		if offset == 0 {
+			out.answered = true
+		}
+		fresh := 0
+		for _, it := range page {
+			k := it.Guid
+			if k == "" {
+				k = it.InfoHash + "\x00" + it.Title
+			}
+			if !seen[k] {
+				seen[k] = true
+				fresh++
+				out.items = append(out.items, it)
+			}
+		}
+		// A short page is the last; so is one that adds nothing, from an indexer that
+		// ignores the offset.
+		if len(page) < pageSize || fresh == 0 {
+			break
 		}
 	}
-	return merged, failures > 0, nil
+	out.whole = true
+	return out
+}
+
+// page runs one search request under its own deadline.
+func (c *Client) page(ctx context.Context, params url.Values) ([]ProwlarrResult, error) {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	return c.queryCtx(ctx, params)
+}
+
+func cloneValues(v url.Values) url.Values {
+	out := make(url.Values, len(v))
+	for k, vs := range v {
+		out[k] = slices.Clone(vs)
+	}
+	return out
 }
 
 // SearchOptions narrows one free-text search.
@@ -318,29 +364,39 @@ type SearchOptions struct {
 	IndexerIDs []int
 }
 
-// SearchWithOptions runs one free-text query with the given narrowing. The whole
-// call is bounded by searchTimeout, so a stalled indexer cannot hold a caller for
-// the retries catalog.Do would otherwise stack on top of it.
+// SearchWithOptions runs one free-text query with the given narrowing, under its own
+// deadline. It asks only the tagged torrent indexers: those of opts.IndexerIDs that carry a
+// tag, or all of them when it names none. indexerIds and categories go as repeated
+// parameters: Prowlarr answers a comma-joined list with HTTP 400.
 func (c *Client) SearchWithOptions(ctx context.Context, query string, opts SearchOptions) ([]ProwlarrResult, error) {
 	if c == nil {
 		return nil, fmt.Errorf("prowlarr: client is disabled")
 	}
-	ctx, cancel := context.WithTimeout(ctx, searchTimeout)
-	defer cancel()
-
-	params := map[string]string{
-		"apikey": c.cfg.APIKey,
-		"type":   "search",
-		"query":  query,
-		"limit":  "100",
+	cat, err := c.catalogue(ctx)
+	if err != nil {
+		return nil, err
 	}
-	if len(opts.Categories) > 0 {
-		params["categories"] = joinInts(opts.Categories)
+	targets, err := cat.targets(c.cfg.Tags(), nil, false)
+	if err != nil {
+		return nil, err
 	}
-	if len(opts.IndexerIDs) > 0 {
-		params["indexerIds"] = joinInts(opts.IndexerIDs)
+	var ids []int
+	for _, t := range targets {
+		if !t.Usenet && (len(opts.IndexerIDs) == 0 || slices.Contains(opts.IndexerIDs, t.ID)) {
+			ids = append(ids, t.ID)
+		}
 	}
-	return c.queryCtx(ctx, params)
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("prowlarr: none of indexers %v is an enabled torrent indexer with the tag %s", opts.IndexerIDs, strings.Join(c.cfg.Tags(), " or "))
+	}
+	params := url.Values{"type": {"search"}, "query": {query}, "limit": {strconv.Itoa(pageSize)}}
+	for _, cat := range opts.Categories {
+		params.Add("categories", strconv.Itoa(cat))
+	}
+	for _, id := range ids {
+		params.Add("indexerIds", strconv.Itoa(id))
+	}
+	return c.page(ctx, params)
 }
 
 // Search runs one free-text query and returns the raw results. It is the generic
@@ -348,14 +404,6 @@ func (c *Client) SearchWithOptions(ctx context.Context, query string, opts Searc
 // categories, when non-empty, restricts the search to those indexer category ids.
 func (c *Client) Search(ctx context.Context, query string, categories ...int) ([]ProwlarrResult, error) {
 	return c.SearchWithOptions(ctx, query, SearchOptions{Categories: categories})
-}
-
-func joinInts(values []int) string {
-	parts := make([]string, 0, len(values))
-	for _, value := range values {
-		parts = append(parts, strconv.Itoa(value))
-	}
-	return strings.Join(parts, ",")
 }
 
 // ResolveHash follows a result's download link to its magnet and returns the info
@@ -412,33 +460,30 @@ func (c *Client) FetchTorrent(ctx context.Context, downloadURL string) (library.
 	}
 }
 
-// queryCtx runs one Prowlarr search and returns the raw results.
-func (c *Client) queryCtx(ctx context.Context, params map[string]string) ([]ProwlarrResult, error) {
+// queryCtx runs one Prowlarr search and returns the raw results. The API key goes in a
+// header, so no URL this logs carries it.
+func (c *Client) queryCtx(ctx context.Context, params url.Values) ([]ProwlarrResult, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", c.searchURL, nil)
 	if err != nil {
 		log.Printf("[Prowlarr] Error building request: %v", err)
 		return nil, err
 	}
-
-	q := req.URL.Query()
-	for k, v := range params {
-		q.Set(k, v)
-	}
-	req.URL.RawQuery = q.Encode()
+	req.URL.RawQuery = params.Encode()
 
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("X-Api-Key", c.cfg.APIKey)
 
 	// catalog.Do adds retry (network errors/5xx) with exponential backoff, bounded by ctx's deadline.
 	resp, err := catalog.Do(ctx, c.httpClient, req)
 	if err != nil {
-		log.Printf("[Prowlarr] Error fetching from API (indexers %s, query %q): %v", params["indexerIds"], params["query"], err)
+		log.Printf("[Prowlarr] Error fetching from API (indexers %v, query %q): %s", params["indexerIds"], params.Get("query"), redactURLs(err.Error()))
 		return nil, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		log.Printf("[Prowlarr] API returned status %d", resp.StatusCode)
+		log.Printf("[Prowlarr] API returned status %d (indexers %v, query %q)", resp.StatusCode, params["indexerIds"], params.Get("query"))
 		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
 
@@ -460,19 +505,42 @@ func (c *Client) mapToStremioFormat(results []ProwlarrResult) []Stream {
 }
 
 // toStream builds the Stream a result maps to. Everything except InfoHash is known
-// before resolution, which is what lets a caller gate on it first.
+// before resolution, which is what lets a caller gate on it first. A Usenet result counts as
+// fully seeded (UsenetSeeders), carries its id as its hash and keeps its link out of
+// DownloadURL.
 func (c *Client) toStream(res ProwlarrResult) Stream {
 	resTag := resolveResolution(res.Quality.Quality.Resolution, res.Title)
 	sizeGB := float64(res.Size) / (1024 * 1024 * 1024)
-	return Stream{
-		Name: fmt.Sprintf("Torrentio\n%s", resTag),
-		Title: fmt.Sprintf("%s\n👤 %d ⬇️ %d\n💾 %.2fGB",
-			res.Title, res.Seeders, res.Leechers, sizeGB),
+	s := Stream{
 		InfoHash:      res.InfoHash,
 		SizeGB:        sizeGB,
 		DownloadURL:   res.DownloadUrl,
 		BehaviorHints: BehaviorHints{BingeGroup: fmt.Sprintf("prowlarr-%s", resTag)},
+		Protocol:      "torrent",
+		IndexerID:     res.IndexerID,
+		Grabs:         int(res.Grabs),
+		PublishDate:   res.PublishDate,
+		SizeBytes:     res.Size,
 	}
+	seeders, leechers := res.Seeders, res.Leechers
+	if res.IsUsenet() {
+		s.Protocol, s.DownloadURL, s.nzbURL = "usenet", "", res.DownloadUrl
+		s.InfoHash, _ = UsenetID(res.Guid, res.Indexer)
+		seeders, leechers = UsenetSeeders, 0
+	}
+	s.Name = fmt.Sprintf("Torrentio\n%s", resTag)
+	if res.IsUsenet() {
+		s.Name = fmt.Sprintf("Usenet\n%s", resTag)
+	}
+	s.Title = fmt.Sprintf("%s\n👤 %d ⬇️ %d\n💾 %.2fGB", res.Title, seeders, leechers, sizeGB)
+	return s
+}
+
+// usenetRelease is what the Usenet store learns of a result to file it later.
+func usenetRelease(res ProwlarrResult) UsenetRelease {
+	id, guid := UsenetID(res.Guid, res.Indexer)
+	return UsenetRelease{ID: id, GUID: guid, Title: res.Title, Size: res.Size, IndexerID: res.IndexerID,
+		Indexer: res.Indexer, DownloadURL: res.DownloadUrl}
 }
 
 // mapToStremioFiltered is mapToStremioFormat with an optional gate applied BEFORE the
@@ -510,12 +578,20 @@ func (c *Client) mapStreams(ctx context.Context, results []ProwlarrResult, keep 
 	}
 	ready := make([]ProwlarrResult, 0, len(results))
 	needsResolution := make([]indexed, 0)
+	var usenet []ProwlarrResult
 
 	for i, res := range results {
 		if garbageRe.MatchString(res.Title) {
 			continue
 		}
 		if keep != nil && !keep(c.toStream(res)) {
+			continue
+		}
+		if res.IsUsenet() {
+			// Never resolved and never fetched at search time: the NZB is fetched when the
+			// release is added, and each fetch counts a grab.
+			seenUsenet(usenetRelease(res))
+			usenet = append(usenet, res)
 			continue
 		}
 		if res.InfoHash != "" || (!resolve && res.DownloadUrl != "") {
@@ -554,7 +630,8 @@ func (c *Client) mapStreams(ctx context.Context, results []ProwlarrResult, keep 
 		wg.Wait()
 	}
 
-	streams := make([]Stream, 0, len(ready))
+	streams := make([]Stream, 0, len(ready)+len(usenet))
+	ready = append(ready, usenet...)
 	for _, res := range ready {
 		streams = append(streams, c.toStream(res))
 	}
@@ -611,46 +688,4 @@ func resolveResolution(resVal int, title string) string {
 		return "720p"
 	}
 	return ""
-}
-
-// splitPerIndexer turns each query into one request per target indexer: "-2" means every
-// indexer in all, a list means its own ids. origin[i] is the query request i came from.
-// With all empty (indexers unknown) the queries are returned unchanged and Prowlarr fans
-// them out itself.
-func splitPerIndexer(queries []map[string]string, all []int) (out []map[string]string, origin []int) {
-	if len(all) == 0 {
-		origin = make([]int, len(queries))
-		for i := range origin {
-			origin[i] = i
-		}
-		return queries, origin
-	}
-	for qi, q := range queries {
-		targets := all
-		if ids := q["indexerIds"]; ids != "-2" {
-			targets = nil
-			for _, f := range strings.Split(ids, ",") {
-				if id, err := strconv.Atoi(strings.TrimSpace(f)); err == nil {
-					targets = append(targets, id)
-				}
-			}
-		}
-		for _, id := range targets {
-			out = append(out, mergeParams(q, map[string]string{"indexerIds": strconv.Itoa(id)}))
-			origin = append(origin, qi)
-		}
-	}
-	return out, origin
-}
-
-// mergeParams combines two parameter maps. Second map overrides first on conflicts.
-func mergeParams(base, extra map[string]string) map[string]string {
-	result := make(map[string]string, len(base)+len(extra))
-	for k, v := range base {
-		result[k] = v
-	}
-	for k, v := range extra {
-		result[k] = v
-	}
-	return result
 }

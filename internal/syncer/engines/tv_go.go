@@ -34,6 +34,7 @@ type TVGoEngine struct {
 	tmdb      *tmdb.Client
 	torrentio *torrentio.Client
 	prowlarr  *prowlarr.Client
+	extraTags []string // a REST or MCP search's prowlarr.extra_tags; the syncs never set it
 	plexURL   string
 	plexToken string
 	plexTVLib int
@@ -876,7 +877,8 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 	}
 
 	t0 := time.Now()
-	imdbID, err := e.tmdb.TVExternalIDs(ctx, show.ID)
+	ids, err := e.tmdb.TVExternalIDSet(ctx, show.ID)
+	imdbID := ids.IMDb
 	if err != nil || imdbID == "" {
 		return nil
 	}
@@ -946,7 +948,7 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 
 	// Get streams
 	t1 := time.Now()
-	streams, searched := e.getStreams(ctx, imdbID, show.ID, showName, details, seasons...)
+	streams, searched := e.getStreams(ctx, imdbID, ids.TVDB, show.ID, showName, details, seasons...)
 	e.logger.Printf("  getStreams: %v (%d streams)", time.Since(t1).Round(time.Millisecond), len(streams))
 	if len(streams) == 0 {
 		return searched
@@ -1076,6 +1078,7 @@ type TVStream struct {
 	SizeGB        float64
 	Priority      int
 	DownloadURL   string // the indexer's link, for the .torrent of the release picked
+	Source        string // "torrent" or "usenet"
 }
 
 // seasonWindow returns how many trailing seasons to consider. A configured
@@ -1099,6 +1102,7 @@ func (e *TVGoEngine) seasonWindow(numSeasons int) int {
 type seasonSearch struct {
 	Complete bool
 	RawSeen  bool
+	Strict   bool // every targeted indexer answered (prowlarr.Status.Strict)
 }
 
 // getStreams returns the classified streams and, per season, what its search
@@ -1110,7 +1114,7 @@ type seasonSearch struct {
 // seasons, when non-empty, replaces the default window (seasonWindow): the reaper
 // needs the seasons a dead release actually covers, which for an old pack are
 // nowhere near the end of the show.
-func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tmdbID int, showName string, details *tmdb.TVDetail, seasons ...int) ([]TVStream, map[int]seasonSearch) {
+func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdbID int, showName string, details *tmdb.TVDetail, seasons ...int) ([]TVStream, map[int]seasonSearch) {
 	numSeasons := details.NumberOfSeasons
 	if numSeasons == 0 {
 		numSeasons = 5
@@ -1158,7 +1162,7 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tmdbID int, 
 	}
 
 	// Prowlarr primary
-	prowlarrComplete := true
+	prowlarrComplete, prowlarrStrict := true, false
 	if e.prowlarr != nil {
 		tp := time.Now()
 		var targetSeasons []int
@@ -1167,7 +1171,10 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tmdbID int, 
 		}
 		// Releases listed without a hash are resolved only when picked (or to learn
 		// whether a season is covered, below), not all up front.
-		streams, complete, err := e.prowlarr.FetchCandidates(ctx, imdbID, "series", showName, 0, nil, targetSeasons...)
+		streams, status, err := e.prowlarr.FetchQuery(ctx, prowlarr.Query{Type: "series", IMDb: imdbID, TVDB: tvdbID,
+			Title: showName, Seasons: targetSeasons, ExtraTags: e.extraTags}, nil)
+		complete := status.Complete
+		prowlarrStrict = status.Strict
 		if err != nil {
 			e.logger.Printf("Prowlarr search failed for %s: %v", showName, err)
 			streams = nil
@@ -1268,7 +1275,7 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tmdbID int, 
 
 	seasonComplete := make(map[int]seasonSearch, endSeason-startSeason+1)
 	for s := startSeason; s <= endSeason; s++ {
-		seasonComplete[s] = seasonSearch{Complete: prowlarrComplete && covered[s], RawSeen: rawSeen[s]}
+		seasonComplete[s] = seasonSearch{Complete: prowlarrComplete && covered[s], RawSeen: rawSeen[s], Strict: prowlarrStrict}
 	}
 
 	if len(missing) > 0 && !e.torrentio.On() {
@@ -1276,7 +1283,7 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tmdbID int, 
 		// reads them as searched, as after a 429.
 		e.logger.Printf("    Torrentio off: S%v not searched for torrents", missing)
 	}
-	if len(missing) > 0 && e.torrentio.On() {
+	if len(missing) > 0 && e.torrentio.On() && imdbID != "" {
 		tt := time.Now()
 		epsFetched := 0
 		for _, season := range missing {
@@ -1318,6 +1325,7 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tmdbID int, 
 			seasonComplete[season] = seasonSearch{
 				Complete: prowlarrComplete && !seasonFetchFailed,
 				RawSeen:  rawSeen[season],
+				Strict:   prowlarrStrict && !seasonFetchFailed,
 			}
 		}
 		e.logger.Printf("    Torrentio fallback for S%v: %d streams total from %d eps in %v", missing, len(allStreams), epsFetched, time.Since(tt).Round(time.Millisecond))
@@ -1441,6 +1449,7 @@ func (e *TVGoEngine) classifyStream(s prowlarr.Stream) *TVStream {
 		SizeGB:        s.SizeGB,
 		Priority:      qualityScore + priorityBonus,
 		DownloadURL:   s.DownloadURL,
+		Source:        streamSource(s),
 	}
 }
 

@@ -28,17 +28,26 @@ const torrentioOptions = "sort=qualitysize|qualityfilter=480p,720p,scr,cam"
 // prowlarrClients holds one client per configuration, shared by the engines and every
 // MCP searcher: the indexer capabilities and what each indexer has shown about IMDb
 // searches are learned once, not per search.
-var prowlarrClients sync.Map // prowlarr.ConfigProwlarr -> *prowlarr.Client
+var prowlarrClients sync.Map // prowlarr.ConfigProwlarr.Key() -> *prowlarr.Client
 
 func newProwlarrClient(cfg prowlarr.ConfigProwlarr) *prowlarr.Client {
 	if !cfg.Enabled {
 		return nil
 	}
-	if c, ok := prowlarrClients.Load(cfg); ok {
+	// The config holds a slice, which a map key cannot: key on its fingerprint.
+	if c, ok := prowlarrClients.Load(cfg.Key()); ok {
 		return c.(*prowlarr.Client)
 	}
-	c, _ := prowlarrClients.LoadOrStore(cfg, prowlarr.NewClient(cfg))
+	c, _ := prowlarrClients.LoadOrStore(cfg.Key(), prowlarr.NewClient(cfg))
 	return c.(*prowlarr.Client)
+}
+
+// streamSource names where a stream's release is read from: "usenet" or "torrent".
+func streamSource(s prowlarr.Stream) string {
+	if s.IsUsenet() {
+		return "usenet"
+	}
+	return "torrent"
 }
 
 // SearchConfig is what a searcher reads: no directories, no DB, no caches.
@@ -51,12 +60,21 @@ type SearchConfig struct {
 	TVWeights    config.TVWeights
 	Blacklist    BlacklistStore // read only
 	Logger       *log.Logger
+	// ExtraTags adds the Prowlarr indexers carrying these tags to this search only
+	// (overrides.prowlarr.extra_tags, REST and MCP only).
+	ExtraTags []string
+	// Allow720pMovies and Allow720pTV are overrides.movies.allow_720p and
+	// overrides.tv.allow_720p: a 720p tier for this search only. Decoded and kept here; the
+	// release-selection profile (P12) applies them.
+	Allow720pMovies bool
+	Allow720pTV     bool
 }
 
 type Candidate struct {
 	Hash         string  `json:"hash"`
-	Name         string  `json:"name"` // first line of the release title
-	ReleaseTitle string  `json:"-"`    // full title, what the filename builders parse
+	Name         string  `json:"name"`   // first line of the release title
+	Source       string  `json:"source"` // "torrent" or "usenet": a Usenet release has no seeders
+	ReleaseTitle string  `json:"-"`      // full title, what the filename builders parse
 	DownloadURL  string  `json:"-"`
 	SizeGB       float64 `json:"size_gb"`
 	Seeders      int     `json:"seeders"`
@@ -70,11 +88,13 @@ type Candidate struct {
 type SeasonStatus struct {
 	Complete bool `json:"complete"`
 	RawSeen  bool `json:"raw_seen"`
+	Strict   bool `json:"strict"`
 }
 
 type SearchResult struct {
 	Candidates   []Candidate          `json:"candidates"`
 	Complete     bool                 `json:"complete"`
+	Strict       bool                 `json:"strict"` // every targeted indexer answered: see prowlarr.Status
 	HadRaw       bool                 `json:"had_raw"`
 	Raw          int                  `json:"raw,omitempty"`    // movies: releases found before the gates
 	RawBy        map[string]int       `json:"raw_by,omitempty"` // movies: what each source returned
@@ -163,9 +183,9 @@ func finishCandidates(ctx context.Context, pr *prowlarr.Client, out *SearchResul
 	var failed int
 	out.Candidates, failed = resolveCandidates(ctx, pr, out.Candidates, reject, logf)
 	if len(out.Candidates) == 0 && failed > 0 {
-		out.Complete = false
+		out.Complete, out.Strict = false, false
 		for season, st := range out.Seasons {
-			st.Complete = false
+			st.Complete, st.Strict = false, false
 			out.Seasons[season] = st
 		}
 	}
@@ -185,6 +205,7 @@ func NewMovieSearcher(cfg SearchConfig) *MovieSearcher {
 		exclLanguages: ExcludedLanguageSet(cfg.Language.ExcludedFlags),
 		weights:       cfg.MovieWeights,
 	}
+	e.extraTags = cfg.ExtraTags
 	e.blacklistStore = cfg.Blacklist
 	e.blacklist = loadBlacklist(e.blacklistStore, e.logger)
 	return &MovieSearcher{engine: e}
@@ -195,10 +216,10 @@ func (s *MovieSearcher) Search(ctx context.Context, imdb, title string, year int
 	if err != nil {
 		return SearchResult{}, err
 	}
-	out := SearchResult{Complete: search.Complete, HadRaw: search.HadRaw, Raw: search.Raw, RawBy: search.RawBy, Candidates: []Candidate{}}
+	out := SearchResult{Complete: search.Complete, Strict: search.Strict, HadRaw: search.HadRaw, Raw: search.Raw, RawBy: search.RawBy, Candidates: []Candidate{}}
 	for _, m := range streams {
 		out.Candidates = append(out.Candidates, Candidate{
-			Hash: m.Hash, Name: firstLine(m.Title), ReleaseTitle: m.Title, DownloadURL: m.DownloadURL,
+			Hash: m.Hash, Name: firstLine(m.Title), ReleaseTitle: m.Title, DownloadURL: m.DownloadURL, Source: m.Source,
 			SizeGB: m.SizeGB, Seeders: m.Seeders, Is4K: m.Is4K, Score: m.QualityScore, QualityScore: m.QualityScore,
 		})
 	}
@@ -226,6 +247,7 @@ func NewShowSearcher(cfg SearchConfig) *ShowSearcher {
 		weights:       cfg.TVWeights,
 		tmdbLangs:     TMDBEpisodeLanguages(cfg.Language.PreferredFlags),
 	}
+	e.extraTags = cfg.ExtraTags
 	e.blacklistStore = cfg.Blacklist
 	e.blacklist = loadBlacklist(e.blacklistStore, e.logger)
 	return &ShowSearcher{engine: e}
@@ -249,21 +271,31 @@ func (s *ShowSearcher) Search(ctx context.Context, imdb string, tmdbID int, seas
 	if name == "" {
 		name = details.OriginalName
 	}
-	streams, searched := s.engine.getStreams(ctx, imdb, tmdbID, name, details, seasons...)
+	// The TVDB id is what Usenet indexers search TV by. Without it (or the IMDb id) the
+	// plan falls back to text queries.
+	tvdb := 0
+	if ids, err := s.engine.tmdb.TVExternalIDSet(ctx, tmdbID); err == nil {
+		tvdb = ids.TVDB
+		if imdb == "" {
+			imdb = ids.IMDb
+		}
+	}
+	streams, searched := s.engine.getStreams(ctx, imdb, tvdb, tmdbID, name, details, seasons...)
 	sort.SliceStable(streams, func(i, j int) bool { return streams[i].Priority > streams[j].Priority })
 
 	out := SearchResult{
-		Candidates: []Candidate{}, Seasons: map[int]SeasonStatus{}, Complete: len(searched) > 0,
+		Candidates: []Candidate{}, Seasons: map[int]SeasonStatus{}, Complete: len(searched) > 0, Strict: len(searched) > 0,
 		ShowName: name, FirstAirDate: details.FirstAirDate, KnownTitles: known,
 	}
 	for season, st := range searched {
-		out.Seasons[season] = SeasonStatus{Complete: st.Complete, RawSeen: st.RawSeen}
+		out.Seasons[season] = SeasonStatus{Complete: st.Complete, RawSeen: st.RawSeen, Strict: st.Strict}
 		out.Complete = out.Complete && st.Complete
+		out.Strict = out.Strict && st.Strict
 		out.HadRaw = out.HadRaw || st.RawSeen
 	}
 	for _, t := range streams {
 		out.Candidates = append(out.Candidates, Candidate{
-			Hash: t.Hash, Name: firstLine(t.Title), ReleaseTitle: t.Title, DownloadURL: t.DownloadURL,
+			Hash: t.Hash, Name: firstLine(t.Title), ReleaseTitle: t.Title, DownloadURL: t.DownloadURL, Source: t.Source,
 			SizeGB: t.SizeGB, Seeders: t.Seeders, Is4K: reTV4K.MatchString(t.Title),
 			Season: t.Season, Episode: t.EpisodeNum, Score: t.Priority, QualityScore: t.QualityScore,
 		})
@@ -290,11 +322,31 @@ func (s *ShowSearcher) ShowMatcher(showName string, knownTitles []string, releas
 	}
 }
 
-// Overrides has the shape of config.json's quality_scoring and language blocks.
+// Overrides has the shape of config.json's quality_scoring and language blocks, plus a
+// prowlarr block that only a search takes.
 type Overrides struct {
 	Movies   json.RawMessage `json:"movies,omitempty"`
 	TV       json.RawMessage `json:"tv,omitempty"`
 	Language json.RawMessage `json:"language,omitempty"`
+	Prowlarr json.RawMessage `json:"prowlarr,omitempty"`
+}
+
+// ProwlarrOverride is overrides.prowlarr: extra_tags adds the indexers carrying those
+// Prowlarr tags (such as "private" for Sukebei) to this search only.
+type ProwlarrOverride struct {
+	ExtraTags []string `json:"extra_tags"`
+}
+
+// movieOverride and tvOverride are a profile's fields plus allow_720p, which has no profile
+// field yet: the release-selection profile (P12) gives it one.
+type movieOverride struct {
+	*config.MovieWeights
+	Allow720p *bool `json:"allow_720p"`
+}
+
+type tvOverride struct {
+	*config.TVWeights
+	Allow720p *bool `json:"allow_720p"`
 }
 
 // ApplyOverrides merges raw onto base for one search; nothing is written back.
@@ -307,11 +359,19 @@ func ApplyOverrides(base SearchConfig, raw json.RawMessage) (SearchConfig, *Over
 	if err := strictDecode(trimmed, &o); err != nil {
 		return base, nil, fmt.Errorf("overrides: %w", err)
 	}
-	if err := mergeInto(o.Movies, &base.MovieWeights); err != nil {
+	mo := movieOverride{MovieWeights: &base.MovieWeights}
+	if err := mergeInto(o.Movies, &mo); err != nil {
 		return base, nil, fmt.Errorf("overrides.movies: %w", err)
 	}
-	if err := mergeInto(o.TV, &base.TVWeights); err != nil {
+	if mo.Allow720p != nil {
+		base.Allow720pMovies = *mo.Allow720p
+	}
+	to := tvOverride{TVWeights: &base.TVWeights}
+	if err := mergeInto(o.TV, &to); err != nil {
 		return base, nil, fmt.Errorf("overrides.tv: %w", err)
+	}
+	if to.Allow720p != nil {
+		base.Allow720pTV = *to.Allow720p
 	}
 	// base shares its slices with the live config, and decoding into a slice reuses its
 	// backing array: copy them, or a one-search override rewrites the sync's languages.
@@ -321,6 +381,16 @@ func ApplyOverrides(base SearchConfig, raw json.RawMessage) (SearchConfig, *Over
 	if err := mergeInto(o.Language, &base.Language); err != nil {
 		return base, nil, fmt.Errorf("overrides.language: %w", err)
 	}
+	var po ProwlarrOverride
+	if err := mergeInto(o.Prowlarr, &po); err != nil {
+		return base, nil, fmt.Errorf("overrides.prowlarr: %w", err)
+	}
+	for _, t := range po.ExtraTags {
+		if strings.TrimSpace(t) == "" {
+			return base, nil, fmt.Errorf("overrides.prowlarr.extra_tags: an empty tag")
+		}
+	}
+	base.ExtraTags = slices.Clone(po.ExtraTags)
 	return base, &o, nil
 }
 

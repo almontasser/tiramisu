@@ -389,6 +389,9 @@ type Config struct {
 	// --- Prowlarr Indexer ---
 	Prowlarr prowlarr.ConfigProwlarr `json:"prowlarr"`
 
+	// --- Usenet ---
+	Usenet UsenetConfig `json:"usenet"`
+
 	// --- Built-in Sync Scheduler ---
 	Scheduler SchedulerConfig `json:"scheduler"`
 
@@ -745,4 +748,13 @@ func (c *Config) LogConfig(logger *log.Logger) {
 	logger.Printf("Cache Management: Cleanup=%dm, MaxEntries=%d", c.CacheCleanupIntervalMin, c.MaxCacheEntries)
 	logger.Printf("Network: ProxyPort=%d, MetricsPort=%d", c.ProxyListenPort, c.MetricsPort)
 	logger.Printf("=====================")
+}
+
+// UsenetConfig bounds what Usenet costs. The NNTP providers stay in the environment
+// (USENET_SERVER_n, USENET_USER_n, USENET_PASS_n, USENET_CONNECTIONS_n).
+type UsenetConfig struct {
+	// DailyQueryBudget is how many search requests the Usenet indexers get a day (UTC),
+	// across every search; a request past it is skipped and its search is not strict.
+	// 0 is no limit.
+	DailyQueryBudget int `json:"daily_query_budget"`
 }

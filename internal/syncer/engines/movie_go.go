@@ -33,6 +33,7 @@ type MovieGoEngine struct {
 	tmdb      *tmdb.Client
 	torrentio *torrentio.Client
 	prowlarr  *prowlarr.Client
+	extraTags []string // a REST or MCP search's prowlarr.extra_tags; the syncs never set it
 	rt        *rottentomatoes.Client
 	plexURL   string
 	plexToken string
@@ -811,6 +812,7 @@ type MovieStream struct {
 	Seeders      int
 	SizeGB       float64
 	DownloadURL  string // the indexer's link, for the .torrent of the release picked
+	Source       string // "torrent" or "usenet"
 }
 
 // getMovieStreams asks both indexers and scores their releases together. Stopping at the
@@ -828,6 +830,7 @@ type streamSearch struct {
 	Raw      int            // distinct releases the indexers returned, before the gates
 	RawBy    map[string]int // releases each source returned (before dedup); absent when it failed
 	Complete bool
+	Strict   bool // every targeted indexer answered (prowlarr.Status.Strict)
 }
 
 // errNoTorrentIndexer is the search error when Prowlarr is off and torrentio_url is empty.
@@ -843,7 +846,7 @@ func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title strin
 		return nil, streamSearch{}, errNoTorrentIndexer
 	}
 	var streams []prowlarr.Stream
-	prowlarrOK, torrentioOK := false, false
+	prowlarrOK, torrentioOK, prowlarrStrict := false, false, false
 	rawBy := map[string]int{}
 
 	if e.prowlarr != nil {
@@ -854,7 +857,10 @@ func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title strin
 			ms, _ := e.classifyMovieStream(s)
 			return ms != nil
 		}
-		ps, complete, err := e.prowlarr.FetchCandidates(ctx, imdbID, "movie", title, year, keep)
+		ps, status, err := e.prowlarr.FetchQuery(ctx, prowlarr.Query{Type: "movie", IMDb: imdbID, Title: title, Year: year,
+			ExtraTags: e.extraTags}, keep)
+		complete := status.Complete
+		prowlarrStrict = status.Strict
 		if err != nil {
 			e.logger.Printf("[MovieSync] Prowlarr search failed: %v", err)
 		} else {
@@ -871,8 +877,8 @@ func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title strin
 		prowlarrOK = true // not configured: nothing to fail
 	}
 
-	if !e.torrentio.On() {
-		torrentioOK = true // off: nothing to fail
+	if !e.torrentio.On() || imdbID == "" {
+		torrentioOK = true // off, or nothing to ask it by: nothing to fail
 	} else if tioStreams, err := e.torrentio.FetchMovieStreams(ctx, imdbID); err != nil {
 		e.logger.Printf("[MovieSync] Torrentio search failed: %v", err)
 	} else {
@@ -898,6 +904,7 @@ func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title strin
 		Raw:      len(streams),
 		RawBy:    rawBy,
 		Complete: prowlarrOK && torrentioOK,
+		Strict:   e.prowlarr != nil && prowlarrStrict && prowlarrOK && torrentioOK,
 	}, nil
 }
 
@@ -1027,6 +1034,7 @@ func (e *MovieGoEngine) classifyMovieStream(s prowlarr.Stream) (*MovieStream, st
 		Seeders:      seeders,
 		SizeGB:       sizeGB,
 		DownloadURL:  s.DownloadURL,
+		Source:       streamSource(s),
 	}, ""
 }
 

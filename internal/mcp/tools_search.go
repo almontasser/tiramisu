@@ -242,13 +242,13 @@ func (s *server) resolveTitle(ctx context.Context, _ *sdk.CallToolRequest, in Re
 }
 
 type SearchInput struct {
-	IMDB      string         `json:"imdb" jsonschema:"IMDb id from resolve_title"`
+	IMDB      string         `json:"imdb,omitempty" jsonschema:"IMDb id from resolve_title; without one the indexers are searched by title"`
 	Type      string         `json:"type" jsonschema:"movie or tv"`
 	Title     string         `json:"title,omitempty" jsonschema:"movie: required, from resolve_title; becomes the file name"`
 	Year      int            `json:"year,omitempty" jsonschema:"movie: required, from resolve_title"`
 	TMDBID    int            `json:"tmdb_id,omitempty" jsonschema:"required for tv"`
 	Seasons   []int          `json:"seasons,omitempty" jsonschema:"tv: seasons to search; default the last two"`
-	Overrides map[string]any `json:"overrides,omitempty" jsonschema:"ONLY when the user explicitly asked to change the scoring profile. Partial {movies:{...},tv:{...},language:{...}} with config.json field names; applies to this search only"`
+	Overrides map[string]any `json:"overrides,omitempty" jsonschema:"ONLY when the user explicitly asked to change the scoring profile. Partial {movies:{...},tv:{...},language:{...},prowlarr:{extra_tags:[...]}} with config.json field names; applies to this search only"`
 }
 
 type JobStarted struct {
@@ -271,6 +271,7 @@ type SearchView struct {
 	Type             string                          `json:"type"`
 	Candidates       []engines.Candidate             `json:"candidates"`
 	Complete         bool                            `json:"complete"`
+	Strict           bool                            `json:"strict"`
 	HadRaw           bool                            `json:"had_raw"`
 	Raw              int                             `json:"raw,omitempty"`    // movies: releases found before the gates
 	RawBy            map[string]int                  `json:"raw_by,omitempty"` // movies: what each source returned
@@ -308,9 +309,8 @@ type JobOutput struct {
 }
 
 func (s *server) searchReleases(_ context.Context, _ *sdk.CallToolRequest, in SearchInput) (*sdk.CallToolResult, JobStarted, error) {
-	if in.IMDB == "" {
-		return errResult(fmt.Errorf("imdb is required")), JobStarted{}, nil
-	}
+	// A title without an IMDb id (private and obscure ones often lack it) is searched by
+	// text: the request plan falls back to "<title> <year>" or "<show> sNN".
 	switch in.Type {
 	case "movie":
 		// add_release builds the movie filename from these: they must come from resolve_title.
@@ -370,7 +370,7 @@ func (s *server) getJob(ctx context.Context, _ *sdk.CallToolRequest, in JobInput
 	switch r := snap.Result.(type) {
 	case *searchJob:
 		view := &SearchView{
-			Type: r.Type, Candidates: r.Result.Candidates, Complete: r.Result.Complete,
+			Type: r.Type, Candidates: r.Result.Candidates, Complete: r.Result.Complete, Strict: r.Result.Strict,
 			HadRaw: r.Result.HadRaw, Raw: r.Result.Raw, RawBy: r.Result.RawBy, Show: r.Result.ShowName, OverridesApplied: r.Applied,
 		}
 		if len(r.Result.Seasons) > 0 {

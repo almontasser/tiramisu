@@ -5,70 +5,235 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"strconv"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 )
 
-// capsTTL is how long the indexers' search capabilities are trusted: they change only
-// when an indexer is added, removed or reconfigured in Prowlarr. capsTimeout bounds the
-// fetch, which runs inside a search's own deadline: a slow answer must not consume it.
-// A failed fetch is remembered for capsRetry, so a hung Prowlarr costs one capsTimeout
-// per minute instead of one per search.
+// capsTTL is how long the indexers' search capabilities and tags are trusted: they change
+// only when an indexer is added, removed, retagged or reconfigured in Prowlarr. capsTimeout
+// bounds the fetch. A failed fetch is remembered for capsRetry, so a hung Prowlarr costs one
+// capsTimeout per minute instead of one per search.
 const (
 	capsTTL     = time.Hour
 	capsTimeout = 5 * time.Second
 	capsRetry   = time.Minute
 )
 
-// indexerCaps splits the enabled torrent indexers by whether they search by IMDb id,
-// for movies and for series. Both lists empty means nothing is known.
-type indexerCaps struct {
-	movieIMDb, movieText []int
-	tvIMDb, tvText       []int
+// indexerInfo is one enabled indexer of Prowlarr, as a search plans its requests.
+type indexerInfo struct {
+	ID         int
+	Name       string
+	Usenet     bool
+	Movie      map[string]bool // movie search params, lowercase; empty: no movie search
+	TV         map[string]bool // TV search params, lowercase; empty: no TV search
+	Categories []int           // top-level categories, for the basic search
+	Tags       []int
+}
+
+// catalogue is what Prowlarr lists: its enabled indexers and its tags by label.
+type catalogue struct {
+	indexers []indexerInfo
+	tags     map[string]int // lowercase label -> id
 }
 
 type indexerResource struct {
 	ID           int    `json:"id"`
+	Name         string `json:"name"`
 	Enable       bool   `json:"enable"`
 	Protocol     string `json:"protocol"`
+	Tags         []int  `json:"tags"`
 	Capabilities struct {
 		MovieSearchParams []string `json:"movieSearchParams"`
 		TvSearchParams    []string `json:"tvSearchParams"`
+		Categories        []struct {
+			ID int `json:"id"`
+		} `json:"categories"`
 	} `json:"capabilities"`
 }
 
-func hasIMDb(params []string) bool {
+type tagResource struct {
+	ID    int    `json:"id"`
+	Label string `json:"label"`
+}
+
+func paramSet(params []string) map[string]bool {
+	out := make(map[string]bool, len(params))
 	for _, p := range params {
-		if strings.EqualFold(p, "imdbId") {
+		out[strings.ToLower(p)] = true
+	}
+	return out
+}
+
+// shared is the state every client of one Prowlarr shares: clients are created per caller,
+// and what was learned about the indexers must not be learned again per search.
+type shared struct {
+	capsMu     sync.Mutex
+	caps       catalogue
+	capsAt     time.Time
+	capsFailAt time.Time
+	capsErr    error
+
+	idTextMu sync.Mutex
+	idText   map[int]*idTextStat // per indexer: does the IMDb id as free text find anything
+}
+
+var sharedStates sync.Map // URL + "\x00" + API key -> *shared
+
+func sharedFor(cfg ConfigProwlarr) *shared {
+	key := cfg.URL + "\x00" + cfg.APIKey
+	if s, ok := sharedStates.Load(key); ok {
+		return s.(*shared)
+	}
+	s, _ := sharedStates.LoadOrStore(key, &shared{})
+	return s.(*shared)
+}
+
+// catalogue returns the cached indexers and tags, refreshing them past capsTTL. An error
+// means nothing is known, and the search must not run: there is no fallback to every indexer.
+func (c *Client) catalogue(ctx context.Context) (catalogue, error) {
+	s := c.shared
+	s.capsMu.Lock()
+	defer s.capsMu.Unlock()
+	if !s.capsAt.IsZero() && time.Since(s.capsAt) < capsTTL {
+		return s.caps, nil
+	}
+	if !s.capsFailAt.IsZero() && time.Since(s.capsFailAt) < capsRetry {
+		return catalogue{}, s.capsErr
+	}
+	caps, err := c.fetchCatalogue(ctx)
+	if err != nil {
+		s.capsFailAt, s.capsErr = time.Now(), fmt.Errorf("prowlarr: indexers unknown: %w", err)
+		return catalogue{}, s.capsErr
+	}
+	s.caps, s.capsAt, s.capsFailAt = caps, time.Now(), time.Time{}
+	// Indexers are probed again with the IMDb id as free text after every refresh.
+	s.idTextMu.Lock()
+	s.idText = nil
+	s.idTextMu.Unlock()
+	return caps, nil
+}
+
+func (c *Client) getJSON(ctx context.Context, path string, out any) error {
+	ctx, cancel := context.WithTimeout(ctx, capsTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", c.cfg.URL+path, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Api-Key", c.cfg.APIKey)
+	req.Header.Set("Accept", "application/json")
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: status %d", path, resp.StatusCode)
+	}
+	return json.NewDecoder(resp.Body).Decode(out)
+}
+
+func (c *Client) fetchCatalogue(ctx context.Context) (catalogue, error) {
+	var tags []tagResource
+	if err := c.getJSON(ctx, "/api/v1/tag", &tags); err != nil {
+		return catalogue{}, err
+	}
+	var list []indexerResource
+	if err := c.getJSON(ctx, "/api/v1/indexer", &list); err != nil {
+		return catalogue{}, err
+	}
+	caps := catalogue{tags: map[string]int{}}
+	for _, t := range tags {
+		caps.tags[strings.ToLower(strings.TrimSpace(t.Label))] = t.ID
+	}
+	for _, ix := range list {
+		if !ix.Enable {
+			continue
+		}
+		usenet := strings.EqualFold(ix.Protocol, "usenet")
+		if !usenet && !strings.EqualFold(ix.Protocol, "torrent") {
+			continue
+		}
+		info := indexerInfo{ID: ix.ID, Name: ix.Name, Usenet: usenet, Tags: ix.Tags,
+			Movie: paramSet(ix.Capabilities.MovieSearchParams), TV: paramSet(ix.Capabilities.TvSearchParams)}
+		for _, cat := range ix.Capabilities.Categories {
+			if cat.ID > 0 && cat.ID < 100000 && cat.ID%1000 == 0 { // the top-level ones; custom ones are 100000 up
+				info.Categories = append(info.Categories, cat.ID)
+			}
+		}
+		caps.indexers = append(caps.indexers, info)
+	}
+	return caps, nil
+}
+
+// target is an indexer a search asks, and whether only an extra tag of this search let it in.
+type target struct {
+	indexerInfo
+	extra bool
+}
+
+// tagIDs maps labels to tag ids; a label Prowlarr does not know is an error.
+func (cat catalogue) tagIDs(labels []string) ([]int, error) {
+	var ids []int
+	for _, l := range labels {
+		id, ok := cat.tags[strings.ToLower(strings.TrimSpace(l))]
+		if !ok {
+			return nil, fmt.Errorf("prowlarr: no tag %q in Prowlarr", l)
+		}
+		ids = append(ids, id)
+	}
+	return ids, nil
+}
+
+func carriesAny(tags, want []int) bool {
+	for _, t := range tags {
+		if slices.Contains(want, t) {
 			return true
 		}
 	}
 	return false
 }
 
-// capabilities returns the cached split, refreshing it past capsTTL. On failure it
-// returns the zero value, and the search goes to every indexer as free text.
-func (c *Client) capabilities(ctx context.Context) indexerCaps {
-	c.capsMu.Lock()
-	defer c.capsMu.Unlock()
-	if !c.capsAt.IsZero() && time.Since(c.capsAt) < capsTTL {
-		return c.caps
+// targets are the enabled indexers carrying one of tags, then those carrying one of extra
+// and none of tags. Usenet indexers are left out unless usenet. It fails closed: no tag, a
+// tag Prowlarr does not know, or no enabled indexer carrying one is an error, never every
+// indexer.
+func (cat catalogue) targets(tags, extra []string, usenet bool) ([]target, error) {
+	if len(tags) == 0 {
+		return nil, fmt.Errorf("prowlarr: no indexer tag is configured (prowlarr.indexer_tags)")
 	}
-	if !c.capsFailAt.IsZero() && time.Since(c.capsFailAt) < capsRetry {
-		return indexerCaps{}
-	}
-	caps, err := c.fetchCapabilities(ctx)
+	base, err := cat.tagIDs(tags)
 	if err != nil {
-		c.capsFailAt = time.Now()
-		return indexerCaps{}
+		return nil, err
 	}
-	c.caps, c.capsAt = caps, time.Now()
-	// Indexers are probed again with the IMDb id as free text after every refresh.
-	c.idTextMu.Lock()
-	c.idText = nil
-	c.idTextMu.Unlock()
-	return caps
+	more, err := cat.tagIDs(extra)
+	if err != nil {
+		return nil, err
+	}
+	var out []target
+	tagged := 0
+	for _, ix := range cat.indexers {
+		var t target
+		switch {
+		case carriesAny(ix.Tags, base):
+			t = target{indexerInfo: ix}
+		case carriesAny(ix.Tags, more):
+			t = target{indexerInfo: ix, extra: true}
+		default:
+			continue
+		}
+		tagged++
+		if ix.Usenet && !usenet {
+			continue
+		}
+		out = append(out, t)
+	}
+	if tagged == 0 {
+		return nil, fmt.Errorf("prowlarr: no enabled indexer carries the tag %s", strings.Join(append(slices.Clone(tags), extra...), " or "))
+	}
+	return out, nil
 }
 
 // idTextMissLimit is how many searches in which an indexer finds the title by name but
@@ -79,52 +244,42 @@ const idTextMissLimit = 3
 
 type idTextStat struct{ hits, misses int }
 
-// idTextTargets returns the indexers still worth the IMDb id as free text.
-func (c *Client) idTextTargets(ids []int) []int {
-	c.idTextMu.Lock()
-	defer c.idTextMu.Unlock()
-	var out []int
-	for _, id := range ids {
-		if st := c.idText[id]; st != nil && st.hits == 0 && st.misses >= idTextMissLimit {
-			continue
-		}
-		out = append(out, id)
-	}
-	return out
+// idTextWorth reports whether the indexer is still worth the IMDb id as free text.
+func (s *shared) idTextWorth(id int) bool {
+	s.idTextMu.Lock()
+	defer s.idTextMu.Unlock()
+	st := s.idText[id]
+	return st == nil || st.hits > 0 || st.misses < idTextMissLimit
 }
 
 // recordIDText scores each indexer's free-text id request: a hit when it returned
 // releases, a miss when it answered with none while its title queries in the same search
 // found some. A failed request, or an indexer that found nothing either way, says
 // nothing about the id search.
-func (c *Client) recordIDText(imdbID string, requests []map[string]string, group []int, results [][]ProwlarrResult, failed []bool) {
-	titleFound := map[string]bool{}
-	for i, req := range requests {
-		if group[i] > 0 && len(results[i]) > 0 {
-			titleFound[req["indexerIds"]] = true
+func (s *shared) recordIDText(reqs []request, outs []requestOutcome) {
+	titleFound := map[int]bool{}
+	for i, r := range reqs {
+		if !r.idText && !r.byID && len(outs[i].items) > 0 {
+			titleFound[r.indexer] = true
 		}
 	}
-	c.idTextMu.Lock()
-	defer c.idTextMu.Unlock()
-	for i, req := range requests {
-		if group[i] != 0 || req["query"] != imdbID || failed[i] {
+	s.idTextMu.Lock()
+	defer s.idTextMu.Unlock()
+	for i, r := range reqs {
+		if !r.idText || !outs[i].answered {
 			continue
 		}
-		id, err := strconv.Atoi(req["indexerIds"])
-		if err != nil {
+		hit := len(outs[i].items) > 0
+		if !hit && !titleFound[r.indexer] {
 			continue
 		}
-		hit := len(results[i]) > 0
-		if !hit && !titleFound[req["indexerIds"]] {
-			continue
+		if s.idText == nil {
+			s.idText = map[int]*idTextStat{}
 		}
-		if c.idText == nil {
-			c.idText = map[int]*idTextStat{}
-		}
-		st := c.idText[id]
+		st := s.idText[r.indexer]
 		if st == nil {
 			st = &idTextStat{}
-			c.idText[id] = st
+			s.idText[r.indexer] = st
 		}
 		if hit {
 			st.hits++
@@ -134,50 +289,22 @@ func (c *Client) recordIDText(imdbID string, requests []map[string]string, group
 	}
 }
 
-func (c *Client) fetchCapabilities(ctx context.Context) (indexerCaps, error) {
-	ctx, cancel := context.WithTimeout(ctx, capsTimeout)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", c.cfg.URL+"/api/v1/indexer", nil)
-	if err != nil {
-		return indexerCaps{}, err
+// indexerStatus lists the indexers Prowlarr has disabled for now (backed off after
+// failures). An error means it is unknown.
+func (c *Client) disabledIndexers(ctx context.Context) (map[int]bool, error) {
+	var list []struct {
+		IndexerID    int        `json:"indexerId"`
+		DisabledTill *time.Time `json:"disabledTill"`
 	}
-	req.Header.Set("X-Api-Key", c.cfg.APIKey)
-	req.Header.Set("Accept", "application/json")
-	resp, err := c.httpClient.Do(req)
-	if err != nil {
-		return indexerCaps{}, err
+	if err := c.getJSON(ctx, "/api/v1/indexerstatus", &list); err != nil {
+		return nil, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return indexerCaps{}, fmt.Errorf("indexer list: status %d", resp.StatusCode)
-	}
-	var list []indexerResource
-	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
-		return indexerCaps{}, err
-	}
-	var caps indexerCaps
-	for _, ix := range list {
-		if !ix.Enable || !strings.EqualFold(ix.Protocol, "torrent") {
-			continue
-		}
-		if hasIMDb(ix.Capabilities.MovieSearchParams) {
-			caps.movieIMDb = append(caps.movieIMDb, ix.ID)
-		} else {
-			caps.movieText = append(caps.movieText, ix.ID)
-		}
-		if hasIMDb(ix.Capabilities.TvSearchParams) {
-			caps.tvIMDb = append(caps.tvIMDb, ix.ID)
-		} else {
-			caps.tvText = append(caps.tvText, ix.ID)
+	out := map[int]bool{}
+	now := time.Now()
+	for _, s := range list {
+		if s.DisabledTill != nil && s.DisabledTill.After(now) {
+			out[s.IndexerID] = true
 		}
 	}
-	return caps, nil
-}
-
-func indexerList(ids []int) string {
-	parts := make([]string, len(ids))
-	for i, id := range ids {
-		parts[i] = strconv.Itoa(id)
-	}
-	return strings.Join(parts, ",")
+	return out, nil
 }
