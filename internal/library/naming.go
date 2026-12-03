@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -33,7 +34,12 @@ var (
 	reSpaces      = regexp.MustCompile(`\s+`)
 	reNonWord     = regexp.MustCompile(`[^a-z0-9]`)
 	reEpSxxExx    = regexp.MustCompile(`[Ss](\d+)[ ._-]?[Ee](\d+)`) // also s04.e01
-	reEpNxN       = regexp.MustCompile(`(\d+)x(\d+)`)
+	// 1x05 or 01x01, but not a resolution or an audio layout: "1920x1080" filed a
+	// batch's largest 1080p file as S1920E1080, and "AAC 2.0x2" would read as S00E02.
+	// So the season is one or two digits after a separator, never after "<digit>.".
+	reEpNxN = regexp.MustCompile(`(?:^|[^0-9A-Za-z.]|[^0-9]\.)(\d{1,2})x(\d{1,4})(?:[^0-9]|$)`)
+	// A file holding several episodes: S01E01-E02, S01E01E02, S01E01-02, s01.e01-e02, 1x01-02.
+	reEpRange = regexp.MustCompile(`(?i)s(\d+)[ ._-]?e(\d+)(?:-?e|-)(\d+)(p?)|(?:^|[^0-9a-z.]|[^0-9]\.)(\d{1,2})x(\d{1,4})-(\d+)(p?)`)
 )
 
 // MovieName is everything the movie filename is built from. ReleaseTitle is the raw
@@ -131,7 +137,19 @@ func ShowFolderName(showName, firstAirDate string) string {
 }
 
 func EpisodeFilename(show string, season, episode int, hash8 string) string {
-	return fmt.Sprintf("%s_S%02dE%02d_%s.mkv", SanitizeShowName(show), season, episode, hash8)
+	return EpisodeRangeFilename(show, season, episode, episode, hash8)
+}
+
+// EpisodeRangeFilename names the stub of a file holding episodes first to last.
+// Jellyfin reads "S01E01-E02" as one item spanning both, so a two-part pilot
+// released as one file shows as both parts instead of leaving part 2 a hole that
+// the gap fill files with the same pilot again.
+func EpisodeRangeFilename(show string, season, first, last int, hash8 string) string {
+	ep := fmt.Sprintf("S%02dE%02d", season, first)
+	if last > first {
+		ep += fmt.Sprintf("-E%02d", last)
+	}
+	return fmt.Sprintf("%s_%s_%s.mkv", SanitizeShowName(show), ep, hash8)
 }
 
 // EpisodeKey is the TV registry key. The sync deletes every stub under the TV dir whose
@@ -153,12 +171,131 @@ func ParseSeasonEpisode(filename string) (int, int) {
 	return 0, 0
 }
 
+// ParseEpisodeRange reads the episodes a filename holds: first and last are equal
+// for one episode, and last is past first for "S01E01-E02". An end more than four
+// past the start is not a range ("S01E01-1080p").
+func ParseEpisodeRange(filename string) (season, first, last int) {
+	season, first = ParseSeasonEpisode(filename)
+	last = first
+	if m := reEpRange.FindStringSubmatch(filename); m != nil {
+		g := m[1:5]
+		if m[1] == "" {
+			g = m[5:9]
+		}
+		s, _ := strconv.Atoi(g[0])
+		f, _ := strconv.Atoi(g[1])
+		l, _ := strconv.Atoi(g[2])
+		if s == season && f == first && g[3] == "" && l > f && l <= f+4 {
+			last = l
+		}
+	}
+	return season, first, last
+}
+
 func IsVideoFile(path string) bool {
 	switch strings.ToLower(filepath.Ext(path)) {
 	case ".mkv", ".mp4", ".avi", ".mov", ".m4v":
 		return true
 	}
 	return false
+}
+
+// reExtrasDir matches a directory of bonus material. Packs keep podcasts and
+// featurettes there under names such as "S00E40 - Inside the Episode", which
+// parse as episodes.
+var reExtrasDir = regexp.MustCompile(`(?i)(^|/)(specials?|extras?|featurettes?|bonus|behind[ ._-]the[ ._-]scenes|deleted[ ._-]scenes|interviews?|trailers?|samples?)(/|$)`)
+
+// IsExtrasPath reports whether a torrent file sits in a bonus-material directory.
+func IsExtrasPath(path string) bool {
+	return reExtrasDir.MatchString(filepath.ToSlash(filepath.Dir(path)))
+}
+
+var (
+	reApostrophe = regexp.MustCompile(`['’]`)
+	reNotAlnum   = regexp.MustCompile(`[^\p{L}\p{N}]+`)
+	reYear       = regexp.MustCompile(`^(19|20)\d{2}$`)
+)
+
+// MovieFile picks the file that holds a movie in a torrent's file list, or returns
+// nil when the list does not show which one it is. A torrent can be a pack of
+// films, and filing a pack's largest file filed 13 movies as other films from their
+// packs: Interstellar played a film from "Imdb top 263 movies".
+//
+// Samples, trailers and bonus folders are never the feature. Of the rest, the file
+// named for the movie wins; with no such file, a torrent holding one feature is that
+// feature, and one large file beside small ones counts as one feature.
+func MovieFile(files []FileStat, title string, year int) *FileStat {
+	var features, named []*FileStat
+	for i := range files {
+		f := &files[i]
+		if !IsVideoFile(f.Path) || IsExtrasPath(f.Path) || reJunk.MatchString(filepath.Base(f.Path)) {
+			continue
+		}
+		features = append(features, f)
+		if namesMovie(filepath.Base(f.Path), title, year) {
+			named = append(named, f)
+		}
+	}
+	if len(named) > 0 {
+		return onlyFeature(named)
+	}
+	return onlyFeature(features)
+}
+
+// onlyFeature returns the one file, or the largest when every other file is under
+// 1 GiB and a fifth of its size. Anything else is several films.
+func onlyFeature(files []*FileStat) *FileStat {
+	if len(files) == 0 {
+		return nil
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Length > files[j].Length })
+	for _, f := range files[1:] {
+		if f.Length >= 1<<30 || f.Length*5 >= files[0].Length {
+			return nil
+		}
+	}
+	return files[0]
+}
+
+// namesMovie reports whether a file name carries the title, either as words or with
+// the separators squeezed out ("Spiderman 3" for "Spider-Man 3"), and no year but the
+// movie's: "The Dark Knight Rises (2012)" also carries the words of The Dark Knight.
+func namesMovie(name, title string, year int) bool {
+	nameWords := words(strings.TrimSuffix(name, filepath.Ext(name)))
+	titleWords := words(title)
+	if len(titleWords) == 0 {
+		return false
+	}
+	if year > 0 {
+		for _, w := range nameWords {
+			if reYear.MatchString(w) && w != strconv.Itoa(year) {
+				return false
+			}
+		}
+	}
+	have := map[string]bool{}
+	for _, w := range nameWords {
+		have[w] = true
+	}
+	all := true
+	for _, w := range titleWords {
+		all = all && have[w]
+	}
+	// Squeezing a short title matches inside unrelated words: "up" is in "1080p.bluray.x264-SUPERB".
+	squeezed := strings.Join(titleWords, "")
+	return all || (len(squeezed) >= 8 && strings.Contains(strings.Join(nameWords, ""), squeezed))
+}
+
+// words lowercases s and splits it on anything but letters and digits, dropping
+// apostrophes first so that "World's" and "Worlds" agree.
+func words(s string) []string {
+	var out []string
+	for _, w := range reNotAlnum.Split(reApostrophe.ReplaceAllString(strings.ToLower(s), ""), -1) {
+		if w != "" {
+			out = append(out, w)
+		}
+	}
+	return out
 }
 
 // StubChanged is called with the path of every stub or stub directory written or

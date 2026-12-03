@@ -408,7 +408,7 @@ func (e *TVGoEngine) loadRegistry() (map[string]TVEpisodeEntry, error) {
 
 func tvEntryOf(e metadb.EpisodeEntry) TVEpisodeEntry {
 	return TVEpisodeEntry{
-		QualityScore: e.QualityScore,
+		QualityScore: protectedScore(e.QualityScore, e.Source),
 		Hash:         e.Hash,
 		FilePath:     e.FilePath,
 		Source:       e.Source,
@@ -1177,6 +1177,12 @@ func (e *TVGoEngine) classifyStream(s prowlarr.Stream) *TVStream {
 		return nil
 	}
 
+	// A fan re-edit numbers its files its own way: One Pace's batch was a
+	// candidate for ONE PIECE's first season.
+	if reTVFanEdit.MatchString(title) {
+		return nil
+	}
+
 	seeders := e.extractSeeders(title)
 	qualityScore := e.calculateQualityScore(fullText, seeders, e.weights)
 
@@ -1416,13 +1422,11 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB str
 	cleanShow := e.getShowFolderName(showName, firstAirDate)
 
 	for _, vf := range videoFiles {
-		filename := filepath.Base(vf.Path)
-		epInfo := e.extractEpisodeFromFilename(filename)
-		if epInfo[0] == 0 && epInfo[1] == 0 {
+		season, episode, last := library.ParseEpisodeRange(filepath.Base(vf.Path))
+		if season == 0 && episode == 0 {
 			continue
 		}
 
-		season, episode := epInfo[0], epInfo[1]
 		key := e.episodeKey(showName, season, episode)
 
 		if e.processedThisRun[key] {
@@ -1439,7 +1443,7 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB str
 		}
 
 		seasonDir := filepath.Join(e.tvDir, cleanShow, fmt.Sprintf("Season.%02d", season))
-		epFilename := e.buildFilename(showName, season, episode, hash[:8])
+		epFilename := library.EpisodeRangeFilename(showName, season, episode, last, hash[:8])
 		epPath := filepath.Join(seasonDir, epFilename)
 		streamURL := fmt.Sprintf("%s/stream?link=%s&index=%d&play", e.gostorm.baseURL, hash, vf.ID)
 
@@ -1511,16 +1515,7 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB strin
 		return 0, true
 	}
 
-	var bestFile *FileStat
-	for i := range info.FileStats {
-		f := &info.FileStats[i]
-		if e.isVideoFile(f.Path) && f.Length >= e.minEpisodeSize(title) && !isSample(f.Path) {
-			if bestFile == nil || f.Length > bestFile.Length {
-				cp := *f
-				bestFile = &cp
-			}
-		}
-	}
+	bestFile, last := singleEpisodeFile(info.FileStats, season, episode, e.minEpisodeSize(title), e.isVideoFile)
 	if bestFile == nil {
 		_, _ = e.dropTorrent(ctx, hash)
 		return 0, true
@@ -1533,7 +1528,7 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB strin
 
 	cleanShow := e.getShowFolderName(showName, firstAirDate)
 	seasonDir := filepath.Join(e.tvDir, cleanShow, fmt.Sprintf("Season.%02d", season))
-	epFilename := e.buildFilename(showName, season, episode, hash[:8])
+	epFilename := library.EpisodeRangeFilename(showName, season, episode, last, hash[:8])
 	epPath := filepath.Join(seasonDir, epFilename)
 	streamURL := fmt.Sprintf("%s/stream?link=%s&index=%d&play", e.gostorm.baseURL, hash, bestFile.ID)
 
@@ -1554,6 +1549,42 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB strin
 	// No stub came of it: the torrent goes unless something else cites it.
 	_, _ = e.dropTorrent(ctx, hash)
 	return 0, true
+}
+
+// singleEpisodeFile picks the file of one episode in a release Torrentio returned
+// for it, and the last episode the file holds. Torrentio answers an episode
+// with whole packs too, and the largest file of "American Horror Story Seasons 1
+// to 8" is S05E02, which became S01E01 and S01E02. A file named for the episode
+// wins; a file named for another episode never does; and among files that name
+// no episode, only a lone one is taken.
+func singleEpisodeFile(files []FileStat, season, episode int, minSize int64, isVideo func(string) bool) (*FileStat, int) {
+	var named, unnamed *FileStat
+	last, unnamedCount := episode, 0
+	for i := range files {
+		f := &files[i]
+		if !isVideo(f.Path) || f.Length < minSize || library.IsExtrasPath(f.Path) || isSample(f.Path) {
+			continue
+		}
+		s, first, l := library.ParseEpisodeRange(filepath.Base(f.Path))
+		switch {
+		case first == 0:
+			unnamedCount++
+			if unnamed == nil || f.Length > unnamed.Length {
+				unnamed = f
+			}
+		case s == season && first == episode && (named == nil || f.Length > named.Length):
+			named, last = f, l
+		}
+	}
+	if named != nil {
+		cp := *named
+		return &cp, last
+	}
+	if unnamedCount == 1 {
+		cp := *unnamed
+		return &cp, episode
+	}
+	return nil, episode
 }
 
 func (e *TVGoEngine) getCompleteSeasons(showName string, details *tmdb.TVDetail) map[int]float64 {
@@ -1881,21 +1912,12 @@ func (e *TVGoEngine) isVideoFile(path string) bool {
 	return library.IsVideoFile(path)
 }
 
-func (e *TVGoEngine) extractEpisodeFromFilename(filename string) [2]int {
-	season, episode := library.ParseSeasonEpisode(filename)
-	return [2]int{season, episode}
-}
-
 func (e *TVGoEngine) sanitizeName(name string) string {
 	return library.SanitizeShowName(name)
 }
 
 func (e *TVGoEngine) getShowFolderName(showName, firstAirDate string) string {
 	return library.ShowFolderName(showName, firstAirDate)
-}
-
-func (e *TVGoEngine) buildFilename(show string, season, episode int, hash8 string) string {
-	return library.EpisodeFilename(show, season, episode, hash8)
 }
 
 // servedElsewhere reports a torrent file already exposed under another episode name, which is
