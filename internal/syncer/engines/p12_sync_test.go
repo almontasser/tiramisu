@@ -34,6 +34,7 @@ type p12Prowlarr struct {
 	mu         sync.Mutex
 	usenetReqs []string
 	answer     func(ix int, q map[string][]string) []map[string]any
+	fail       map[int]bool // indexers that answer HTTP 400
 }
 
 func newP12Prowlarr(t *testing.T, answer func(ix int, q map[string][]string) []map[string]any) *p12Prowlarr {
@@ -58,6 +59,10 @@ func newP12Prowlarr(t *testing.T, answer func(ix int, q map[string][]string) []m
 				p.mu.Lock()
 				p.usenetReqs = append(p.usenetReqs, q.Get("query"))
 				p.mu.Unlock()
+			}
+			if p.fail[ix] {
+				http.Error(w, "unavailable", http.StatusBadRequest)
+				return
 			}
 			var items []map[string]any
 			if p.answer != nil && q.Get("offset") == "0" {
@@ -462,5 +467,58 @@ func TestDailyShowSearchesOnlyNewEpisodesOnUsenet(t *testing.T) {
 	e.getStreams(ctx, "tt1", 144541, 9, "WWE NXT", details, gate, 20)
 	if got := p.usenetReqs; len(got) != 1 || got[0] != "{TvdbId:144541}{Season:2026}{Episode:11/17}" {
 		t.Errorf("Usenet requests %q", got)
+	}
+}
+
+// Fork 3e13757: a Usenet search that failed while nothing was found caches nothing, so a
+// resting indexer does not hide every missing film for a day; every source answering with
+// nothing rests the film 24 h.
+func TestFailedUsenetSearchCachesNothing(t *testing.T) {
+	p := newP12Prowlarr(t, nil)
+	p.fail = map[int]bool{1: true}
+	e := p12MovieSync(t, p, &scriptedUsenet{}, t.TempDir())
+	if e.evaluateTitle(context.Background(), "tt1", "Film", "2020", 2020, movieFile{}, map[string]bool{}) {
+		t.Fatal("nothing should be filed")
+	}
+	if len(e.noStreamsCache)+len(e.recheckCache) != 0 {
+		t.Errorf("caches written after a failed Usenet search: %v %v", e.noStreamsCache, e.recheckCache)
+	}
+	p.fail = nil
+	e.evaluateTitle(context.Background(), "tt2", "Film", "2020", 2020, movieFile{}, map[string]bool{})
+	if _, ok := e.noStreamsCache["tt2"]; !ok {
+		t.Errorf("an empty answer from every source was not cached: %v", e.noStreamsCache)
+	}
+}
+
+// A daily show's incumbents are named by air date: they agree with TMDB's numbers and lock
+// nothing. A file with no number of its own in a release of one video is read by the release.
+func TestDatedAndUnnamedIncumbentsDoNotLock(t *testing.T) {
+	e := p12TVEngine()
+	dir := t.TempDir()
+	stub := func(name, hash string) string {
+		p := filepath.Join(dir, "WWE NXT (2010)", "Season.20", name)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte(fmt.Sprintf(`{"url":"http://x/stream?link=%s&index=1&play"}`, hash)), 0o644)
+		return p
+	}
+	rel := map[string][2]string{
+		"aaaa000000000000000000000000000000000000": {"WWE.NXT.2026.11.10.1080p.WEB.h264-HEEL", "WWE.NXT.2026.11.10.1080p.WEB.h264-HEEL.mkv"},
+		"bbbb000000000000000000000000000000000000": {"WWE.NXT.S20E46.1080p.WEB.h264-HEEL", "heel-nxt.mkv"},
+	}
+	e.releaseFiles = func(h string) (string, []FileStat, bool) {
+		r, ok := rel[h]
+		return r[0], []FileStat{{ID: 1, Path: r[1]}}, ok
+	}
+	key := "wwenxt2010"
+	e.registry[key+"_s20e45"] = TVEpisodeEntry{FilePath: stub("a.mkv", "aaaa000000000000000000000000000000000000")}
+	e.registry[key+"_s20e46"] = TVEpisodeEntry{FilePath: stub("b.mkv", "bbbb000000000000000000000000000000000000")}
+	nums := newSeasonNumbers([]tmdb.Episode{{EpisodeNumber: 45, AirDate: "2026-11-10"}, {EpisodeNumber: 46, AirDate: "2026-11-17"}})
+	if why := e.seasonNumberingDiffers(key, 20, nums); why != "" {
+		t.Errorf("dated and unnamed incumbents lock the season: %s", why)
+	}
+	rel["aaaa000000000000000000000000000000000000"] = [2]string{"WWE.NXT.2026.11.17.1080p", "WWE.NXT.2026.11.17.1080p.mkv"}
+	e.resetNumbering()
+	if why := e.seasonNumberingDiffers(key, 20, nums); !strings.Contains(why, "dated 2026-11-17") {
+		t.Errorf("S20E45 filed from the 2026-11-17 episode: %q", why)
 	}
 }

@@ -274,9 +274,15 @@ func (e *TVGoEngine) seasonNumberingDiffers(showKey string, season int, nums *se
 		if nums != nil && !nums.accepts(ep) {
 			return fmt.Sprintf("S%02dE%02d is not one of TMDB's episode numbers", season, ep)
 		}
-		s, n, known := e.sourceNumber(e.registry[key].FilePath)
+		s, n, day, known := e.sourceNumber(e.registry[key].FilePath)
 		switch {
 		case !known:
+		case day != "":
+			// A daily show's file is named by air date: it agrees unless TMDB dates another
+			// episode that day.
+			if got, ok := nums.episodeOn(day); ok && got != ep {
+				return fmt.Sprintf("S%02dE%02d's file is dated %s, TMDB's S%02dE%02d", season, ep, day, season, got)
+			}
 		case n == 0:
 			return fmt.Sprintf("S%02dE%02d's file carries no episode number", season, ep)
 		case s != season || n != ep:
@@ -287,45 +293,68 @@ func (e *TVGoEngine) seasonNumberingDiffers(showKey string, season int, nums *se
 }
 
 // sourceNumber is the season and episode a stub's file carries in its own name (P13b's
-// source_se): SxxEyy or 1x05, else a fan-sub " - NN" read as an episode of the key's season.
-// n is 0 for a name with no number; known is false when the release cannot be read.
-func (e *TVGoEngine) sourceNumber(stubPath string) (season, n int, known bool) {
+// source_se): SxxEyy or 1x05, else a fan-sub " - NN" read as an episode of the key's season,
+// else the air date of a daily show's file (day). A file named neither way in a release of one
+// video is read by the release's name, as the single-episode add took it. n is 0 and day ""
+// for a name with no number; known is false when the release cannot be read.
+func (e *TVGoEngine) sourceNumber(stubPath string) (season, n int, day string, known bool) {
 	if e.releaseFiles == nil {
-		return 0, 0, false
+		return 0, 0, "", false
 	}
 	hash, index := stubTarget(stubPath)
 	if hash == "" {
-		return 0, 0, false
+		return 0, 0, "", false
 	}
 	e.numbersMu.Lock()
-	files, cached := e.sourceFiles[hash]
+	rel, cached := e.sourceFiles[hash]
 	e.numbersMu.Unlock()
 	if !cached {
-		var ok bool
-		if _, files, ok = e.releaseFiles(hash); !ok {
+		name, files, ok := e.releaseFiles(hash)
+		if !ok {
 			files = nil
 		}
+		rel = releaseFilesOf{name: name, files: files}
 		e.numbersMu.Lock()
 		if e.sourceFiles == nil {
-			e.sourceFiles = map[string][]FileStat{}
+			e.sourceFiles = map[string]releaseFilesOf{}
 		}
-		e.sourceFiles[hash] = files
+		e.sourceFiles[hash] = rel
 		e.numbersMu.Unlock()
 	}
-	for _, f := range files {
+	videos := 0
+	for _, f := range rel.files {
+		if library.IsVideoFile(f.Path) {
+			videos++
+		}
+	}
+	for _, f := range rel.files {
 		if f.ID != index {
 			continue
 		}
-		base := filepath.Base(f.Path)
-		if s, ep := library.ParseSeasonEpisode(base); s > 0 && ep > 0 {
-			return s, ep, true
+		names := []string{filepath.Base(f.Path)}
+		if videos == 1 && rel.name != "" {
+			names = append(names, rel.name)
 		}
-		if ep, ok := library.BatchEpisodeNumber(base); ok {
-			return seasonFromStubDir(stubPath), ep, true
+		for _, name := range names {
+			if s, ep := library.ParseSeasonEpisode(name); s > 0 && ep > 0 {
+				return s, ep, "", true
+			}
+			if ep, ok := library.BatchEpisodeNumber(name); ok {
+				return seasonFromStubDir(stubPath), ep, "", true
+			}
+			if d := releaseAirDate(name); d != "" {
+				return 0, 0, d, true
+			}
 		}
-		return 0, 0, true
+		return 0, 0, "", true
 	}
-	return 0, 0, false
+	return 0, 0, "", false
+}
+
+// releaseFilesOf is a release's own name and files, as releaseFiles reads them.
+type releaseFilesOf struct {
+	name  string
+	files []FileStat
 }
 
 // seasonFromStubDir reads the season out of a stub's Season.NN folder.

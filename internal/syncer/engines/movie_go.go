@@ -680,6 +680,12 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 		return false
 	}
 	if len(candidates) == 0 {
+		// A Usenet search that failed while it found nothing says nothing either: resting the
+		// film a day on half an answer would hide it from the next run (fork 3e13757).
+		if usenetOK && !search.Strict {
+			e.logger.Printf("[MovieSync] %s: the search was not answered in full, not caching", title)
+			return false
+		}
 		// Completeness is what matters, not whether releases came back: every indexer
 		// answering with nothing usable is a statement about the title, while one
 		// indexer down is a statement about the search.

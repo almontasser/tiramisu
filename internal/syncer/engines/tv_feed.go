@@ -262,7 +262,13 @@ func (e *TVGoEngine) feedFileShow(ctx context.Context, show tmdb.TVShow, streams
 		}
 	}
 	if next := details.NextEpisodeToAir; next != nil && next.EpisodeNumber > 0 {
-		airedEps[next.SeasonNumber] = next.EpisodeNumber - 1
+		// TMDB may still list as next the episode that aired today, whose release the feed
+		// is carrying now: it counts as aired once its date is not after today.
+		aired := next.EpisodeNumber - 1
+		if d, err := time.Parse("2006-01-02", next.AirDate); err == nil && !d.After(time.Now().UTC()) {
+			aired = next.EpisodeNumber
+		}
+		airedEps[next.SeasonNumber] = aired
 	}
 	numSeasons := max(details.NumberOfSeasons, 1)
 	// A feed release is recent: a dated one is not a backfill.
@@ -299,8 +305,18 @@ func (e *TVGoEngine) feedFileShow(ctx context.Context, show tmdb.TVShow, streams
 		if _, present := e.registry[key]; present || e.processedThisRun[key] {
 			continue // never an upgrade: only an absent episode
 		}
-		if n, _ := e.processSingle(ctx, name, ids.IMDb, e.showDir(show), c, show.FirstAirDate, known); n > 0 {
-			e.stats.EpisodesCreated += n
+		// A release the feed already tried stays on the indexer's first page for a while:
+		// trying it every 15 minutes would cost a metadata wait, or an NZB grab, each time.
+		if at, ok := e.feedTried[c.Hash]; ok && c.Hash != "" && time.Since(at) < usenetRefusedTTL {
+			continue
+		}
+		n, tried := e.processSingle(ctx, name, ids.IMDb, e.showDir(show), c, show.FirstAirDate, known)
+		e.stats.EpisodesCreated += n
+		if tried && n == 0 && c.Hash != "" && !e.usenetDown {
+			if e.feedTried == nil {
+				e.feedTried = map[string]time.Time{}
+			}
+			e.feedTried[c.Hash] = time.Now()
 		}
 	}
 }

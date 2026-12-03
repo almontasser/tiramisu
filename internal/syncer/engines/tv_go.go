@@ -3,6 +3,7 @@ package engines
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -138,10 +139,11 @@ type TVGoEngine struct {
 	feedSkip        map[int]bool
 	feedFolderShows sync.Map
 	feedMarks       map[int]prowlarr.FeedMark
+	feedTried       map[string]time.Time // releases tried without a filing, kept out usenetRefusedTTL
 
 	numbersMu   sync.Mutex
 	numbers     map[[2]int]*seasonNumbers // TMDB's numbering per (show, season), per run
-	sourceFiles map[string][]FileStat     // a release's files by hash, per run
+	sourceFiles map[string]releaseFilesOf // a release's name and files by hash, per run
 	daily       map[int]dailyState        // without a DB (tests)
 }
 
@@ -1897,6 +1899,11 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 	if usenet && e.usenetDown {
 		return 0, false
 	}
+	// A Usenet release's size is known before the grab: one under the floor would cost an
+	// NZB grab only to be refused below.
+	if usenet && stream.SizeGB > 0 && int64(stream.SizeGB*(1<<30)) < e.minEpisodeSize(title) {
+		return 0, false
+	}
 
 	key := e.episodeKey(showName, firstAirDate, season, episode)
 
@@ -1925,6 +1932,13 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 		return 0, true
 	}
 
+	// A Usenet release refused after its add is remembered as one the add refused: trying it
+	// again would grab its NZB again for the same answer.
+	refused := func() {
+		if usenet {
+			e.usenetAddFailed(hash, title, errors.New("filed, then refused: no episode file of this show"))
+		}
+	}
 	info, err := e.gostorm.GetTorrentInfo(ctx, hash, 45)
 	if err != nil {
 		_, _ = e.dropTorrent(ctx, hash)
@@ -1933,11 +1947,13 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 
 	bestFile, last := singleEpisodeFile(info.FileStats, season, episode, e.minEpisodeSize(title), e.isVideoFile)
 	if bestFile == nil {
+		refused()
 		_, _ = e.dropTorrent(ctx, hash)
 		return 0, true
 	}
 
 	if !e.contentsBelongToShow([]FileStat{*bestFile}, knownTitles, showName, title) {
+		refused()
 		_, _ = e.dropTorrent(ctx, hash)
 		return 0, true
 	}

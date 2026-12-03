@@ -30,6 +30,8 @@ func TestFeedFilesAbsentAiredEpisodesOnly(t *testing.T) {
 	add("f2", "Show.S01E02.2160p.WEB.h265-GRP", 77, 2*time.Minute) // on disk: never an upgrade
 	add("f9", "Show.S01E09.1080p.WEB.h264-GRP", 77, 3*time.Minute) // not aired
 	add("fx", "Unknown.S01E01.1080p.WEB.h264-GRP", 99, 4*time.Minute)
+	add("f5", "Show.S01E05.1080p.WEB.h264-GRP", 77, 5*time.Minute) // aired today, still TMDB's next
+	add("f4", "Show.S01E04.1080p.WEB.h264-GRP", 77, 6*time.Minute) // its file is another show's
 	queries := 0
 	p := newP12Prowlarr(t, func(ix int, q map[string][]string) []map[string]any {
 		if ix != 1 || q["query"][0] != "" || q["categories"][0] != "5000" {
@@ -48,7 +50,7 @@ func TestFeedFilesAbsentAiredEpisodesOnly(t *testing.T) {
 			fmt.Fprint(w, `{"imdb_id":"tt1","tvdb_id":77}`)
 		case "/tv/1":
 			fmt.Fprint(w, `{"id":1,"name":"Show","first_air_date":"2020-01-01","number_of_seasons":1,"episode_run_time":[45],
-				"seasons":[{"season_number":1,"episode_count":8}],"next_episode_to_air":{"season_number":1,"episode_number":5}}`)
+				"seasons":[{"season_number":1,"episode_count":8}],"next_episode_to_air":{"season_number":1,"episode_number":5,"air_date":"`+now.Format("2006-01-02")+`"}}`)
 		case "/tv/1/alternative_titles":
 			fmt.Fprint(w, `{"results":[]}`)
 		default:
@@ -63,6 +65,7 @@ func TestFeedFilesAbsentAiredEpisodesOnly(t *testing.T) {
 	for _, it := range feed {
 		names[usenetID(it["guid"].(string))] = it["title"].(string)
 	}
+	names[usenetID("f4")] = "Other.Show.S01E04.1080p.WEB.h264-GRP"
 	store := &scriptedUsenet{names: names, errs: map[string]error{}}
 	e := p12TVSync(t, p)
 	e.tmdb = tmdb.NewClient("k")
@@ -80,14 +83,21 @@ func TestFeedFilesAbsentAiredEpisodesOnly(t *testing.T) {
 	if err := e.runFeed(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	if len(store.tries) != 1 || store.tries[0] != usenetID("f3") {
-		t.Fatalf("filed %v; want S01E03 alone", store.tries)
+	filed := map[string]bool{}
+	for _, id := range store.tries {
+		filed[id] = true
+	}
+	if len(store.tries) != 3 || !filed[usenetID("f3")] || !filed[usenetID("f5")] || !filed[usenetID("f4")] {
+		t.Fatalf("tried %v; want S01E03, S01E05 and the S01E04 release", store.tries)
+	}
+	if _, ok := e.registry[e.episodeKey("Show", "2020-01-01", 1, 4)]; ok {
+		t.Fatal("S01E04 filed from another show's file")
 	}
 	if _, ok := e.registry[e.episodeKey("Show", "2020-01-01", 1, 3)]; !ok {
 		t.Fatal("S01E03 is not registered")
 	}
 	stubs, _ := filepath.Glob(filepath.Join(show, "*.mkv"))
-	if len(stubs) != 3 {
+	if len(stubs) != 4 {
 		t.Errorf("stubs %v", stubs)
 	}
 	if e.registry[e.episodeKey("Show", "2020-01-01", 1, 2)].QualityScore != 1 {
