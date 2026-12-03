@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"tiramisu/internal/catalog/tmdb"
 	"tiramisu/internal/catalog/torrentio"
 	"tiramisu/internal/config"
+	"tiramisu/internal/easynews"
 	"tiramisu/internal/library"
 	"tiramisu/internal/prowlarr"
 )
@@ -194,6 +196,10 @@ func NewMovieSearcher(cfg SearchConfig) *MovieSearcher {
 
 func (s *MovieSearcher) Search(ctx context.Context, imdb, title string, year int) (SearchResult, error) {
 	streams, search, err := s.engine.getMovieStreams(ctx, imdb, title, year)
+	if errors.Is(err, errNoTorrentIndexer) {
+		// Usenet only: the search is complete when Easynews and the indexer answer.
+		search, err = streamSearch{Complete: usenetOn()}, nil
+	}
 	if err != nil {
 		return SearchResult{}, err
 	}
@@ -213,6 +219,12 @@ func (s *MovieSearcher) Search(ctx context.Context, imdb, title string, year int
 	sort.SliceStable(out.Candidates, func(i, j int) bool { return out.Candidates[i].Score > out.Candidates[j].Score })
 	return out, nil
 }
+
+// usenetOn reports whether Easynews or the indexer can be searched.
+func usenetOn() bool { return easynews.Active.CanSearch() || easynews.Active.CanSearchIndexer() }
+
+// torrentIndexerOn reports whether the show search has a torrent indexer to ask.
+func (e *TVGoEngine) torrentIndexerOn() bool { return e.prowlarr != nil || e.torrentio.On() }
 
 // ShowSearcher runs getStreams the way processShow does, without the run's gates.
 type ShowSearcher struct{ engine *TVGoEngine }
@@ -261,7 +273,13 @@ func (s *ShowSearcher) Search(ctx context.Context, imdb string, tmdbID int, seas
 		Candidates: []Candidate{}, Seasons: map[int]SeasonStatus{}, Complete: len(searched) > 0,
 		ShowName: name, FirstAirDate: details.FirstAirDate, KnownTitles: known,
 	}
+	// With no torrent indexer on, no season was searched for torrents and none could be: a
+	// season is complete when Easynews and the indexer answer for it, below.
+	torrentsOff := !s.engine.torrentIndexerOn()
 	for season, st := range searched {
+		if torrentsOff {
+			st.Complete = usenetOn()
+		}
 		out.Seasons[season] = SeasonStatus{Complete: st.Complete, RawSeen: st.RawSeen}
 		out.Complete = out.Complete && st.Complete
 		out.HadRaw = out.HadRaw || st.RawSeen

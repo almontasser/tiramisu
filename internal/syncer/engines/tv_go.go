@@ -1324,7 +1324,12 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tmdbID int, 
 		}
 	}
 
-	if len(missing) > 0 {
+	if len(missing) > 0 && !e.torrentio.On() {
+		// torrentio_url is empty. The seasons Prowlarr left keep Complete false, so nothing
+		// reads them as searched, as after a 429.
+		e.logger.Printf("    Torrentio off: S%v not searched for torrents", missing)
+	}
+	if len(missing) > 0 && e.torrentio.On() {
 		tt := time.Now()
 		epsFetched := 0
 	fallback:

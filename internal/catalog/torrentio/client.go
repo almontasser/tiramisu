@@ -25,6 +25,10 @@ var ErrCloudflareChallenge = errors.New("torrentio cloudflare challenge")
 // ErrRateLimited marks an HTTP 429. The fallback URL shares the rate limit, so it is not retried.
 var ErrRateLimited = errors.New("torrentio rate limited")
 
+// ErrOff answers every request of a client built without a base URL: an empty torrentio_url
+// turns Torrentio off.
+var ErrOff = errors.New("torrentio is off (torrentio_url is empty)")
+
 // Backoff after a 429 without Retry-After: backoffBase, doubling up to backoffMax. Variables
 // so tests can shorten them.
 var (
@@ -119,6 +123,10 @@ func NewClient(baseURL, config string) *Client {
 	}
 }
 
+// On reports whether the client has a base URL to ask. Callers skip a client that is off the
+// way they skip an unconfigured Prowlarr.
+func (c *Client) On() bool { return c != nil && c.baseURL != "" }
+
 // Stream represents a parsed Torrentio stream entry.
 type Stream struct {
 	InfoHash   string
@@ -141,6 +149,9 @@ func (c *Client) FetchEpisodeStreams(ctx context.Context, imdbID string, season,
 }
 
 func (c *Client) fetchStreams(ctx context.Context, contentType, imdbID string, _ string, season, episode int) ([]Stream, error) {
+	if !c.On() {
+		return nil, ErrOff
+	}
 	var url string
 	if contentType == "movie" {
 		url = fmt.Sprintf("%s/%s/stream/movie/%s.json", c.baseURL, c.config, imdbID)
