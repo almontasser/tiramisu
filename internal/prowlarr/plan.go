@@ -18,12 +18,21 @@ type Query struct {
 	Year    int   // movie: the release year
 	Seasons []int // series
 	// Daily lists the air dates of the episodes wanted of a daily show: each is searched as
-	// {TvdbId}{Season:YYYY}{Episode:MM/DD}, Sonarr's daily search.
+	// {TvdbId}{Season:YYYY}{Episode:MM/DD}, Sonarr's daily search. With Seasons set too, the
+	// dates go to the Usenet indexers alone and the torrent indexers keep their season
+	// searches (owner decision 6).
 	Daily []time.Time
 	// ExtraTags adds the indexers carrying these tags to this search only (a REST or MCP
 	// override; the syncs never set it). One with no search params for the type gets a basic
 	// text search in its own categories.
 	ExtraTags []string
+	// NoUsenet leaves the Usenet indexers out of this search: the syncs' gating (usenet.movies,
+	// usenet.tv, usenet.anime and what a title lacks). They get no request at all; nothing is
+	// filtered afterwards.
+	NoUsenet bool
+	// UsenetSeasons, when not nil, are the only seasons the Usenet indexers are asked for:
+	// those with absent or unhealthy episodes. Torrent indexers still get every season.
+	UsenetSeasons []int
 }
 
 func (q Query) cacheKey() string {
@@ -32,7 +41,8 @@ func (q Query) cacheKey() string {
 		days[i] = d.Format("2006-01-02")
 	}
 	return fmt.Sprint("prowlarr\x00", q.IMDb, "\x00", q.Type, "\x00", q.Title, "\x00", q.Year, "\x00", q.Seasons,
-		"\x00", q.TVDB, "\x00", days, "\x00", strings.Join(q.ExtraTags, ","))
+		"\x00", q.TVDB, "\x00", days, "\x00", strings.Join(q.ExtraTags, ","), "\x00", q.NoUsenet,
+		"\x00", q.UsenetSeasons == nil, q.UsenetSeasons)
 }
 
 // request is one search request to one indexer.
@@ -139,7 +149,11 @@ func planTV(q Query, ix target, idTextWorth func(int) bool) []request {
 		r.byID = byID
 		out = append(out, r)
 	}
-	for _, d := range q.Daily {
+	daily := q.Daily
+	if !ix.Usenet && len(q.Seasons) > 0 {
+		daily = nil
+	}
+	for _, d := range daily {
 		season, ep := d.Format("2006"), d.Format("01/02")
 		if id != "" {
 			add(fmt.Sprintf("%s{Season:%s}{Episode:%s}", id, season, ep), "id", true)
@@ -147,10 +161,15 @@ func planTV(q Query, ix target, idTextWorth func(int) bool) []request {
 			add(fmt.Sprintf("%s %s", title, d.Format("2006 01 02")), "text:"+d.Format("2006-01-02"), false)
 		}
 	}
-	if len(q.Daily) > 0 {
+	if len(daily) > 0 {
 		return out
 	}
 	seasons := q.Seasons
+	if ix.Usenet && q.UsenetSeasons != nil {
+		if seasons = q.UsenetSeasons; len(seasons) == 0 {
+			return nil
+		}
+	}
 	if len(seasons) == 0 {
 		seasons = []int{0} // the whole show
 	}

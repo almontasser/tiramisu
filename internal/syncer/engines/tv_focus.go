@@ -147,6 +147,7 @@ func (e *TVGoEngine) runFocus(ctx context.Context, req FocusRequest) {
 	e.stats = TVSyncStats{}
 	e.deadEpisodeKeys = make(map[string]bool)
 	e.deadPackHashes = make(map[string]bool)
+	e.resetNumbering()
 	e.reloadBlacklist()
 	if err := e.prepareRegistry(); err != nil {
 		e.logger.Printf("[TVFocus] %s: %v", req.Name, err)

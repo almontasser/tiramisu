@@ -64,6 +64,13 @@ type MovieGoEngine struct {
 
 	invalidatePath func(string)
 
+	// usenet says, at the start of a run, whether it may ask the Usenet indexers; nil is no.
+	// usenetRun is what it said for this run.
+	usenet    func() bool
+	usenetRun bool
+	// releaseFiles reads a filed release's own name (nil: score films by their stub name).
+	releaseFiles ReleaseFilesFunc
+
 	reITA         *regexp.Regexp
 	reExclLang    *regexp.Regexp
 	exclLanguages map[string]bool
@@ -115,6 +122,9 @@ type MovieEngineConfig struct {
 	// InvalidatePath, when set, is called after removing a stub file so the FUSE
 	// layer drops its cached state for it (see main.invalidateSyncRemovedPath).
 	InvalidatePath func(string)
+	// Usenet and ReleaseFiles: see MoviesSyncerConfig.
+	Usenet       func() bool
+	ReleaseFiles ReleaseFilesFunc
 }
 
 // mMovieMetadataWait/mMovie4KMetadataWait are how long a candidate is given to
@@ -142,9 +152,7 @@ const (
 )
 
 var (
-	reM4K    = regexp.MustCompile(`(?i)2160p|4[kK]|uhd`)
 	reM1080p = regexp.MustCompile(`(?i)1080p|1080i|fhd`)
-	reM720p  = regexp.MustCompile(`(?i)720p|720i`)
 	// \b treats "_" as a word char, so "\bhdr\b" misses "_HDR_" - use a custom boundary.
 	reMHDR    = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])hdr(?:$|[^A-Za-z0-9])|hdr10\+?`)
 	reMDV     = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])dv(?:$|[^A-Za-z0-9])|dovi|dolby.?vision`)
@@ -153,8 +161,13 @@ var (
 	reMStereo = regexp.MustCompile(`(?i)stereo|aac|mp3|2\.0`)
 	// Same rule as library.BuildMovieFilename: no separator required before the word,
 	// so "BDRemux" and "UHDRemux" count as the remux they are.
-	reMRemux   = regexp.MustCompile(`(?i)remux(?:$|[^A-Za-z0-9])`)
-	reMGarbage = regexp.MustCompile(`(?i)camrip|hdcam|hdts|telesync|\bts\b|telecine|\btc\b|\bscr\b|screener|webscreener`)
+	reMRemux = regexp.MustCompile(`(?i)remux(?:$|[^A-Za-z0-9])`)
+	// The sources Radarr parses as CAM, TELESYNC, TELECINE, DVDSCR and WORKPRINT (Radarr
+	// 33b361f3b2, src/NzbDrone.Core/Parser/QualityParser.cs lines 28-32), a bare "CAM"
+	// included. Torrentio filtered these before; Prowlarr does not. The TV path and the film
+	// upgrade pass (on the stored release name) use it too (gap G9).
+	reMGarbage = regexp.MustCompile(`(?i)camrip|hdcam|hdts|telesync|\bts\b|telecine|\btc\b|\bscr\b|screener|webscreener|` +
+		`\b(?:new)?cam\b|\bhd-cam|\bhqcam\b|\bpdvd\b|\btsrip\b|\bhd-?tc\b|\bdvdscr\b|\bworkprint\b`)
 	reMSeeders = regexp.MustCompile(`👤\s*(\d+)`)
 	// reQualityMarker: where a stub filename stops being the title and starts being
 	// release metadata. No audio-channel alternative (5.1, 7.1): titleFromStubName
@@ -189,6 +202,8 @@ func NewMovieGoEngine(cfg MovieEngineConfig) *MovieGoEngine {
 		logger:    logger,
 
 		invalidatePath: cfg.InvalidatePath,
+		usenet:         cfg.Usenet,
+		releaseFiles:   cfg.ReleaseFiles,
 
 		reITA:         CompileLanguageRegex(cfg.Language.PreferredTerms, cfg.Language.PreferredFlags),
 		reExclLang:    CompileLanguageRegex(ExcludedTitleTerms(cfg.Language.ExcludedFlags), cfg.Language.ExcludedFlags),
@@ -392,6 +407,7 @@ func (e *MovieGoEngine) Run(ctx context.Context) error {
 		e.blacklist = bl
 	}
 
+	e.usenetRun = e.usenet != nil && e.usenet()
 	if !e.torrentIndexerOn() {
 		// Nothing could be searched: no title is looked at, so none is cached or reaped.
 		e.logger.Printf("[MovieSync] %v: discovery and the dead-title reaper skipped", errNoTorrentIndexer)
@@ -570,8 +586,8 @@ func (e *MovieGoEngine) buildExistingMovieIndex() (map[string]movieFile, map[str
 		if m := reMHashURL.FindStringSubmatch(url); len(m) >= 2 {
 			hash = strings.ToLower(m[1])
 		}
-		is4K := reM4K.MatchString(info.Name())
-		score := e.calculateMovieScore(info.Name(), 0, 0, is4K, e.weights)
+		is4K := is4KName(info.Name())
+		score := e.movieQuality(info.Name(), 0, is4K)
 		if existing, ok := index[imdb]; !ok || score > existing.score {
 			index[imdb] = movieFile{path: path, imdb: imdb, hash: hash, score: score, is4K: is4K}
 		}
@@ -650,9 +666,13 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 		}
 	}
 
+	// Usenet only for a film the library lacks or holds as a dead stub (fork 3e13757): the
+	// gate leaves the Usenet indexers out of the search, it filters nothing afterwards.
+	usenetOK := e.usenetRun && (existing.path == "" || e.deadTitles[imdbID])
+
 	// Get streams
 	e.logger.Printf("[MovieSync] Processing: %s (%s)", title, imdbID)
-	candidates, search, err := e.getMovieStreams(ctx, imdbID, title, year)
+	candidates, search, err := e.getMovieStreams(ctx, imdbID, title, year, usenetOK)
 	if err != nil {
 		// A search that never completed says nothing about the title. Caching it would
 		// hide the film for a day over a transient indexer timeout.
@@ -663,7 +683,7 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 		// Completeness is what matters, not whether releases came back: every indexer
 		// answering with nothing usable is a statement about the title, while one
 		// indexer down is a statement about the search.
-		e.dropDeadStub(ctx, imdbID, existing, search.Complete, search.HadRaw)
+		e.dropDeadStub(ctx, imdbID, existing, search.Strict, search.HadRaw)
 		if search.HadRaw {
 			e.setCache(e.recheckCache, imdbID, CacheEntry{Title: title, Reason: "no_valid_stream", TS: time.Now().Unix()})
 		} else {
@@ -673,9 +693,10 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 	}
 	delete(e.noStreamsCache, imdbID)
 
-	// Check if we already have this movie
+	// Check if we already have this movie. The bar is the film's own release, scored for
+	// quality alone, as the candidates are (gap G1): never by seeders on either side.
 	existingPath := existing.path
-	existingScore := existing.score
+	existingScore := e.incumbentScore(existing)
 
 	// addFailed marks candidates the engine could not even take: their silence is
 	// about us, not about the swarm, so the title must not be condemned for it.
@@ -686,9 +707,14 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 	// make the search inconclusive only when no candidate had a hash: an indexer that
 	// never resolves must not keep the reaper off for good.
 	unresolved, resolved := 0, 0
+	// A Usenet candidate means Usenet may hold the film: its answer never drops a dead stub
+	// (fork 3e13757). usenetDown stops the film's Usenet tries once Usenet is unavailable.
+	usenetSeen, usenetDown := false, false
 
 	// Try candidates
 	for _, c := range candidates {
+		isUsenet := c.Source == "usenet"
+		usenetSeen = usenetSeen || isUsenet
 		if existingPath != "" {
 			blocked, dropDead := candidateBlocked(e.deadTitles[imdbID], c.QualityScore, existingScore)
 			if dropDead {
@@ -697,15 +723,21 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 				continue
 			}
 			if blocked {
-				e.setCache(e.recheckCache, imdbID, CacheEntry{Title: title, Reason: "no_better_stream", TS: time.Now().Unix()})
-				return false
+				// Candidates come in priority order, availability included, so a
+				// better release may still follow: the bar is quality alone.
+				continue
 			}
+		}
+		if isUsenet && usenetDown {
+			continue
 		}
 
 		// Cheap hash gates first when the hash is known, so a skipped release costs no
 		// fetch; a hashless one is resolved here, for the release about to be tried.
 		if c.Hash != "" {
-			resolved++
+			if !isUsenet {
+				resolved++
+			}
 			if e.skipMovieHash(c.Hash, tried, diskHashes) {
 				continue
 			}
@@ -724,7 +756,20 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 		tried[hash] = true
 
 		magnet := releaseMagnetFrom(ctx, e.gostorm, hash, title, src, e.logger.Printf)
-		hash, confirmed, err := e.gostorm.AddTorrentConfirmed(ctx, magnet, title)
+		addedHash, confirmed, err := e.gostorm.AddTorrentConfirmed(ctx, magnet, title)
+		// Sonarr's grab loop (ProcessDownloadDecisions.cs, 03f822c782, lines 51-114 and
+		// 196-227): a release that is not available is passed for the next one, with no cap;
+		// once the download client is unavailable, no other release of that protocol is tried.
+		if isUsenet && err != nil && !usenetUnavailable(err) {
+			e.logger.Printf("[MovieSync] %s: Usenet release %s refused: %v", title, hash[:8], err)
+			e.setCache(e.noMKVCache, hash, CacheEntry{Reason: "usenet_refused", TS: time.Now().Unix()})
+			continue
+		}
+		if isUsenet && err != nil {
+			e.logger.Printf("[MovieSync] %s: Usenet unavailable, no other Usenet release tried: %v", title, err)
+			usenetDown = true
+		}
+		hash = addedHash
 		if err != nil || hash == "" || !confirmed {
 			// The engine refused the release, or answered without acknowledging it:
 			// either way nothing was learned about the swarm.
@@ -798,17 +843,24 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 	// Every candidate was exhausted without a live one: the stub points at a swarm
 	// that cannot serve it. A live candidate would have returned above through the
 	// ordinary upgrade path.
-	e.dropDeadStub(ctx, imdbID, existing, !addFailed && search.Complete && (unresolved == 0 || resolved > 0), search.HadRaw)
+	// A drop without replacement needs every targeted indexer to have answered (Strict), and
+	// no Usenet release in play.
+	e.dropDeadStub(ctx, imdbID, existing, !addFailed && !usenetSeen && search.Strict && (unresolved == 0 || resolved > 0), search.HadRaw)
 
 	e.setCache(e.recheckCache, imdbID, CacheEntry{Title: title, Reason: "no_better_stream", TS: time.Now().Unix()})
 	return false
 }
 
 type MovieStream struct {
-	Title        string
-	Hash         string
-	Is4K         bool
+	Title string
+	Hash  string
+	Is4K  bool
+	// QualityScore is the release alone (resolution, HDR, audio, language, size): what an
+	// upgrade compares. Availability is the seeder bonus, or the profile's usenet_score for a
+	// Usenet release; Priority, their sum, orders the candidates.
 	QualityScore int
+	Availability int
+	Priority     int
 	Seeders      int
 	SizeGB       float64
 	DownloadURL  string // the indexer's link, for the .torrent of the release picked
@@ -841,7 +893,7 @@ var errNoTorrentIndexer = errors.New("no torrent indexer is on (Prowlarr is off 
 // torrentIndexerOn reports whether the film search has a torrent indexer to ask.
 func (e *MovieGoEngine) torrentIndexerOn() bool { return e.prowlarr != nil || e.torrentio.On() }
 
-func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title string, year int) ([]MovieStream, streamSearch, error) {
+func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title string, year int, usenet bool) ([]MovieStream, streamSearch, error) {
 	if !e.torrentIndexerOn() {
 		return nil, streamSearch{}, errNoTorrentIndexer
 	}
@@ -858,7 +910,7 @@ func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title strin
 			return ms != nil
 		}
 		ps, status, err := e.prowlarr.FetchQuery(ctx, prowlarr.Query{Type: "movie", IMDb: imdbID, Title: title, Year: year,
-			ExtraTags: e.extraTags}, keep)
+			ExtraTags: e.extraTags, NoUsenet: !usenet}, keep)
 		complete := status.Complete
 		prowlarrStrict = status.Strict
 		if err != nil {
@@ -871,7 +923,7 @@ func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title strin
 			}
 			prowlarrOK = complete
 			rawBy["prowlarr"] = len(ps)
-			streams = append(streams, ps...)
+			streams = append(streams, leadingTitle(ps, title, year)...)
 		}
 	} else {
 		prowlarrOK = true // not configured: nothing to fail
@@ -899,8 +951,15 @@ func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title strin
 	}
 
 	streams = dedupStreamsByHash(streams)
+	// Raw releases seen: torrents only, as a Usenet answer never says a title exists or not.
+	torrents := 0
+	for _, s := range streams {
+		if !s.IsUsenet() {
+			torrents++
+		}
+	}
 	return e.filterMovieStreams(streams), streamSearch{
-		HadRaw:   len(streams) > 0,
+		HadRaw:   torrents > 0,
 		Raw:      len(streams),
 		RawBy:    rawBy,
 		Complete: prowlarrOK && torrentioOK,
@@ -969,14 +1028,48 @@ func (e *MovieGoEngine) filterMovieStreams(streams []prowlarr.Stream) []MovieStr
 			len(streams), n4K, len(passed)-n4K, rejectCounts)
 	}
 
-	// QualityScore decides; 4K only breaks ties, so custom weights stay in control.
+	// Priority decides; 4K only breaks ties, so custom weights stay in control.
 	sort.SliceStable(passed, func(i, j int) bool {
-		if passed[i].QualityScore != passed[j].QualityScore {
-			return passed[i].QualityScore > passed[j].QualityScore
+		if passed[i].Priority != passed[j].Priority {
+			return passed[i].Priority > passed[j].Priority
 		}
 		return passed[i].Is4K && !passed[j].Is4K
 	})
 	return passed
+}
+
+// leadingTitle drops the Usenet releases found by text whose name is not the film's title then
+// its year (library.MovieLeads, Radarr's rule). They are filed unseen, and a looser match
+// (every title word anywhere) took a Wacken concert, "perform behemoths", for the film Behemoth
+// on 3 December 2026 (fork 2e21489). A release an id search returned is the film's whatever its
+// name says.
+func leadingTitle(streams []prowlarr.Stream, title string, year int) []prowlarr.Stream {
+	out := streams[:0:0]
+	for _, st := range streams {
+		if st.IsUsenet() && !st.ByID && !library.MovieLeads(firstLine(st.Title), title, year) {
+			continue
+		}
+		out = append(out, st)
+	}
+	return out
+}
+
+// incumbentScore is the quality the film's current release is compared at: its own release
+// name scored as a candidate is, with no seeders, when it is known (every stub that is not
+// 2160p is named _1080p, whatever the release was), else the stub name's. A CAM, telesync or
+// screener scores 0, so any release replaces it (gap G9).
+func (e *MovieGoEngine) incumbentScore(f movieFile) int {
+	if f.path == "" || e.releaseFiles == nil || f.hash == "" {
+		return f.score
+	}
+	name, _, ok := e.releaseFiles(f.hash)
+	if !ok || name == "" {
+		return f.score
+	}
+	if reMGarbage.MatchString(name) {
+		return 0
+	}
+	return e.movieQuality(name, 0, is4KName(name))
 }
 
 func (e *MovieGoEngine) classifyMovieStream(s prowlarr.Stream) (*MovieStream, string) {
@@ -996,15 +1089,25 @@ func (e *MovieGoEngine) classifyMovieStream(s prowlarr.Stream) (*MovieStream, st
 		return nil, "blacklist_hash"
 	}
 
-	seeders := e.extractMovieSeeders(title)
-	if seeders < e.weights.MinSeeders {
-		return nil, "low_seeders"
+	// A Usenet release has no seeders: it skips min_seeders and gets the profile's Usenet
+	// value as its availability (gap G10).
+	seeders, availability := 0, e.weights.Usenet()
+	if !s.IsUsenet() {
+		seeders = e.extractMovieSeeders(title)
+		if seeders < e.weights.MinSeeders {
+			return nil, "low_seeders"
+		}
+		availability = min(seeders, e.weights.SeederCap)
 	}
 
-	is4K := reM4K.MatchString(fullText)
-	is1080p := reM1080p.MatchString(fullText) && !reM720p.MatchString(fullText)
+	is4K := is4KName(fullText)
+	is1080p := !is4K && reM1080p.MatchString(fullText)
+	is720p := !is4K && !is1080p && is720Name(fullText)
 
-	if !is4K && !is1080p {
+	switch {
+	case is720p && e.weights.Res720p <= 0:
+		return nil, "720p"
+	case !is4K && !is1080p && !is720p:
 		return nil, "resolution_unknown"
 	}
 
@@ -1021,8 +1124,8 @@ func (e *MovieGoEngine) classifyMovieStream(s prowlarr.Stream) (*MovieStream, st
 		}
 	}
 
-	score := e.calculateMovieScore(fullText, seeders, sizeGB, is4K, e.weights)
-	if score <= 0 {
+	quality := e.movieQuality(fullText, sizeGB, is4K)
+	if quality+availability <= 0 {
 		return nil, "zero_score"
 	}
 
@@ -1030,7 +1133,9 @@ func (e *MovieGoEngine) classifyMovieStream(s prowlarr.Stream) (*MovieStream, st
 		Title:        title,
 		Hash:         strings.ToLower(s.InfoHash),
 		Is4K:         is4K,
-		QualityScore: score,
+		QualityScore: quality,
+		Availability: availability,
+		Priority:     quality + availability,
 		Seeders:      seeders,
 		SizeGB:       sizeGB,
 		DownloadURL:  s.DownloadURL,
@@ -1038,18 +1143,29 @@ func (e *MovieGoEngine) classifyMovieStream(s prowlarr.Stream) (*MovieStream, st
 	}, ""
 }
 
-func (e *MovieGoEngine) calculateMovieScore(text string, seeders int, sizeGB float64, is4K bool, w config.MovieWeights) int {
-	return scoreMovieRelease(text, seeders, sizeGB, is4K, w, e.reITA)
+// movieQuality scores a release for quality alone with the engine's profile.
+func (e *MovieGoEngine) movieQuality(text string, sizeGB float64, is4K bool) int {
+	return movieQualityScore(text, sizeGB, is4K, e.weights, e.reITA)
 }
 
-// scoreMovieRelease scores a candidate with the movie profile. The watchlist handles movies
-// only, so a scale of its own would just be a third set of numbers to keep in sync.
+// scoreMovieRelease scores a candidate with the movie profile, its seeders included. The
+// watchlist handles movies only, so a scale of its own would just be a third set of numbers
+// to keep in sync.
 func scoreMovieRelease(text string, seeders int, sizeGB float64, is4K bool, w config.MovieWeights, preferredLang *regexp.Regexp) int {
+	return movieQualityScore(text, sizeGB, is4K, w, preferredLang) + min(seeders, w.SeederCap)
+}
+
+// movieQualityScore is the quality part of the movie profile: resolution, HDR, audio, remux,
+// language, size. No availability term: this is what upgrades compare (design Q2, rule 4).
+func movieQualityScore(text string, sizeGB float64, is4K bool, w config.MovieWeights, preferredLang *regexp.Regexp) int {
 	score := 0
 
-	if is4K {
+	switch {
+	case is4K:
 		score += w.Res4K
-	} else {
+	case is720Name(text):
+		score += w.Res720p
+	default:
 		score += w.Res1080p
 	}
 
@@ -1078,12 +1194,6 @@ func scoreMovieRelease(text string, seeders int, sizeGB float64, is4K bool, w co
 	if sizeGB == 0 && is4K {
 		score += w.UnknownSize4KPenalty
 	}
-
-	seederBonus := seeders
-	if seederBonus > w.SeederCap {
-		seederBonus = w.SeederCap
-	}
-	score += seederBonus
 
 	return score
 }

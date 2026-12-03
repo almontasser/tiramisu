@@ -362,8 +362,9 @@ func TestUsenetMapping(t *testing.T) {
 		if !s.IsUsenet() || s.Protocol != "usenet" || s.DownloadURL != "" || s.NZBURL() == "" {
 			t.Errorf("stream %+v not marked as Usenet with its link kept apart", s)
 		}
-		if !strings.Contains(s.Title, "👤 100") {
-			t.Errorf("Usenet stream not fully seeded: %q", s.Title)
+		// No seeders: the profiles give a Usenet release their usenet_score instead (P12).
+		if !strings.Contains(s.Title, "👤 0") {
+			t.Errorf("Usenet stream claims seeders: %q", s.Title)
 		}
 		ids[s.InfoHash] = s
 	}

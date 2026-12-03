@@ -44,6 +44,12 @@ type MoviesSyncerConfig struct {
 	Release ReleaseFunc
 	// AfterRun, when set, runs after a successful sync (the orphan collection).
 	AfterRun func(ctx context.Context)
+	// Usenet, read at the start of every run, lets the sync ask the Usenet indexers
+	// (usenet.movies); nil is never.
+	Usenet func() bool
+	// ReleaseFiles reads a filed release's own name, which the upgrade comparison scores the
+	// film by; nil scores it by its stub name.
+	ReleaseFiles ReleaseFilesFunc
 }
 
 // NewMoviesSyncer creates a new Go-based movie syncer.
@@ -83,6 +89,8 @@ func NewMoviesSyncer(cfg MoviesSyncerConfig) *MoviesSyncer {
 		DB:              cfg.DB,
 		AudioRegistry:   cfg.AudioRegistry,
 		Release:         cfg.Release,
+		Usenet:          cfg.Usenet,
+		ReleaseFiles:    cfg.ReleaseFiles,
 	}
 
 	return &MoviesSyncer{

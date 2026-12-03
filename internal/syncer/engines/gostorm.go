@@ -33,6 +33,12 @@ func NewGoStormClient(b Backend, stubBase string) *GoStormClient {
 	return &GoStormClient{b: b, baseURL: strings.TrimRight(stubBase, "/")}
 }
 
+// IsUsenet reports a release id the backend files from Usenet, not as a torrent.
+func (c *GoStormClient) IsUsenet(id string) bool {
+	u, ok := c.b.(interface{ IsUsenet(string) bool })
+	return ok && u.IsUsenet(id)
+}
+
 // TorrentStats and FileStat live in internal/library: the same shapes are returned by
 // the /api/library endpoints, and aliasing them lets *GoStormClient satisfy
 // library.GoStorm with no adapter.

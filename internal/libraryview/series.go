@@ -39,6 +39,15 @@ type SeriesDetail struct {
 	OpenIn    string        `json:"open_in,omitempty"`
 	OpenURL   string        `json:"open_url,omitempty"`
 	CanSearch bool          `json:"can_search"` // a TV sync to search with is wired and free to run
+	// Refile lists the seasons the TV sync files nothing into automatically, because their
+	// episodes are numbered otherwise than TMDB numbers them (or not at all): re-file them by hand.
+	Refile []RefileSeason `json:"refile,omitempty"`
+}
+
+// RefileSeason is a season left for a hand re-file, and why.
+type RefileSeason struct {
+	Season int    `json:"season"`
+	Reason string `json:"reason"`
 }
 
 func (v *View) seriesData(key string) (*seriesData, *index, bool, error) {
@@ -99,6 +108,12 @@ func (v *View) Series(key string) (*SeriesDetail, bool, error) {
 		d.Tags = append(d.Tags, videoTags(filepath.Base(latest.Path))...)
 	}
 	d.OpenIn, d.OpenURL = v.openLink(sd.Name)
+	if v.d.Refile != nil {
+		for s, why := range v.d.Refile(key) {
+			d.Refile = append(d.Refile, RefileSeason{Season: s, Reason: why})
+		}
+		sort.Slice(d.Refile, func(i, j int) bool { return d.Refile[i].Season < d.Refile[j].Season })
+	}
 	_, err = v.focuser()
 	d.CanSearch = err == nil
 	return d, true, nil

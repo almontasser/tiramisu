@@ -78,6 +78,9 @@ type Deps struct {
 	BlacklistHash func(hash string) error
 	// LocalChange refuses a local video change while the library comes from a master; nil allows.
 	LocalChange func(kind string, add bool) error
+	// Refile returns the seasons of a show folder the TV sync leaves for a hand re-file, with
+	// the reason for each (engines.RefileSeasons); nil lists none.
+	Refile func(folder string) map[int]string
 }
 
 // Readiness of a title: instant = head and tail on SSD, dead = the reaper's no-peers verdict.

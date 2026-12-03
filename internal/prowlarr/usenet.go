@@ -16,10 +16,6 @@ import (
 	"time"
 )
 
-// UsenetSeeders is what a Usenet release counts as on the seeder terms of the profiles: its
-// file is on the provider's servers, not with peers, so it is fully seeded.
-const UsenetSeeders = 100
-
 // UsenetRelease is a Usenet result as the Usenet store learns it at search time: enough to
 // file it later by its id. DownloadURL carries Prowlarr's API key: never log it.
 type UsenetRelease struct {
@@ -157,6 +153,11 @@ const nzbTimeout = 60 * time.Second
 
 var nzbHTTP = &http.Client{Timeout: nzbTimeout}
 
+// ErrNZBUnavailable marks an NZB download that failed for the moment, not for the release: the
+// network, Prowlarr, or an indexer resting or refusing more grabs (429, 5xx). The next release
+// would fail the same way.
+var ErrNZBUnavailable = errors.New("nzb: indexer or network unavailable")
+
 // FetchNZB downloads the NZB a Usenet result's link names. The link is Prowlarr's: it
 // answers with a redirect to the indexer, which is followed, and counts a grab. Called when a
 // release is added, never at search time. Errors never carry the link or the redirect's,
@@ -178,15 +179,18 @@ func FetchNZB(ctx context.Context, downloadURL string) ([]byte, error) {
 		if errors.As(err, &ue) {
 			err = ue.Err // url.Error prints the URL
 		}
-		return nil, fmt.Errorf("nzb: download failed: %s", redactURLs(err.Error()))
+		return nil, fmt.Errorf("nzb: download failed: %s: %w", redactURLs(err.Error()), ErrNZBUnavailable)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return nil, fmt.Errorf("nzb: download answered status %d: %w", resp.StatusCode, ErrNZBUnavailable)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("nzb: download answered status %d", resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxNZBBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("nzb: download failed: %s", redactURLs(err.Error()))
+		return nil, fmt.Errorf("nzb: download failed: %s: %w", redactURLs(err.Error()), ErrNZBUnavailable)
 	}
 	if len(data) > maxNZBBytes {
 		return nil, fmt.Errorf("nzb: larger than %d bytes", maxNZBBytes)

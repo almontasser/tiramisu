@@ -61,6 +61,8 @@ func legacyLoadConfig() Config {
 			WatchlistSync: WatchlistSyncConfig{Enabled: true, IntervalHours: 1},
 		},
 
+		Usenet: UsenetConfig{Movies: true, TV: true, Anime: true}, // fork (P12)
+
 		MusicDiscovery: DefaultMusicDiscovery(),
 
 		TorrentioURL:     "https://torrentio.strem.fun",

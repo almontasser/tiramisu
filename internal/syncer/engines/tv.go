@@ -66,6 +66,12 @@ type TVSyncerConfig struct {
 	// InvalidatePath, when set, is called after removing a stub file/dir so the FUSE
 	// layer drops its cached state for it (see main.invalidateSyncRemovedPath).
 	InvalidatePath func(string)
+	// Usenet says whether a show may be searched on Usenet: usenet.tv, or usenet.anime for an
+	// anime show. Read for every show; nil is never.
+	Usenet func(anime bool) bool
+	// ReleaseFiles reads a filed release's own file names without hydrating it, for the
+	// numbering guard (which number an incumbent's file carries).
+	ReleaseFiles ReleaseFilesFunc
 }
 
 // NewTVSyncer creates a new Go-based TV syncer.
@@ -115,6 +121,8 @@ func NewTVSyncer(cfg TVSyncerConfig) *TVSyncer {
 		InvalidatePath:  cfg.InvalidatePath,
 		AudioRegistry:   cfg.AudioRegistry,
 		Release:         cfg.Release,
+		Usenet:          cfg.Usenet,
+		ReleaseFiles:    cfg.ReleaseFiles,
 	}
 
 	engine := NewTVGoEngine(engineCfg, cfg.DB)

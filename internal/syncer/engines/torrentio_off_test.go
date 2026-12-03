@@ -56,7 +56,7 @@ func TestTorrentioOffLeavesSeasonsUnsearched(t *testing.T) {
 		limiter:   rate.NewLimiter(rate.Inf, 1),
 		logger:    log.New(io.Discard, "", 0),
 	}
-	_, searched := e.getStreams(context.Background(), "tt1", 0, 1, "Show", twoSeasons)
+	_, searched := e.getStreams(context.Background(), "tt1", 0, 1, "Show", twoSeasons, usenetGate{})
 	for _, s := range []int{1, 2} {
 		if searched[s].Complete {
 			t.Errorf("season %d reads as searched with Torrentio off", s)

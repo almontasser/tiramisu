@@ -34,6 +34,9 @@ type usenetBackend struct {
 	u UsenetReleases
 }
 
+// IsUsenet reports an id the Usenet store knows: filed, or a recent search result.
+func (b usenetBackend) IsUsenet(id string) bool { return b.u.Known(strings.ToLower(id)) }
+
 func (b usenetBackend) Add(ctx context.Context, link, title string) (string, bool, error) {
 	if id := strings.ToLower(library.HashFromMagnet(link)); id != "" && b.u.Known(id) {
 		// A failed NZB fetch or article check files nothing: the add answers 502.

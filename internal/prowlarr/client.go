@@ -161,8 +161,15 @@ func (c *Client) fetchStatus(ctx context.Context, q Query, keep func(Stream) boo
 	// produced nothing BECAUSE of that is an indexer or proxy failure, not proof the
 	// title is dead: the caller must not condemn a stub on it. One unresolvable result
 	// among usable ones is not enough to invalidate the search, though - an indexer
-	// that never resolves would otherwise switch the reaper off for good.
-	complete := !partial && (len(streams) > 0 || unresolved == 0)
+	// that never resolves would otherwise switch the reaper off for good. Only torrents
+	// count: a Usenet result never makes a search complete (design Q2, rule 2).
+	torrents := 0
+	for _, s := range streams {
+		if !s.IsUsenet() {
+			torrents++
+		}
+	}
+	complete := !partial && (torrents > 0 || unresolved == 0)
 	return streams, Status{Complete: complete, Strict: complete && ans.strict}, nil
 }
 
@@ -184,7 +191,7 @@ func (c *Client) search(ctx context.Context, q Query) (results []ProwlarrResult,
 	if err != nil {
 		return nil, false, false, err
 	}
-	targets, err := cat.targets(c.cfg.Tags(), q.ExtraTags, c.cfg.Usenet)
+	targets, err := cat.targets(c.cfg.Tags(), q.ExtraTags, c.cfg.Usenet && !q.NoUsenet)
 	if err != nil {
 		return nil, false, false, err
 	}
@@ -223,8 +230,11 @@ func (c *Client) search(ctx context.Context, q Query) (results []ProwlarrResult,
 	// A logical query fails only when none of its indexers answered, as when Prowlarr fanned
 	// it out and skipped the failing ones: one indexer that is always down must not make
 	// every search partial and keep the reaper off for good. A request the budget skipped
-	// is in no query: it never ran.
+	// is in no query: it never ran. Usenet requests are queries of their own: a Usenet answer
+	// never makes a torrent query answered (design Q2, rule 2), and a Usenet failure leaves
+	// the search partial only when it asked nothing else.
 	answered := map[string]bool{}
+	usenetAnswered := map[string]bool{}
 	strict = st.err == nil
 	var lastErr error
 	for i, r := range reqs {
@@ -238,7 +248,11 @@ func (c *Client) search(ctx context.Context, q Query) (results []ProwlarrResult,
 		if o.skipped {
 			continue
 		}
-		answered[r.group] = answered[r.group] || o.answered
+		if r.usenet {
+			usenetAnswered[r.group] = usenetAnswered[r.group] || o.answered
+		} else {
+			answered[r.group] = answered[r.group] || o.answered
+		}
 		if !o.answered {
 			lastErr = fmt.Errorf("indexer %d, query %q failed", r.indexer, r.query())
 		}
@@ -246,54 +260,77 @@ func (c *Client) search(ctx context.Context, q Query) (results []ProwlarrResult,
 	if st.err != nil {
 		log.Printf("[Prowlarr] indexer status unknown (%v): the search is not strict", st.err)
 	}
-	failures := 0
+	failures, usenetFailures := 0, 0
 	for _, ok := range answered {
 		if !ok {
 			failures++
 		}
 	}
-	if len(answered) == 0 {
+	for _, ok := range usenetAnswered {
+		if !ok {
+			usenetFailures++
+		}
+	}
+	if len(answered)+len(usenetAnswered) == 0 {
 		return nil, false, false, fmt.Errorf("prowlarr: the Usenet query budget (usenet.daily_query_budget) is spent and no other indexer was asked")
 	}
-	if failures == len(answered) {
-		return nil, false, false, fmt.Errorf("all %d Prowlarr queries failed: %w", failures, lastErr)
+	if failures+usenetFailures == len(answered)+len(usenetAnswered) {
+		return nil, false, false, fmt.Errorf("all %d Prowlarr queries failed: %w", failures+usenetFailures, lastErr)
+	}
+	if len(answered) == 0 {
+		failures = usenetFailures // a Usenet-only search: its own queries decide
 	}
 
 	// Merge, keeping the first copy of each release: by info hash, by the Usenet id, else by
-	// guid for a torrent listed without a hash (resolved later from its download link).
-	seen := map[string]bool{}
-	for _, o := range outs {
+	// guid for a torrent listed without a hash (resolved later from its download link). A
+	// release any id search returned is marked so, whichever copy is kept.
+	seen := map[string]int{}
+	for i, o := range outs {
 		for _, r := range o.items {
-			// A malformed hash is treated as missing; some indexers give only the magnet.
-			var key string
-			if r.IsUsenet() {
-				if r.Guid == "" || r.DownloadUrl == "" {
-					continue
-				}
-				key, _ = UsenetID(r.Guid, r.Indexer)
-				r.InfoHash, r.MagnetUrl = "", ""
-			} else {
-				r.InfoHash = HexHash(r.InfoHash)
-				if r.InfoHash == "" {
-					r.InfoHash = HexHash(library.HashFromMagnet(r.MagnetUrl))
-				}
-				switch {
-				case r.InfoHash != "":
-					key = strings.ToLower(r.InfoHash)
-				case r.DownloadUrl != "":
-					key = r.Guid
-				default:
-					continue
-				}
+			r.FoundByID = reqs[i].byID
+			key, ok := releaseKey(&r)
+			if !ok {
+				continue
 			}
-			if !seen[key] {
-				seen[key] = true
-				results = append(results, r)
+			if at, dup := seen[key]; dup {
+				results[at].FoundByID = results[at].FoundByID || r.FoundByID
+				continue
 			}
+			seen[key] = len(results)
+			results = append(results, r)
 		}
 	}
 	return results, failures > 0, strict && failures == 0, nil
 }
+
+// releaseKey normalises r for the merge and returns what identifies it: the info hash, the
+// Usenet id, else the guid of a torrent listed without a hash (resolved later from its download
+// link). A malformed hash is treated as missing; some indexers give only the magnet. ok is
+// false for a result nothing can file.
+func releaseKey(r *ProwlarrResult) (key string, ok bool) {
+	if r.IsUsenet() {
+		if r.Guid == "" || r.DownloadUrl == "" {
+			return "", false
+		}
+		key, _ = UsenetID(r.Guid, r.Indexer)
+		r.InfoHash, r.MagnetUrl = "", ""
+		return key, true
+	}
+	r.InfoHash = HexHash(r.InfoHash)
+	if r.InfoHash == "" {
+		r.InfoHash = HexHash(library.HashFromMagnet(r.MagnetUrl))
+	}
+	switch {
+	case r.InfoHash != "":
+		return strings.ToLower(r.InfoHash), true
+	case r.DownloadUrl != "":
+		return r.Guid, true
+	}
+	return "", false
+}
+
+// UsenetOn reports whether searches may reach the Usenet indexers (prowlarr.usenet).
+func (c *Client) UsenetOn() bool { return c != nil && c.cfg.Usenet }
 
 // runRequest sends one request, paging while a page comes back full, up to maxResults. Each
 // page has its own deadline. A request to a Usenet indexer counts against the daily budget,
@@ -505,9 +542,9 @@ func (c *Client) mapToStremioFormat(results []ProwlarrResult) []Stream {
 }
 
 // toStream builds the Stream a result maps to. Everything except InfoHash is known
-// before resolution, which is what lets a caller gate on it first. A Usenet result counts as
-// fully seeded (UsenetSeeders), carries its id as its hash and keeps its link out of
-// DownloadURL.
+// before resolution, which is what lets a caller gate on it first. A Usenet result has no
+// seeders (the profiles give it their usenet_score instead), carries its id as its hash and
+// keeps its link out of DownloadURL.
 func (c *Client) toStream(res ProwlarrResult) Stream {
 	resTag := resolveResolution(res.Quality.Quality.Resolution, res.Title)
 	sizeGB := float64(res.Size) / (1024 * 1024 * 1024)
@@ -521,12 +558,14 @@ func (c *Client) toStream(res ProwlarrResult) Stream {
 		Grabs:         int(res.Grabs),
 		PublishDate:   res.PublishDate,
 		SizeBytes:     res.Size,
+		TvdbID:        int(res.TvdbID),
+		ByID:          res.FoundByID,
 	}
 	seeders, leechers := res.Seeders, res.Leechers
 	if res.IsUsenet() {
 		s.Protocol, s.DownloadURL, s.nzbURL = "usenet", "", res.DownloadUrl
 		s.InfoHash, _ = UsenetID(res.Guid, res.Indexer)
-		seeders, leechers = UsenetSeeders, 0
+		seeders, leechers = 0, 0
 	}
 	s.Name = fmt.Sprintf("Torrentio\n%s", resTag)
 	if res.IsUsenet() {

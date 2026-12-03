@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -113,6 +112,31 @@ type TVGoEngine struct {
 
 	// tmdbLangs are the languages a show's localized name is fetched in.
 	tmdbLangs []string
+
+	// usenet says whether a show may be searched on Usenet (usenet.tv, or usenet.anime for an
+	// anime show); nil is never. releaseFiles reads a filed release's own file names, for the
+	// numbering guard; nil leaves it to TMDB's numbers.
+	usenet       func(anime bool) bool
+	releaseFiles ReleaseFilesFunc
+	// usenetRefused keeps the Usenet releases an add refused out for usenetRefusedTTL;
+	// usenetDown stops the show's Usenet tries once Usenet was unavailable (reset per show).
+	usenetRefused map[string]time.Time
+	usenetDown    bool
+	// usenetDatedAfter: a Usenet release named by air date is filed only when it aired after
+	// this (the daily show's last search); zero files none (no backfill). Per show.
+	usenetDatedAfter time.Time
+
+	// showNumbers is TMDB's numbering of the seasons of the show being searched, read where in
+	// doubt (nil: TMDB could not say); datedSeen, a release of it was numbered by air date.
+	showNumbers map[int]*seasonNumbers
+	datedSeen   bool
+	// lockedSeasons are the show's seasons the numbering guard leaves for a hand re-file.
+	lockedSeasons map[int]bool
+
+	numbersMu   sync.Mutex
+	numbers     map[[2]int]*seasonNumbers // TMDB's numbering per (show, season), per run
+	sourceFiles map[string][]FileStat     // a release's files by hash, per run
+	daily       map[int]dailyState        // without a DB (tests)
 }
 
 // TVEpisodeEntry is a single entry in the TV episode registry.
@@ -166,6 +190,9 @@ type TVEngineConfig struct {
 	MaxSeasons    int
 	AudioRegistry library.AudioRegistry
 	Release       ReleaseFunc
+	// Usenet and ReleaseFiles: see TVSyncerConfig.
+	Usenet       func(anime bool) bool
+	ReleaseFiles ReleaseFilesFunc
 }
 
 // TV thresholds
@@ -174,7 +201,9 @@ const (
 	// tvMinEpisodePerMinute and tvMinEpisodeFloor lower it for short shows (see minEpisodeSize).
 	tvMinEpisodePerMinute = 20 << 20
 	tvMinEpisodeFloor     = 400 << 20
-	tvMaxEpisodeSize      = 32212254720 // 30GB
+	// tvMinEpisode720PerMinute is TRaSH's 720p minimum, 10 MB a minute (see minEpisodeSize).
+	tvMinEpisode720PerMinute = 10 << 20
+	tvMaxEpisodeSize         = 32212254720 // 30GB
 	// tvShowMatchEnforce turns the contents check from reporting into rejecting.
 	// Enabled 2026-08-21 after a full 100-show run: 19 torrents inspected, zero
 	// false rejects. A torrent that reaches here has already been downloaded, so
@@ -187,7 +216,6 @@ const (
 )
 
 var (
-	reTV4K    = regexp.MustCompile(`(?i)2160p|4k|uhd`)
 	reTV1080p = regexp.MustCompile(`(?i)1080p`)
 	// \b treats "_" as a word char, so "\bhdr\b" misses "_HDR_" - use a custom boundary.
 	reTVHDR          = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9])hdr(?:$|[^A-Za-z0-9])|hdr10\+?`)
@@ -198,6 +226,7 @@ var (
 	reTVFullpack     = regexp.MustCompile(`(?i)\b(season|complete|full|pack)\b`)
 	reTVRange        = regexp.MustCompile(`(?i)s\d+e\d+\s*-\s*e?\d+`)
 	reTVMultiEp      = regexp.MustCompile(`(?i)s\d+e\d+`)
+	reTVMultiEpTag   = regexp.MustCompile(`(?i)s\d+e\d+(?:[-. ]?e\d+)+\b`) // S01E01E02, S01E01-E02
 	reTVSeason       = regexp.MustCompile(`\.s\d{2}\.`)
 	reTVSeasonP      = regexp.MustCompile(`\ss\d{2}\s*\(`)
 	reTVSpecialTitle = regexp.MustCompile(`(?i)\b(special|christmas|bonus|extra|ova)\b`)
@@ -358,6 +387,8 @@ func NewTVGoEngine(cfg TVEngineConfig, db *metadb.DB) *TVGoEngine {
 		weights:          cfg.Weights,
 		maxSeasons:       cfg.MaxSeasons,
 		tmdbLangs:        TMDBEpisodeLanguages(cfg.Language.PreferredFlags),
+		usenet:           cfg.Usenet,
+		releaseFiles:     cfg.ReleaseFiles,
 	}
 
 	e.registry = map[string]TVEpisodeEntry{} // read from the database at each run
@@ -477,6 +508,7 @@ func (e *TVGoEngine) Run(ctx context.Context) error {
 	e.stats = TVSyncStats{}
 	e.deadEpisodeKeys = make(map[string]bool)
 	e.deadPackHashes = make(map[string]bool)
+	e.resetNumbering()
 	if err := e.prepareRegistry(); err != nil {
 		return err
 	}
@@ -946,10 +978,46 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 		return nil
 	}
 
+	// The numbering guard (P12 item 4, owner decision 3: no learned offsets): a season whose
+	// incumbents disagree with TMDB's numbering, or carry none, gets nothing filed
+	// automatically. It is listed on the series drawer for a hand re-file.
+	showKey := library.ShowKey(showName, show.FirstAirDate)
+	folder := filepath.Base(library.ShowDir(e.showDir(show), showName, show.FirstAirDate))
+	e.usenetDown, e.datedSeen, e.lockedSeasons = false, false, map[int]bool{}
+	for s := startSeason; s <= endSeason; s++ {
+		if skippedSeasons[s] {
+			continue
+		}
+		var nums *seasonNumbers
+		if count := seasonCount(details, s); e.registryPastCount(showKey, s, count) {
+			nums = e.seasonNumbering(ctx, show.ID, s)
+		}
+		why := e.seasonNumberingDiffers(showKey, s, nums)
+		noteRefile(folder, s, why)
+		if why != "" {
+			e.logger.Printf("  [Numbering] %s S%02d left for a hand re-file: %s", showName, s, why)
+			skippedSeasons[s], e.lockedSeasons[s] = true, true
+		}
+	}
+
+	if len(skippedSeasons) == endSeason-startSeason+1 {
+		return nil
+	}
+
+	// Usenet only for the seasons that lack something (P12 item 1).
+	gate, daily := e.usenetGateFor(ctx, show, details, showKey, startSeason, endSeason, skippedSeasons)
+	e.usenetDatedAfter = time.Time{}
+	if daily != nil {
+		e.usenetDatedAfter = daily.Last
+	}
+
 	// Get streams
 	t1 := time.Now()
-	streams, searched := e.getStreams(ctx, imdbID, ids.TVDB, show.ID, showName, details, seasons...)
+	streams, searched := e.getStreams(ctx, imdbID, ids.TVDB, show.ID, showName, details, gate, seasons...)
 	e.logger.Printf("  getStreams: %v (%d streams)", time.Since(t1).Round(time.Millisecond), len(streams))
+	e.recordDaily(show.ID, daily, gate, searched)
+	knownTitles := e.showKnownTitles(ctx, show.ID, details)
+	streams = keepUsenetNamed(streams, knownTitles)
 	if len(streams) == 0 {
 		return searched
 	}
@@ -965,7 +1033,7 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 	e.resolvedSeasons = make(map[int]bool)
 	e.triedHashes = make(map[string]bool)
 	for _, s := range streams {
-		if s.Hash != "" {
+		if s.Hash != "" && s.Source != "usenet" {
 			e.resolvedSeasons[s.Season] = true
 		}
 	}
@@ -976,8 +1044,6 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 			tmdbSeasonEps[sd.SeasonNumber] = sd.EpisodeCount
 		}
 	}
-
-	knownTitles := e.showKnownTitles(ctx, show.ID, details)
 
 	// Process fullpacks first
 	fpCount := 0
@@ -1071,14 +1137,20 @@ type TVStream struct {
 	Hash          string
 	IsFullpack    bool
 	IsPartialPack bool
-	QualityScore  int
-	Season        int
-	EpisodeNum    int
-	Seeders       int
-	SizeGB        float64
-	Priority      int
-	DownloadURL   string // the indexer's link, for the .torrent of the release picked
-	Source        string // "torrent" or "usenet"
+	// QualityScore is the release alone: what the registry stores and upgrades compare.
+	// Availability is the seeder tier, or usenet_score for Usenet. Priority adds both and the
+	// pack bonus, and orders the candidates.
+	QualityScore int
+	Availability int
+	Season       int
+	EpisodeNum   int
+	Seeders      int
+	SizeGB       float64
+	Priority     int
+	DownloadURL  string // the indexer's link, for the .torrent of the release picked
+	Source       string // "torrent" or "usenet"
+	ByID         bool   // an id search returned it; one found by text is checked by name
+	AirDate      string // a daily show's release named by date (2006-01-02) instead of SxxEyy
 }
 
 // seasonWindow returns how many trailing seasons to consider. A configured
@@ -1114,7 +1186,16 @@ type seasonSearch struct {
 // seasons, when non-empty, replaces the default window (seasonWindow): the reaper
 // needs the seasons a dead release actually covers, which for an old pack are
 // nowhere near the end of the show.
-func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdbID int, showName string, details *tmdb.TVDetail, seasons ...int) ([]TVStream, map[int]seasonSearch) {
+// usenetGate is the part of a show's search that may reach the Usenet indexers (P12 item 1):
+// the zero value lets every season through (a Library search); off none; seasons only those;
+// daily, for a daily show, the episodes of those air dates.
+type usenetGate struct {
+	off     bool
+	seasons []int
+	daily   []time.Time
+}
+
+func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdbID int, showName string, details *tmdb.TVDetail, gate usenetGate, seasons ...int) ([]TVStream, map[int]seasonSearch) {
 	numSeasons := details.NumberOfSeasons
 	if numSeasons == 0 {
 		numSeasons = 5
@@ -1171,8 +1252,12 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdb
 		}
 		// Releases listed without a hash are resolved only when picked (or to learn
 		// whether a season is covered, below), not all up front.
-		streams, status, err := e.prowlarr.FetchQuery(ctx, prowlarr.Query{Type: "series", IMDb: imdbID, TVDB: tvdbID,
-			Title: showName, Seasons: targetSeasons, ExtraTags: e.extraTags}, nil)
+		q := prowlarr.Query{Type: "series", IMDb: imdbID, TVDB: tvdbID, Title: showName, Seasons: targetSeasons,
+			ExtraTags: e.extraTags, NoUsenet: gate.off, UsenetSeasons: gate.seasons, Daily: gate.daily}
+		if gate.seasons != nil && len(gate.seasons) == 0 && len(gate.daily) == 0 {
+			q.NoUsenet = true
+		}
+		streams, status, err := e.prowlarr.FetchQuery(ctx, q, nil)
 		complete := status.Complete
 		prowlarrStrict = status.Strict
 		if err != nil {
@@ -1206,10 +1291,17 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdb
 	// one gives a usable hash; otherwise it stays uncovered and the fallback runs, as
 	// when every hash was resolved up front. Links that failed are dropped, as they were
 	// then, so processShow does not fetch them again.
+	// A season's numbering, read from TMDB only where it is in doubt (numberingSuspect).
+	numbering := func(season int) *seasonNumbers { return e.seasonNumbering(ctx, tmdbID, season) }
+	nb := tvNumbering{details: details, showKey: library.ShowKey(showName, details.FirstAirDate), numbering: numbering}
+	e.showNumbers = map[int]*seasonNumbers{}
+
+	// Covered by torrents only: a Usenet release never makes a season searched (design Q2,
+	// rule 2), so it never lets the reaper drop a pack.
 	covered := make(map[int]bool)
-	classified := e.classifyAndFilter(allStreams, startSeason, endSeason, airedSeasonEps)
+	classified := e.classifyAndFilter(allStreams, startSeason, endSeason, airedSeasonEps, nb)
 	for _, c := range classified {
-		if c.Hash != "" {
+		if c.Hash != "" && c.Source != "usenet" {
 			covered[c.Season] = true
 		}
 	}
@@ -1217,7 +1309,7 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdb
 	coverTries := make(map[int]int)
 	failedLinks := make(map[string]bool)
 	for _, c := range classified {
-		if covered[c.Season] || c.Hash != "" || coverTries[c.Season] >= tvCoverResolveTries {
+		if covered[c.Season] || c.Hash != "" || c.Source == "usenet" || coverTries[c.Season] >= tvCoverResolveTries {
 			continue
 		}
 		coverTries[c.Season]++
@@ -1260,6 +1352,9 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdb
 	// even if classifyStream would discard it.
 	rawSeen := make(map[int]bool)
 	for _, st := range allStreams {
+		if st.IsUsenet() {
+			continue // a Usenet answer never says a season exists (design Q2, rule 2)
+		}
 		if span := e.extractSeasonSpan(st.Title); span != nil {
 			for season := span[0]; season <= span[1]; season++ {
 				rawSeen[season] = true
@@ -1331,7 +1426,15 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdb
 		e.logger.Printf("    Torrentio fallback for S%v: %d streams total from %d eps in %v", missing, len(allStreams), epsFetched, time.Since(tt).Round(time.Millisecond))
 	}
 
-	return e.classifyAndFilter(allStreams, startSeason, endSeason, airedSeasonEps), seasonComplete
+	return e.classifyAndFilter(allStreams, startSeason, endSeason, airedSeasonEps, nb), seasonComplete
+}
+
+// tvNumbering is what classifyAndFilter needs of a show to number its releases: TMDB's details
+// and, on demand, a season's TMDB numbering.
+type tvNumbering struct {
+	details   *tmdb.TVDetail
+	showKey   string
+	numbering func(season int) *seasonNumbers
 }
 
 // classifyAndFilter runs classifyStream on each raw stream and keeps only those matching the
@@ -1343,21 +1446,50 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdb
 // season, and the Torrentio fallback is the cheaper way to fill it.
 const tvCoverResolveTries = 3
 
-func (e *TVGoEngine) classifyAndFilter(streams []prowlarr.Stream, startSeason, endSeason int, tmdbSeasonEps map[int]int) []TVStream {
-	var classified []TVStream
+func (e *TVGoEngine) classifyAndFilter(streams []prowlarr.Stream, startSeason, endSeason int, tmdbSeasonEps map[int]int, nb tvNumbering) []TVStream {
+	var all []TVStream
+	suspect := map[int]bool{}
 	for _, s := range streams {
 		c := e.classifyStream(s)
 		if c == nil {
 			continue
 		}
+		if c.AirDate != "" && !e.mapAirDate(c, startSeason, endSeason, nb) {
+			continue
+		}
+		if maxEp, ok := tmdbSeasonEps[c.Season]; ok && !c.IsFullpack && c.EpisodeNum > maxEp {
+			suspect[c.Season] = true
+		}
+		all = append(all, *c)
+	}
+	var classified []TVStream
+	for i := range all {
+		c := &all[i]
 		if c.Season < startSeason || c.Season > endSeason {
 			continue
 		}
-		// Reject single-episode streams beyond TMDB's canonical episode count
-		if !c.IsFullpack && c.EpisodeNum > 0 {
-			if maxEp, ok := tmdbSeasonEps[c.Season]; ok && c.EpisodeNum > maxEp {
+		// The numbering guard: where TMDB's numbering is in doubt (a number past its count, an
+		// absolute season), a single must carry one of TMDB's numbers for the season: ONE PIECE
+		// S23E1157 is taken, S23E07 refused. Elsewhere, a single past TMDB's count is refused.
+		maxEp, known := tmdbSeasonEps[c.Season]
+		single := !c.IsFullpack && c.EpisodeNum > 0 && c.AirDate == ""
+		var n *seasonNumbers
+		if nb.numbering != nil && known && (suspect[c.Season] || numberingSuspect(nb.details, c.Season) ||
+			e.registryPastCount(nb.showKey, c.Season, seasonCount(nb.details, c.Season))) {
+			var done bool
+			if n, done = e.showNumbers[c.Season]; !done {
+				n = nb.numbering(c.Season)
+				e.showNumbers[c.Season] = n
+			}
+		}
+		switch {
+		case !single:
+		case n != nil:
+			if !n.acceptsAired(c.EpisodeNum, maxEp, time.Now()) {
 				continue
 			}
+		case known && c.EpisodeNum > maxEp:
+			continue
 		}
 		span := e.extractSeasonSpan(c.Title)
 		if span != nil && span[0] < startSeason {
@@ -1395,19 +1527,33 @@ func (e *TVGoEngine) classifyStream(s prowlarr.Stream) *TVStream {
 		return nil
 	}
 
-	seeders := e.extractSeeders(title)
-	qualityScore := e.calculateQualityScore(fullText, seeders, e.weights)
-
-	if qualityScore == 0 {
+	// CAM, telesync, screener and workprint, as the movie filter (gap G9): Torrentio's
+	// qualityfilter kept them out before.
+	if reMGarbage.MatchString(fullText) {
 		return nil
 	}
 
-	is4K := reTV4K.MatchString(fullText)
+	usenet := s.IsUsenet()
+	if usenet && e.isUsenetRefused(s.InfoHash) {
+		return nil
+	}
+	seeders := 0
+	if !usenet {
+		seeders = e.extractSeeders(title)
+	}
+	qualityScore, ok := e.tvQuality(fullText)
+	availability := e.tvAvailability(seeders, usenet)
+	if !ok || qualityScore+availability == 0 {
+		return nil
+	}
+
+	// A Usenet release has no seeders: it skips min_seeders (gap G10).
+	is4K := is4KName(fullText)
 	minReq := e.weights.MinSeeders4K
 	if !is4K {
 		minReq = e.weights.MinSeeders
 	}
-	if seeders < minReq {
+	if !usenet && seeders < minReq {
 		return nil
 	}
 
@@ -1416,11 +1562,19 @@ func (e *TVGoEngine) classifyStream(s prowlarr.Stream) *TVStream {
 	}
 
 	isFullpack := e.isFullpack(title)
+	// A Usenet release is filed from one NZB holding one video: a pack or a multi-episode
+	// release would cost a grab only to be refused (usenet.FromNZB).
+	if usenet && (isFullpack || reTVMultiEpTag.MatchString(firstLine(title))) {
+		return nil
+	}
 	season := e.extractSeason(title)
 	episodeNum := 0
+	airDate := ""
 	if !isFullpack {
 		if m := reTVEpNum.FindStringSubmatch(title); m != nil {
 			episodeNum, _ = strconv.Atoi(m[2])
+		} else if airDate = releaseAirDate(title); airDate != "" {
+			season = 0 // numbered from TMDB's air dates (mapDatedStreams)
 		}
 	}
 	isPartialPack := false
@@ -1443,26 +1597,35 @@ func (e *TVGoEngine) classifyStream(s prowlarr.Stream) *TVStream {
 		IsFullpack:    isFullpack,
 		IsPartialPack: isPartialPack,
 		QualityScore:  qualityScore,
+		Availability:  availability,
 		Season:        season,
 		EpisodeNum:    episodeNum,
 		Seeders:       seeders,
 		SizeGB:        s.SizeGB,
-		Priority:      qualityScore + priorityBonus,
+		Priority:      qualityScore + availability + priorityBonus,
 		DownloadURL:   s.DownloadURL,
 		Source:        streamSource(s),
+		ByID:          s.ByID,
+		AirDate:       airDate,
 	}
 }
 
-func (e *TVGoEngine) calculateQualityScore(text string, seeders int, w config.TVWeights) int {
+// tvQuality scores a release for quality alone with the TV profile; false when its resolution
+// is unknown, or 720p while the profile's res_720p is 0.
+func (e *TVGoEngine) tvQuality(text string) (int, bool) {
+	w := e.weights
 	t := strings.ToLower(text)
 	score := 0
 
-	if reTV4K.MatchString(t) {
+	switch {
+	case is4KName(t):
 		score += w.Res4K
-	} else if reTV1080p.MatchString(t) {
+	case reTV1080p.MatchString(t):
 		score += w.Res1080p
-	} else {
-		return 0
+	case is720Name(t) && w.Res720p > 0:
+		score += w.Res720p
+	default:
+		return 0, false
 	}
 
 	if reTVDV.MatchString(t) {
@@ -1481,15 +1644,29 @@ func (e *TVGoEngine) calculateQualityScore(text string, seeders int, w config.TV
 		score += w.PreferredLanguage
 	}
 
-	if seeders >= 100 {
-		score += w.SeederTier100
-	} else if seeders >= 50 {
-		score += w.SeederTier50
-	} else if seeders >= 20 {
-		score += w.SeederTier20
-	}
+	return score, true
+}
 
-	return score
+// tvAvailability is the seeder tier of a torrent, or the profile's Usenet value.
+func (e *TVGoEngine) tvAvailability(seeders int, usenet bool) int {
+	w := e.weights
+	switch {
+	case usenet:
+		return w.Usenet()
+	case seeders >= 100:
+		return w.SeederTier100
+	case seeders >= 50:
+		return w.SeederTier50
+	case seeders >= 20:
+		return w.SeederTier20
+	}
+	return 0
+}
+
+// isUsenetRefused reports a Usenet release an add refused less than usenetRefusedTTL ago.
+func (e *TVGoEngine) isUsenetRefused(id string) bool {
+	at, ok := e.usenetRefused[strings.ToLower(id)]
+	return ok && time.Since(at) < usenetRefusedTTL
 }
 
 func (e *TVGoEngine) isFullpack(title string) bool {
@@ -1599,6 +1776,9 @@ func (e *TVGoEngine) pickedMagnet(ctx context.Context, stream TVStream, title st
 // show is anime. It is passed rather than read from the engine because the
 // choice is per show, and processShow is the only place that knows which.
 func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB, targetDir string, stream TVStream, firstAirDate string, knownTitles []string) int {
+	if stream.Source == "usenet" {
+		return 0 // classifyStream keeps Usenet packs out: one NZB is filed as one video
+	}
 	magnet, ok := e.pickedMagnet(ctx, stream, stream.Title)
 	if !ok {
 		return 0
@@ -1640,6 +1820,14 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB, ta
 	for _, vf := range videoFiles {
 		season, episode, last := library.ParseEpisodeRange(filepath.Base(vf.Path))
 		if season == 0 && episode == 0 {
+			continue
+		}
+		// The numbering guard: no file into a season left for a hand re-file, and in a
+		// season whose TMDB numbering was read, only TMDB's numbers.
+		if e.lockedSeasons[season] {
+			continue
+		}
+		if n, ok := e.showNumbers[season]; ok && n != nil && !n.accepts(episode) {
 			continue
 		}
 
@@ -1694,12 +1882,15 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB, ta
 // processSingle returns the episodes it created and whether it reached the swarm for this release.
 func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targetDir string, stream TVStream, firstAirDate string, knownTitles []string) (int, bool) {
 	title := stream.Title
-	m := reTVEpNum.FindStringSubmatch(title)
-	if len(m) < 3 {
+	// The episode classifyStream read (SxxEyy) or the air date mapped to TMDB's.
+	episode, season := stream.EpisodeNum, stream.Season
+	if episode <= 0 || season <= 0 || e.lockedSeasons[season] {
 		return 0, false
 	}
-	episode, _ := strconv.Atoi(m[2])
-	season := stream.Season
+	usenet := stream.Source == "usenet"
+	if usenet && e.usenetDown {
+		return 0, false
+	}
 
 	key := e.episodeKey(showName, firstAirDate, season, episode)
 
@@ -1721,6 +1912,9 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 		return 0, true
 	}
 	hash, err := e.gostorm.AddTorrent(ctx, magnet, title)
+	if usenet && err != nil {
+		e.usenetAddFailed(stream.Hash, title, err)
+	}
 	if err != nil || hash == "" {
 		return 0, true
 	}
@@ -1819,13 +2013,9 @@ func (e *TVGoEngine) getCompleteSeasons(showName, firstAirDate string, details *
 		// a bare prefix counts every show whose name starts the same way, and "ted"
 		// would be filled in by "tedlasso" (nine such pairs in production).
 		prefix := fmt.Sprintf("%s_s%02de", normalized, sn)
-		absolute := false
 		for key, entry := range e.registry {
 			if !strings.HasPrefix(key, prefix) {
 				continue
-			}
-			if ep, _ := strconv.Atoi(key[len(prefix):]); ep > expected {
-				absolute = true
 			}
 			// A dead episode does not count towards its season: leaving it in would keep
 			// the season "complete", and the cascade below would skip the very search
@@ -1834,14 +2024,10 @@ func (e *TVGoEngine) getCompleteSeasons(showName, firstAirDate string, details *
 				scores = append(scores, entry.QualityScore)
 			}
 		}
-		// An episode numbered past TMDB's count means the season is numbered absolutely,
-		// as ONE PIECE's S23E1156 is. Releases number it from 1, so the sync would file
-		// an episode it already has under a second number (S23E19 beside S23E1174). The
-		// season is left to the Library API, which files by TMDB's numbers.
-		if absolute {
-			complete[sn] = math.Inf(1)
-			continue
-		}
+		// A season numbered absolutely (ONE PIECE's S23E1156) used to be skipped here, since
+		// releases numbered from 1 would file an episode it already has under a second number.
+		// The numbering guard (processShow, classifyAndFilter) takes it now: a release must
+		// carry one of TMDB's numbers, and rows TMDB does not number lock the season.
 		if len(scores) >= expected {
 			sum := 0
 			for _, s := range scores {
@@ -2088,8 +2274,20 @@ func (e *TVGoEngine) cleanupOrphanedTorrents(ctx context.Context) int {
 // median 57 MiB/min, 5% of the episodes under 20. So long shows keep the 1 GiB floor and a
 // half-hour one takes ~560 MiB, which still keeps out the 11-16 MiB/min packs that replaced
 // larger singles when the floor was lower.
-func (e *TVGoEngine) minEpisodeSize(string) int64 {
+//
+// A 720p release (only filed when the profile's res_720p is on) takes TRaSH's 720p minimum
+// instead, with no 400 MiB clamp: 10 MB a minute, the lowest of HDTV-720p, WEBRip-720p and
+// WEBDL-720p (Bluray-720p is 17.1) in TRaSH Guides' Sonarr quality sizes, trash_id
+// bef99584217af744e404ed44a33af589, https://github.com/TRaSH-Guides/Guides/blob/1a8f42d/docs/json/sonarr/quality-size/series.json
+// (the "Sonarr-Quality-Settings-File-Size" guide). A 24-minute anime episode then needs 240 MiB.
+func (e *TVGoEngine) minEpisodeSize(title string) int64 {
 	if e.showMinutes <= 0 {
+		return tvMinEpisodeSize
+	}
+	if is720Name(firstLine(title)) {
+		if floor := int64(e.showMinutes) * tvMinEpisode720PerMinute; floor < tvMinEpisodeSize {
+			return floor
+		}
 		return tvMinEpisodeSize
 	}
 	floor := int64(e.showMinutes) * tvMinEpisodePerMinute

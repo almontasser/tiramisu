@@ -427,7 +427,9 @@ func (e *WatchlistGoEngine) getStreams(ctx context.Context, imdbID, title string
 	var streams []prowlarr.Stream
 	if e.prowlarr != nil {
 		// Hashes are resolved for the release the loop picks, not for every candidate.
-		ps, _, err := e.prowlarr.FetchCandidates(ctx, imdbID, "movie", title, year, nil)
+		// No Usenet: the watchlist gates on seeders, which a Usenet release has none of, so
+		// asking the Usenet indexers would only spend their requests.
+		ps, _, err := e.prowlarr.FetchQuery(ctx, prowlarr.Query{Type: "movie", IMDb: imdbID, Title: title, Year: year, NoUsenet: true}, nil)
 		if err != nil {
 			e.logger.Printf("Prowlarr search failed for %s: %v", title, err)
 		}

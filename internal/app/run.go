@@ -739,9 +739,9 @@ func Run(version string) {
 		// Start midnight log truncation
 		engines.StartLogTruncator(logsDir, backgroundStopChan)
 
-		// The TV and anime jobs run the same engine, each over its own series.
-		newSeriesSyncer := func(name, logsDir string, mode func() engines.TVSyncMode) scheduler.Syncer {
-			return engines.NewTVSyncer(engines.TVSyncerConfig{
+		// The TV and anime jobs run the same engine, each over its own series; the feed too.
+		seriesConfig := func(name, logsDir string, mode func() engines.TVSyncMode) engines.TVSyncerConfig {
+			return engines.TVSyncerConfig{
 				Name:            name,
 				Mode:            mode,
 				GoStormURL:      gc().GoStormBaseURL,
@@ -767,7 +767,12 @@ func Run(version string) {
 				AudioRegistry:   audioOwnershipRegistry(),
 				Release:         releaseTorrent,
 				InvalidatePath:  invalidateSyncRemovedPath,
-			})
+				Usenet:          usenetForShows,
+				ReleaseFiles:    releaseFiles,
+			}
+		}
+		newSeriesSyncer := func(name, logsDir string, mode func() engines.TVSyncMode) scheduler.Syncer {
+			return engines.NewTVSyncer(seriesConfig(name, logsDir, mode))
 		}
 
 		syncers := map[string]scheduler.Syncer{
@@ -795,6 +800,8 @@ func Run(version string) {
 						libraryRef.Load().AutoCollect(ctx, oc.MinAgeDays, oc.MaxPerRun)
 					}
 				},
+				Usenet:       func() bool { return gc().Usenet.Movies },
+				ReleaseFiles: releaseFiles,
 			}),
 			// While the anime job is enabled, the TV job leaves anime to it; while it
 			// is not, the TV job covers both, as upstream does. The scheduler never
@@ -958,7 +965,7 @@ func Run(version string) {
 			globalTorrentRemover.SetRelease(libMgr.ReleaseIfUnused)
 		}
 		library.NewHandler(libMgr).Mount(http.DefaultServeMux)
-		lv := libraryview.Register(http.DefaultServeMux, libraryview.Deps{Cache: stateDB, LocalChange: libMgr.LocalChange, Library: libMgr, DB: stateDB, Logf: logger.Printf, MediaServer: func() (string, string) { return gc().MediaServerType, gc().Plex.URL }, TMDBKey: func() string { return gc().TMDBAPIKey }, PosterDir: filepath.Join(GetStateDir(), "posters"), Remove: libMgr.Remove, TV: func() any { return sched.Job("tv") }, TVHeld: func() string { return sched.Held("tv") }, BlacklistHash: func(h string) error { return globalTorrentRemover.BlacklistHash(h) }})
+		lv := libraryview.Register(http.DefaultServeMux, libraryview.Deps{Cache: stateDB, LocalChange: libMgr.LocalChange, Library: libMgr, DB: stateDB, Logf: logger.Printf, MediaServer: func() (string, string) { return gc().MediaServerType, gc().Plex.URL }, TMDBKey: func() string { return gc().TMDBAPIKey }, PosterDir: filepath.Join(GetStateDir(), "posters"), Remove: libMgr.Remove, TV: func() any { return sched.Job("tv") }, TVHeld: func() string { return sched.Held("tv") }, BlacklistHash: func(h string) error { return globalTorrentRemover.BlacklistHash(h) }, Refile: engines.RefileSeasons})
 		mcp.Register(http.DefaultServeMux, mcp.Deps{
 			Library:   libMgr,
 			Config:    gc,

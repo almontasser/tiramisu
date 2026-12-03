@@ -154,7 +154,9 @@ func (e *TVGoEngine) dropReplacedPack(ctx context.Context, pack deadPack, search
 	}
 	for _, season := range pack.Seasons {
 		got := searched[season]
-		if !got.Complete {
+		// A drop without replacement needs every targeted indexer to have answered
+		// (Strict), not only one per query (design Q2, rule 3).
+		if !got.Complete || !got.Strict {
 			e.logger.Printf("[TVSync] Dead release %s: season %d was not conclusively searched, keeping every stub",
 				pack.Hash[:8], season)
 			return

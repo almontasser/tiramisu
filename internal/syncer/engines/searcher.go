@@ -64,8 +64,8 @@ type SearchConfig struct {
 	// (overrides.prowlarr.extra_tags, REST and MCP only).
 	ExtraTags []string
 	// Allow720pMovies and Allow720pTV are overrides.movies.allow_720p and
-	// overrides.tv.allow_720p: a 720p tier for this search only. Decoded and kept here; the
-	// release-selection profile (P12) applies them.
+	// overrides.tv.allow_720p: a 720p tier for this search only. ApplyOverrides turns them
+	// into the profile's res_720p (allow720pScore when the profile has none).
 	Allow720pMovies bool
 	Allow720pTV     bool
 }
@@ -212,7 +212,7 @@ func NewMovieSearcher(cfg SearchConfig) *MovieSearcher {
 }
 
 func (s *MovieSearcher) Search(ctx context.Context, imdb, title string, year int) (SearchResult, error) {
-	streams, search, err := s.engine.getMovieStreams(ctx, imdb, title, year)
+	streams, search, err := s.engine.getMovieStreams(ctx, imdb, title, year, true)
 	if err != nil {
 		return SearchResult{}, err
 	}
@@ -220,7 +220,7 @@ func (s *MovieSearcher) Search(ctx context.Context, imdb, title string, year int
 	for _, m := range streams {
 		out.Candidates = append(out.Candidates, Candidate{
 			Hash: m.Hash, Name: firstLine(m.Title), ReleaseTitle: m.Title, DownloadURL: m.DownloadURL, Source: m.Source,
-			SizeGB: m.SizeGB, Seeders: m.Seeders, Is4K: m.Is4K, Score: m.QualityScore, QualityScore: m.QualityScore,
+			SizeGB: m.SizeGB, Seeders: m.Seeders, Is4K: m.Is4K, Score: m.Priority, QualityScore: m.QualityScore,
 		})
 	}
 	finishCandidates(ctx, s.engine.prowlarr, &out, func(h string) bool {
@@ -280,7 +280,11 @@ func (s *ShowSearcher) Search(ctx context.Context, imdb string, tmdbID int, seas
 			imdb = ids.IMDb
 		}
 	}
-	streams, searched := s.engine.getStreams(ctx, imdb, tvdb, tmdbID, name, details, seasons...)
+	// A search the user starts asks Usenet for every season and lists its dated releases of
+	// any day: the syncs' gating and no-backfill rule are theirs alone.
+	s.engine.usenetDatedAfter = time.Unix(0, 0)
+	streams, searched := s.engine.getStreams(ctx, imdb, tvdb, tmdbID, name, details, usenetGate{}, seasons...)
+	streams = keepUsenetNamed(streams, known)
 	sort.SliceStable(streams, func(i, j int) bool { return streams[i].Priority > streams[j].Priority })
 
 	out := SearchResult{
@@ -296,7 +300,7 @@ func (s *ShowSearcher) Search(ctx context.Context, imdb string, tmdbID int, seas
 	for _, t := range streams {
 		out.Candidates = append(out.Candidates, Candidate{
 			Hash: t.Hash, Name: firstLine(t.Title), ReleaseTitle: t.Title, DownloadURL: t.DownloadURL, Source: t.Source,
-			SizeGB: t.SizeGB, Seeders: t.Seeders, Is4K: reTV4K.MatchString(t.Title),
+			SizeGB: t.SizeGB, Seeders: t.Seeders, Is4K: is4KName(t.Title),
 			Season: t.Season, Episode: t.EpisodeNum, Score: t.Priority, QualityScore: t.QualityScore,
 		})
 	}
@@ -337,8 +341,13 @@ type ProwlarrOverride struct {
 	ExtraTags []string `json:"extra_tags"`
 }
 
-// movieOverride and tvOverride are a profile's fields plus allow_720p, which has no profile
-// field yet: the release-selection profile (P12) gives it one.
+// allow720pScore is res_720p for a search whose override sets allow_720p while the profile
+// rejects 720p (res_720p 0). A derived value (release-selection.md, gap G7): a 720p release
+// then never beats a non-DV 1080p one, and is upgraded once a 1080p release appears.
+const allow720pScore = 500
+
+// movieOverride and tvOverride are a profile's fields plus allow_720p, which turns the
+// profile's res_720p on for the search (res_720p may also be set directly).
 type movieOverride struct {
 	*config.MovieWeights
 	Allow720p *bool `json:"allow_720p"`
@@ -359,6 +368,10 @@ func ApplyOverrides(base SearchConfig, raw json.RawMessage) (SearchConfig, *Over
 	if err := strictDecode(trimmed, &o); err != nil {
 		return base, nil, fmt.Errorf("overrides: %w", err)
 	}
+	// The profiles share their usenet_score pointers with the live config, and decoding into
+	// a pointer writes through it: copy them, as the language slices below.
+	base.MovieWeights.UsenetScore = clonePtr(base.MovieWeights.UsenetScore)
+	base.TVWeights.UsenetScore = clonePtr(base.TVWeights.UsenetScore)
 	mo := movieOverride{MovieWeights: &base.MovieWeights}
 	if err := mergeInto(o.Movies, &mo); err != nil {
 		return base, nil, fmt.Errorf("overrides.movies: %w", err)
@@ -366,12 +379,18 @@ func ApplyOverrides(base SearchConfig, raw json.RawMessage) (SearchConfig, *Over
 	if mo.Allow720p != nil {
 		base.Allow720pMovies = *mo.Allow720p
 	}
+	if base.Allow720pMovies && base.MovieWeights.Res720p <= 0 {
+		base.MovieWeights.Res720p = allow720pScore
+	}
 	to := tvOverride{TVWeights: &base.TVWeights}
 	if err := mergeInto(o.TV, &to); err != nil {
 		return base, nil, fmt.Errorf("overrides.tv: %w", err)
 	}
 	if to.Allow720p != nil {
 		base.Allow720pTV = *to.Allow720p
+	}
+	if base.Allow720pTV && base.TVWeights.Res720p <= 0 {
+		base.TVWeights.Res720p = allow720pScore
 	}
 	// base shares its slices with the live config, and decoding into a slice reuses its
 	// backing array: copy them, or a one-search override rewrites the sync's languages.
@@ -406,4 +425,12 @@ func strictDecode(raw []byte, dst any) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	return dec.Decode(dst)
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }

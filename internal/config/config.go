@@ -162,6 +162,25 @@ type MovieWeights struct {
 	Max4KGB              int `json:"max_4k_gb"`
 	Min1080pGB           int `json:"min_1080p_gb"`
 	Max1080pGB           int `json:"max_1080p_gb"`
+	// Res720p is the base score of a 720p release; 0 rejects 720p (the default). A search's
+	// overrides.movies.allow_720p makes it 500 for that search.
+	Res720p int `json:"res_720p"`
+	// UsenetScore is a Usenet release's availability, in place of the seeder bonus; nil is
+	// DefaultUsenetScore. Usenet skips min_seeders.
+	UsenetScore *int `json:"usenet_score,omitempty"`
+}
+
+// DefaultUsenetScore is a Usenet release's availability when the profile names none: the top
+// of the seeder scale of the recommended profiles (seeder_cap 200, seeder_tier_100 200), so
+// Usenet ties the best-seeded torrent (release-selection.md, gap G10).
+const DefaultUsenetScore = 200
+
+// Usenet is the profile's Usenet availability value.
+func (w MovieWeights) Usenet() int {
+	if w.UsenetScore == nil {
+		return DefaultUsenetScore
+	}
+	return *w.UsenetScore
 }
 
 // TVWeights holds the scoring weights and gates used by the TV engine. The seeder
@@ -184,6 +203,17 @@ type TVWeights struct {
 	// SeasonSkipScore is measured against averages of QualityScore, so it must move
 	// with the weights that build that score - a fixed number would drift off the scale.
 	SeasonSkipScore int `json:"season_skip_score"`
+	// Res720p and UsenetScore: as for movies.
+	Res720p     int  `json:"res_720p"`
+	UsenetScore *int `json:"usenet_score,omitempty"`
+}
+
+// Usenet is the profile's Usenet availability value.
+func (w TVWeights) Usenet() int {
+	if w.UsenetScore == nil {
+		return DefaultUsenetScore
+	}
+	return *w.UsenetScore
 }
 
 // QualityScoringConfig carries optional per-profile overrides. A nil profile means
@@ -554,6 +584,8 @@ func defaults() Config {
 			WatchlistSync: WatchlistSyncConfig{Enabled: true, IntervalHours: 1},
 		},
 
+		Usenet: UsenetConfig{Movies: true, TV: true, Anime: true},
+
 		MusicDiscovery: DefaultMusicDiscovery(),
 
 		TorrentioURL:     "https://torrentio.strem.fun",
@@ -757,4 +789,11 @@ type UsenetConfig struct {
 	// across every search; a request past it is skipped and its search is not strict.
 	// 0 is no limit.
 	DailyQueryBudget int `json:"daily_query_budget"`
+	// Movies, TV and Anime let each sync ask the Usenet indexers, under prowlarr.usenet: the
+	// movie sync for a film without a file or with a dead one, the TV and anime syncs for the
+	// seasons with absent or unhealthy episodes (and a daily show's episodes aired since its
+	// last search). Default true. Read at the start of every run.
+	Movies bool `json:"movies"`
+	TV     bool `json:"tv"`
+	Anime  bool `json:"anime"`
 }
