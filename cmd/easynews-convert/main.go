@@ -50,6 +50,8 @@ type options struct {
 	onlyList     []string
 	dryRun       bool
 	snapshot     string
+	readIDs      []string
+	publicIP     string
 	retryFailed  bool
 	pace         time.Duration
 	backoff      time.Duration
@@ -118,6 +120,8 @@ func parseFlags(args []string) (*options, error) {
 	fs.IntVar(&o.limit, "limit", 0, "convert at most N posts this run (0: all)")
 	fs.StringVar(&only, "only", "", "comma-separated post ids: only these, even if an earlier run gave up on them")
 	fs.BoolVar(&o.dryRun, "dry-run", false, "search and check, write nothing (the report goes to stdout)")
+	var readIDs string
+	fs.StringVar(&readIDs, "read", "", "no conversion: read the head and tail of these comma-separated ids through the store, as the server would, and exit (needs the NNTP servers)")
 	fs.StringVar(&o.snapshot, "snapshot", "", "no conversion: write what the minimal build's store lists of STATE (id, name, size, parked) to this file, after loading every served layout, and exit")
 	fs.BoolVar(&o.retryFailed, "retry-failed", false, "try again the posts an earlier run found gone, of another size, missing articles or not readable in place")
 	// Measured on this account on 2026-12-03 through jf-vpn: 64 unpaced searches got HTTP
@@ -146,6 +150,11 @@ func parseFlags(args []string) (*options, error) {
 		return nil, fmt.Errorf("one STATE directory, please")
 	}
 	o.state = fs.Arg(0)
+	for _, id := range strings.Split(readIDs, ",") {
+		if id = strings.ToLower(strings.TrimSpace(id)); id != "" {
+			o.readIDs = append(o.readIDs, id)
+		}
+	}
 	if o.report == "" {
 		o.report = filepath.Join(filepath.Dir(filepath.Clean(o.state)), "easynews-convert-report.json")
 	}
@@ -172,6 +181,12 @@ func runMain(ctx context.Context, o *options) error {
 	}
 	if o.snapshot != "" {
 		return writeSnapshot(o.state, store, o.snapshot, logf)
+	}
+	if len(o.readIDs) > 0 {
+		if err := checkIP(ctx, o, logf); err != nil {
+			return err
+		}
+		return readThrough(ctx, store, o.readIDs, logf)
 	}
 	if _, err := os.Stat(filepath.Join(o.state, "easynews.json")); err != nil {
 		return fmt.Errorf("STATE: %w", err)
@@ -220,16 +235,11 @@ func runMain(ctx context.Context, o *options) error {
 	if len(o.servers) == 0 && o.layout == nil {
 		return fmt.Errorf("no NNTP server: set USENET_SERVER_1 (and _2, _3 ...)")
 	}
-	if !o.skipIPCheck {
-		ip, err := publicIP(ctx, o.httpClient, o.ipURL)
-		if err != nil {
-			return fmt.Errorf("public IP: %w (refusing to run without knowing it)", err)
-		}
-		logf("public IP %s", ip)
-		if ip == o.forbidIP {
-			return fmt.Errorf("public IP %s is the server's own: run inside the VPN's namespace", ip)
-		}
-		r.Notes = append(r.Notes, "public IP "+ip)
+	if err := checkIP(ctx, o, logf); err != nil {
+		return err
+	}
+	if o.publicIP != "" {
+		r.Notes = append(r.Notes, "public IP "+o.publicIP)
 	}
 	if o.layout == nil {
 		if err := loginServers(ctx, o.servers, logf); err != nil {
@@ -352,6 +362,23 @@ func selectPosts(posts []usenetstore.Post, rep *report, o *options) ([]usenetsto
 		out = out[:o.limit]
 	}
 	return out, notes
+}
+
+// checkIP refuses to go on when the public IP is the forbidden one or cannot be read.
+func checkIP(ctx context.Context, o *options, logf func(string, ...any)) error {
+	if o.skipIPCheck {
+		return nil
+	}
+	ip, err := publicIP(ctx, o.httpClient, o.ipURL)
+	if err != nil {
+		return fmt.Errorf("public IP: %w (refusing to run without knowing it)", err)
+	}
+	logf("public IP %s", ip)
+	if ip == o.forbidIP {
+		return fmt.Errorf("public IP %s is the server's own: run inside the VPN's namespace", ip)
+	}
+	o.publicIP = ip
+	return nil
 }
 
 func publicIP(ctx context.Context, hc *http.Client, u string) (string, error) {

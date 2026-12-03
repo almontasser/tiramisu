@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -56,4 +58,50 @@ func writeSnapshot(state string, s *usenetstore.Store, path string, logf func(st
 	}
 	logf("snapshot: %d listed, %d served from layouts that load with the listed size, %d parked -> %s", len(out), served, parked, path)
 	return nil
+}
+
+// readThrough reads the first and the last 64 KiB of each release through the store's
+// reader, the one the server's bridge uses, and checks that the head starts like a video.
+func readThrough(ctx context.Context, s *usenetstore.Store, ids []string, logf func(string, ...any)) error {
+	const n = 64 << 10
+	failed := 0
+	for _, id := range ids {
+		ref, ok := s.Info(id)
+		read := s.Serve(id)
+		if !ok || read == nil {
+			logf("read %s: not listed", id)
+			failed++
+			continue
+		}
+		var head, tail bytes.Buffer
+		err := read(ctx, 0, n, &head)
+		if err == nil {
+			err = read(ctx, max(0, ref.Size-n), n, &tail)
+		}
+		kind := videoKind(head.Bytes())
+		switch {
+		case err != nil:
+			logf("read %s %s: %v", id, ref.Name, err)
+			failed++
+		case head.Len() != n || int64(tail.Len()) != min(n, ref.Size) || kind == "":
+			logf("read %s %s: head %d bytes (%q), tail %d bytes", id, ref.Name, head.Len(), kind, tail.Len())
+			failed++
+		default:
+			logf("read %s %s: head and tail read, %s", id, ref.Name, kind)
+		}
+	}
+	if failed > 0 {
+		return fmt.Errorf("%d of %d reads failed", failed, len(ids))
+	}
+	return nil
+}
+
+func videoKind(head []byte) string {
+	switch {
+	case bytes.HasPrefix(head, []byte{0x1a, 0x45, 0xdf, 0xa3}):
+		return "Matroska"
+	case len(head) >= 8 && string(head[4:8]) == "ftyp":
+		return "MP4"
+	}
+	return ""
 }

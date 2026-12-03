@@ -601,3 +601,27 @@ func TestSnapshot(t *testing.T) {
 		t.Errorf("snapshot %v, %d requests", refs, len(f.times))
 	}
 }
+
+// The run refuses the forbidden IP, and an IP it cannot read, before any other request.
+func TestPublicIPGate(t *testing.T) {
+	state := writeState(t, []fakePost{{"hashA", "Film.A", ".mkv", 1000}})
+	f := newFake(t)
+	ipSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/bad" {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		io.WriteString(w, "46.4.38.218\n")
+	}))
+	defer ipSrv.Close()
+	for _, path := range []string{"/", "/bad"} {
+		o := testOptions(t, f, state)
+		o.skipIPCheck, o.forbidIP, o.ipURL = false, "46.4.38.218", ipSrv.URL+path
+		if err := runMain(context.Background(), o); err == nil {
+			t.Errorf("%s: ran", path)
+		}
+	}
+	if len(f.times) != 0 {
+		t.Errorf("%d Easynews requests", len(f.times))
+	}
+}
