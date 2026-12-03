@@ -57,7 +57,7 @@ func parseRAR4(b []byte, base int64) (rarPart, error) {
 		switch typ {
 		case 0x73: // archive
 			if flags&0x0080 != 0 {
-				return rarPart{}, ErrNotStreamable // headers encrypted
+				return rarPart{}, fmt.Errorf("%w: the headers are encrypted", ErrNotStreamable)
 			}
 		case 0x74: // file
 			if size < 32 {
@@ -79,8 +79,11 @@ func parseRAR4(b []byte, base int64) (rarPart, error) {
 			if nameAt+nameLen > size {
 				return rarPart{}, fmt.Errorf("rar: file name runs past its header")
 			}
-			if flags&0x0004 != 0 || method != 0x30 {
-				return rarPart{}, ErrNotStreamable
+			if flags&0x0004 != 0 {
+				return rarPart{}, fmt.Errorf("%w: the file is encrypted", ErrNotStreamable)
+			}
+			if method != 0x30 {
+				return rarPart{}, fmt.Errorf("%w: RAR4 method 0x%02x, not stored (0x30)", ErrNotStreamable, method)
 			}
 			name := h[nameAt : nameAt+nameLen]
 			if i := bytes.IndexByte(name, 0); i >= 0 { // a Unicode name follows the ASCII one
@@ -150,7 +153,7 @@ func parseRAR5(b []byte, base int64) (rarPart, error) {
 		}
 		switch typ {
 		case 4: // archive encryption
-			return rarPart{}, ErrNotStreamable
+			return rarPart{}, fmt.Errorf("%w: the headers are encrypted", ErrNotStreamable)
 		case 2: // file
 			fflags, err := vint(b[:end], &p)
 			if err != nil {
@@ -184,8 +187,11 @@ func parseRAR5(b []byte, base int64) (rarPart, error) {
 				return rarPart{}, fmt.Errorf("rar: file name runs past its header")
 			}
 			name := string(b[p : p+int(nameLen)])
-			if (comp>>7)&7 != 0 || rar5Encrypted(b[end-int(extraSize):end]) {
-				return rarPart{}, ErrNotStreamable
+			if m := (comp >> 7) & 7; m != 0 {
+				return rarPart{}, fmt.Errorf("%w: RAR5 method %d, not stored (0)", ErrNotStreamable, m)
+			}
+			if rar5Encrypted(b[end-int(extraSize) : end]) {
+				return rarPart{}, fmt.Errorf("%w: the file is encrypted", ErrNotStreamable)
 			}
 			return rarPart{Name: name, DataOffset: base + int64(end), PackSize: int64(dataSize), UnpSize: int64(unp),
 				SplitBefore: flags&0x08 != 0, SplitAfter: flags&0x10 != 0}, nil

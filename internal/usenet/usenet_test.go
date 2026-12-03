@@ -244,6 +244,10 @@ func TestBuildRefusesWhatCannotBeReadInPlace(t *testing.T) {
 			t.Errorf("%s: built", name)
 		} else if strings.HasPrefix(name, "compressed") && !errors.Is(err, ErrNotStreamable) {
 			t.Errorf("%s: %v", name, err)
+		} else if name == "compressed rar4" && !strings.Contains(err.Error(), "method 0x33") {
+			t.Errorf("%s: %v does not name the method", name, err)
+		} else if name == "compressed rar5" && !strings.Contains(err.Error(), "method 3") {
+			t.Errorf("%s: %v does not name the method", name, err)
 		}
 	}
 }
