@@ -1989,11 +1989,12 @@
             ENGINE_ROOT_KEYS.forEach(k => {
                 let v = formData.get(k);
 
-                // Empty means "clear it" for the blocklist filter - skipping it would make
-                // the filter impossible to remove once set. Every other field keeps the
-                // original value so a blank input cannot wipe a default.
+                // Empty means "clear it" for the blocklist filter and the Torrentio URL -
+                // skipping it would make the filter impossible to remove once set, and
+                // Torrentio impossible to turn off. Every other field keeps the original
+                // value so a blank input cannot wipe a default.
                 if (v === null) return;
-                if (v === "" && k !== 'blocklist_filter') return;
+                if (v === "" && k !== 'blocklist_filter' && k !== 'torrentio_url') return;
 
                 if (k === 'log_level' || k === 'gostorm_url' || k === 'blocklist_url' ||
                     k === 'blocklist_filter' || k === 'media_server_type' ||
