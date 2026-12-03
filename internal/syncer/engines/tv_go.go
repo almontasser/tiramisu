@@ -86,6 +86,7 @@ type TVGoEngine struct {
 	focusMu    sync.Mutex
 	focusQueue []FocusRequest
 	easynewsOn bool                                // a focus run (Find missing episodes) is searching Easynews too
+	tvdbIDs    sync.Map                            // TMDB id → TVDB id, for the indexer's TV search
 	focusHook  func(context.Context, FocusRequest) // tests only
 	// showMinutes is the episode runtime of the show processShow is on, 0 when unknown.
 	showMinutes int

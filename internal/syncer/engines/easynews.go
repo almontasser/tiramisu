@@ -2,12 +2,14 @@ package engines
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 
 	"tiramisu/internal/catalog/tmdb"
 	"tiramisu/internal/easynews"
 	"tiramisu/internal/library"
+	"tiramisu/internal/newznab"
 	"tiramisu/internal/prowlarr"
 )
 
@@ -121,19 +123,23 @@ const easynewsSeederTier = 100
 // ponytail: 1080p only; a query per resolution if 4K sets are ever wanted.
 const setQuerySuffix = " 1080p"
 
-// easynewsStream is an Easynews post or set as a stream the classifiers take: it counts as fully
-// seeded, its file being on the provider's servers, not with peers.
+// easynewsStream is an Easynews post or set, or an indexer's release, as a stream the
+// classifiers take: it counts as fully seeded, its file being on the provider's servers, not
+// with peers.
 func easynewsStream(it easynews.Item, seeders int) prowlarr.Stream {
 	name := "Easynews"
-	if it.Kind == easynews.KindSet {
+	switch {
+	case it.NZB != "":
+		name = "NZBGeek"
+	case it.Kind == easynews.KindSet:
 		name = "Usenet"
 	}
 	return prowlarr.Stream{Name: name, Title: fmt.Sprintf("%s\n👤 %d", it.Filename, seeders), InfoHash: it.ID(),
 		SizeGB: float64(it.Size) / (1 << 30)}
 }
 
-// easynewsSource names a candidate's source: "usenet" for a RAR set read over NNTP, "easynews"
-// for a post read over HTTPS.
+// easynewsSource names a candidate's source: "usenet" for a RAR set or an indexer's release,
+// read over NNTP, "easynews" for a post read over HTTPS.
 func easynewsSource(id string) string {
 	if it, ok := easynews.Active.Item(id); ok && it.Kind == easynews.KindSet {
 		return "usenet"
@@ -188,23 +194,49 @@ func namesShowExactly(name string, known []string) bool {
 	return false
 }
 
-// easynewsEpisodes searches Easynews once per season and scores the episodes whose name is
-// the show's with the TV profile. Easynews posts single files, so it never offers a pack. A
-// failed season search makes that season, and the result, incomplete.
-func (e *TVGoEngine) easynewsEpisodes(ctx context.Context, name string, known []string, out *SearchResult) []TVStream {
-	if !easynews.Active.CanSearch() || name == "" {
+// easynewsEpisodes searches Easynews and the indexer once per season and scores the episodes
+// whose name is the show's with the TV profile. Both list single files, so they never offer a
+// pack. A failed season search makes that season, and the result, incomplete; a resting
+// indexer is not asked for the other seasons.
+func (e *TVGoEngine) easynewsEpisodes(ctx context.Context, tmdbID int, name string, known []string, out *SearchResult) []TVStream {
+	posts, idx := easynews.Active.CanSearch(), easynews.Active.CanSearchIndexer()
+	if !(posts || idx) || name == "" {
 		return nil
 	}
+	tvdb := 0
+	if idx {
+		tvdb = e.tvdbID(ctx, tmdbID)
+	}
 	var all []TVStream
+	resting := false // the indexer is resting: the seasons not yet asked go without it
 	for season := range out.Seasons {
-		streams, err := e.easynewsSeason(ctx, name, known, season)
-		if err != nil {
-			e.logger.Printf("[Search] Easynews search failed for %s S%02d: %v", name, season, err)
+		var streams []prowlarr.Stream
+		complete := true
+		if posts {
+			found, err := e.easynewsSeason(ctx, name, known, season)
+			if err != nil {
+				e.logger.Printf("[Search] Easynews search failed for %s S%02d: %v", name, season, err)
+				complete = false
+			}
+			streams = append(streams, found...)
+		}
+		switch {
+		case resting:
+			complete = false
+		case idx:
+			found, err := e.indexerSeason(ctx, tvdb, name, known, season, 0)
+			if err != nil {
+				e.logger.Printf("[Search] NZBGeek search failed for %s S%02d: %v", name, season, err)
+				complete = false
+				resting = errors.Is(err, newznab.ErrDisabled)
+			}
+			streams = append(streams, found...)
+		}
+		if !complete {
 			st := out.Seasons[season]
 			st.Complete = false
 			out.Seasons[season] = st
 			out.Complete = false
-			continue
 		}
 		eps := e.classifyAndFilter(streams, season, season, nil)
 		if len(eps) > 0 {
@@ -218,17 +250,21 @@ func (e *TVGoEngine) easynewsEpisodes(ctx context.Context, name string, known []
 	return all
 }
 
-// easynewsFocus adds the Easynews posts of the seasons a focus run searches (Find missing
-// episodes, Replace release) to its streams, for the episodes not on disk or whose release
-// died. Only those: a post counts as fully seeded, so it would outscore and replace the
-// working torrents of a season. Only focus runs ask Easynews: the scheduled syncs file
-// torrents. A failed season search only logs: the torrent side says whether it was searched.
+// easynewsFocus adds the Easynews posts and the indexer's releases of the seasons a focus run
+// searches (Find missing episodes, Replace release) to its streams, for the episodes not on
+// disk or whose release died. Only those: a post counts as fully seeded, so it would outscore
+// and replace the working torrents of a season. Only focus runs ask Easynews and the indexer:
+// the scheduled syncs file torrents. A failed season search only logs: the torrent side says
+// whether it was searched.
 func (e *TVGoEngine) easynewsFocus(ctx context.Context, tmdbID int, showName string, details *tmdb.TVDetail, seasons []int, rawSeen map[int]bool) []prowlarr.Stream {
-	if !e.easynewsOn || !easynews.Active.CanSearch() {
+	if !e.easynewsOn || !(easynews.Active.CanSearch() || easynews.Active.CanSearchIndexer()) {
 		return nil
 	}
 	known := e.showKnownTitles(ctx, tmdbID, details)
-	var all []prowlarr.Stream
+	all := e.indexerFocus(ctx, tmdbID, showName, known, details, seasons, rawSeen)
+	if !easynews.Active.CanSearch() {
+		return all
+	}
 	for _, season := range seasons {
 		streams, err := e.easynewsSeason(ctx, showName, known, season)
 		if err != nil {

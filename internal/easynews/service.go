@@ -1,6 +1,7 @@
 package easynews
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,13 +12,16 @@ import (
 	"strings"
 	"sync"
 
+	"tiramisu/internal/newznab"
 	"tiramisu/internal/usenet"
 )
 
 // Service is Easynews for the rest of Tiramisu: the filed items, the hits of recent searches
-// and the client. Every method works on a nil *Service, which is Easynews never set up.
+// and the client, and the releases an indexer (NZBGeek) names, filed as sets. Every method
+// works on a nil *Service, which is Easynews never set up.
 type Service struct {
-	c     *Client // nil without credentials: filed items stay listed, reads fail
+	c     *Client         // nil without credentials: filed items stay listed, reads fail
+	idx   *newznab.Client // nil without an indexer key
 	ss    usenet.Servers
 	cache *usenet.Cache
 	path  string
@@ -42,8 +46,8 @@ var Active *Service
 // not cost the stubs.
 // A set's layout lives apart, in stateDir/usenet: a missing one fails the set's reads and
 // never delists it.
-func Start(stateDir string, c *Client, ss usenet.Servers) (*Service, error) {
-	s := &Service{c: c, ss: ss, cache: usenet.NewCache(cacheBytes), path: filepath.Join(stateDir, "easynews.json"),
+func Start(stateDir string, c *Client, idx *newznab.Client, ss usenet.Servers) (*Service, error) {
+	s := &Service{c: c, idx: idx, ss: ss, cache: usenet.NewCache(cacheBytes), path: filepath.Join(stateDir, "easynews.json"),
 		dir: filepath.Join(stateDir, "usenet"), kept: map[string]Item{}, seen: map[string]Item{}, rels: map[string]*usenet.Release{}}
 	data, err := os.ReadFile(s.path)
 	if err != nil && !os.IsNotExist(err) {
@@ -67,6 +71,38 @@ func (s *Service) CanSearch() bool { return s != nil && s.c != nil }
 // CanSearchSets reports whether RAR sets can be found and read: Easynews lists them and
 // gives their NZBs, the NNTP servers serve their articles.
 func (s *Service) CanSearchSets() bool { return s.CanSearch() && len(s.ss) > 0 }
+
+// CanSearchIndexer reports whether the indexer can be searched and its releases read: it
+// names them, the NNTP servers serve their articles.
+func (s *Service) CanSearchIndexer() bool { return s != nil && s.idx != nil && len(s.ss) > 0 }
+
+// SearchIndexer runs one indexer query, every page of it, and remembers its releases like
+// Search's hits. It returns them with the indexer's count. A release flagged passworded is
+// kept: in a 127-title test 114 of 204 NZBs carried a password tag and only 7 were encrypted,
+// and NZBGeek flags a Dragon Ball Z release that is a stored, unencrypted RAR. Filing reads
+// the files' own headers and refuses what cannot be read.
+func (s *Service) SearchIndexer(ctx context.Context, q newznab.Query) ([]Item, int, error) {
+	if !s.CanSearchIndexer() {
+		return nil, 0, fmt.Errorf("easynews: no indexer key (NZBGEEK_API_KEY) or NNTP server")
+	}
+	results, total, err := s.idx.SearchAll(ctx, q)
+	if err != nil {
+		return nil, total, err
+	}
+	items := make([]Item, 0, len(results))
+	for _, r := range results {
+		items = append(items, IndexerItem(r))
+	}
+	items, err = s.remember(items, nil)
+	return items, total, err
+}
+
+// IndexerItem is an indexer's release as a set to file by its NZB. Its extension is a guess
+// until the NZB is laid out.
+func IndexerItem(r newznab.Result) Item {
+	name := strings.NewReplacer("/", "-", "\\", "-").Replace(r.Title)
+	return Item{Kind: KindSet, Hash: "nzbgeek-" + r.GUID, NZB: r.GUID, Filename: name, Ext: ".mkv", Size: r.Size}
+}
 
 // Search runs a search and remembers its hits for the add that may follow.
 // ponytail: seen grows until restart; searches are by hand, a few dozen hits each.
@@ -135,16 +171,24 @@ func (s *Service) Keep(ctx context.Context, id string) error {
 	if !ok {
 		return fmt.Errorf("easynews: %s is not a recent search hit", id)
 	}
-	if !s.CanSearch() {
+	if it.NZB == "" && !s.CanSearch() {
 		return ErrNoCredentials
 	}
-	if it.Kind == KindSet {
+	switch {
+	case it.NZB != "":
+		var err error
+		if it, err = s.fileNZB(ctx, id, it); err != nil {
+			return err
+		}
+	case it.Kind == KindSet:
 		var err error
 		if it, err = s.fileSet(ctx, id, it); err != nil {
 			return err
 		}
-	} else if err := s.c.Check(ctx, it); err != nil {
-		return err
+	default:
+		if err := s.c.Check(ctx, it); err != nil {
+			return err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -184,6 +228,13 @@ func (s *Service) Drop(id string) error {
 // take minutes.
 const setChecksPerVolume = 8
 
+// nzbCheckPercent is the share of each volume's articles filing an indexer's release asks for
+// when it is more than setChecksPerVolume: AltMount's import sample is 1 % of a release's
+// segments (javi11/altmount at 810318f: internal/config/manager.go#L2334 and
+// selectSegmentsForValidation in internal/usenet/validation.go). A 20 GB file posted as one
+// volume has ~26,000 articles, and 8 of them say little about a post taken down in part.
+const nzbCheckPercent = 1
+
 // fileSet lays a set out before it is filed: its full volume list and their NZB from Easynews,
 // each volume's first article (sizes and the RAR headers) and a sample of the rest from the
 // NNTP servers. The item comes back named and sized after the file inside.
@@ -207,29 +258,67 @@ func (s *Service) fileSet(ctx context.Context, id string, it Item) (Item, error)
 	if err != nil {
 		return Item{}, err
 	}
-	if err := rel.Check(ctx, s.ss, setChecksPerVolume); err != nil {
+	if err := rel.Check(ctx, s.ss, setChecksPerVolume, 0); err != nil {
 		return Item{}, err
 	}
-	data, err := json.Marshal(rel)
-	if err != nil {
-		return Item{}, err
-	}
-	if err := os.MkdirAll(s.dir, 0o700); err != nil {
-		return Item{}, err
-	}
-	path := filepath.Join(s.dir, id+".json")
-	if err := os.WriteFile(path+".tmp", data, 0o600); err != nil {
-		return Item{}, err
-	}
-	if err := os.Rename(path+".tmp", path); err != nil {
+	if err := s.saveRelease(id, rel); err != nil {
 		return Item{}, err
 	}
 	ext := filepath.Ext(rel.Name)
 	it.Filename, it.Ext, it.Size = strings.TrimSuffix(rel.Name, ext), ext, rel.Size
+	return it, nil
+}
+
+// fileNZB lays out an indexer's release before it is filed: its NZB from the indexer, the
+// first article of each of its files and a sample of the rest from the NNTP servers. The item
+// keeps the indexer's name, which an obfuscated post's files lack, with the file's extension
+// and size.
+func (s *Service) fileNZB(ctx context.Context, id string, it Item) (Item, error) {
+	if !s.CanSearchIndexer() {
+		return Item{}, fmt.Errorf("easynews: no indexer key (NZBGEEK_API_KEY) or NNTP server")
+	}
+	data, err := s.idx.NZB(ctx, it.NZB)
+	if err != nil {
+		return Item{}, err
+	}
+	files, err := usenet.ParseNZBFiles(bytes.NewReader(data))
+	if err != nil {
+		return Item{}, err
+	}
+	rel, err := usenet.FromNZB(ctx, s.ss, files, it.Filename)
+	if err != nil {
+		return Item{}, err
+	}
+	if err := rel.Check(ctx, s.ss, setChecksPerVolume, nzbCheckPercent); err != nil {
+		return Item{}, err
+	}
+	if err := s.saveRelease(id, rel); err != nil {
+		return Item{}, err
+	}
+	it.Ext, it.Size = filepath.Ext(rel.Name), rel.Size
+	return it, nil
+}
+
+// saveRelease writes a set's layout where its reads find it, through a temp file.
+func (s *Service) saveRelease(id string, rel *usenet.Release) error {
+	data, err := json.Marshal(rel)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(s.dir, 0o700); err != nil {
+		return err
+	}
+	path := filepath.Join(s.dir, id+".json")
+	if err := os.WriteFile(path+".tmp", data, 0o600); err != nil {
+		return err
+	}
+	if err := os.Rename(path+".tmp", path); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	s.rels[id] = rel
 	s.mu.Unlock()
-	return it, nil
+	return nil
 }
 
 // release returns a filed set's layout, read from disk once.

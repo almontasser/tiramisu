@@ -14,11 +14,27 @@ import (
 type NZBFile struct {
 	Subject string
 	IDs     []string
+	Gap     int // ParseNZBFiles: the first part the NZB lacks (IDs then nil), 0 for none
 }
 
 // ParseNZB reads an NZB. A file whose part numbers are not 1..n without a gap is refused:
 // the missing part would be a hole in the file.
 func ParseNZB(r io.Reader) ([]NZBFile, error) {
+	files, err := ParseNZBFiles(r)
+	if err != nil {
+		return nil, err
+	}
+	for _, f := range files {
+		if f.Gap > 0 {
+			return nil, fmt.Errorf("nzb: %s lacks part %d", f.Subject, f.Gap)
+		}
+	}
+	return files, nil
+}
+
+// ParseNZBFiles reads an NZB, marking each file with a gap in its parts rather than refusing
+// the NZB: an indexer's NZB often lacks a part of a par2 or sample nobody reads.
+func ParseNZBFiles(r io.Reader) ([]NZBFile, error) {
 	var doc struct {
 		Files []struct {
 			Subject  string `xml:"subject,attr"`
@@ -44,14 +60,15 @@ func ParseNZB(r io.Reader) ([]NZBFile, error) {
 	for _, f := range doc.Files {
 		segs := f.Segments
 		sort.Slice(segs, func(i, j int) bool { return segs[i].Number < segs[j].Number })
-		ids := make([]string, len(segs))
+		file := NZBFile{Subject: f.Subject, IDs: make([]string, len(segs))}
 		for i, s := range segs {
 			if s.Number != i+1 {
-				return nil, fmt.Errorf("nzb: %s lacks part %d", f.Subject, i+1)
+				file.Gap, file.IDs = i+1, nil
+				break
 			}
-			ids[i] = strings.Trim(strings.TrimSpace(s.ID), "<>")
+			file.IDs[i] = strings.Trim(strings.TrimSpace(s.ID), "<>")
 		}
-		out = append(out, NZBFile{Subject: f.Subject, IDs: ids})
+		out = append(out, file)
 	}
 	return out, nil
 }

@@ -312,7 +312,7 @@ func TestCheckStopsAtTheFirstMissingArticle(t *testing.T) {
 	for i := range r.Volumes[0].IDs {
 		r.Volumes[0].IDs[i] = fmt.Sprintf("a%d@x", i)
 	}
-	if err := r.Check(context.Background(), nil, 50); err == nil {
+	if err := r.Check(context.Background(), nil, 50, 0); err == nil {
 		t.Fatal("no server has anything: Check passed")
 	}
 }

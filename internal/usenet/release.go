@@ -76,16 +76,9 @@ func build(ctx context.Context, fetch fetcher, vols []NZBFile, names []string) (
 				errs[i] = fmt.Errorf("usenet: volume %d is %s, not %s", i+1, p.Name, names[i])
 				return
 			}
-			part := p.End - p.Begin + 1
-			if p.Begin != 1 || (len(vols[i].IDs) > 1 && p.End == p.Size) {
-				errs[i] = fmt.Errorf("usenet: %s starts at byte %d", names[i], p.Begin)
+			if r.Volumes[i], errs[i] = volumeOf(p, vols[i].IDs, names[i]); errs[i] != nil {
 				return
 			}
-			if want := (p.Size + part - 1) / part; int64(len(vols[i].IDs)) != want {
-				errs[i] = fmt.Errorf("usenet: %s has %d articles, its size needs %d", names[i], len(vols[i].IDs), want)
-				return
-			}
-			r.Volumes[i] = Volume{Name: names[i], Size: p.Size, PartSize: part, IDs: vols[i].IDs}
 			heads[i] = p.Data[:min(len(p.Data), headSize)]
 		}()
 	}
@@ -131,6 +124,19 @@ func build(ctx context.Context, fetch fetcher, vols []NZBFile, names []string) (
 		return nil, fmt.Errorf("usenet: the volumes hold %d bytes of %q, it has %d", sum, r.Name, r.Size)
 	}
 	return r, nil
+}
+
+// volumeOf is a posted file as its first article p describes it: the article must start the
+// file, and the file must have as many articles as its size and the article size call for.
+func volumeOf(p Part, ids []string, name string) (Volume, error) {
+	part := p.End - p.Begin + 1
+	if p.Begin != 1 || part <= 0 || (len(ids) > 1 && p.End == p.Size) {
+		return Volume{}, fmt.Errorf("usenet: %s starts at byte %d", name, p.Begin)
+	}
+	if want := (p.Size + part - 1) / part; int64(len(ids)) != want {
+		return Volume{}, fmt.Errorf("usenet: %s has %d articles, its size needs %d", name, len(ids), want)
+	}
+	return Volume{Name: name, Size: p.Size, PartSize: part, IDs: ids}, nil
 }
 
 func isVideo(name string) bool {
@@ -251,13 +257,14 @@ func (r *Release) article(ctx context.Context, fetch fetcher, vol, seg int) ([]b
 }
 
 // Check asks the servers for a sample of the articles: the first and last of every volume and
-// up to perVolume more, spread out. It fails if any is on no server: a hole stops playback, and
-// a set taken down in part is usually missing far more than the sample finds.
-func (r *Release) Check(ctx context.Context, ss Servers, perVolume int) error {
+// perVolume more, spread out, or percent of the volume's articles when that is more. It fails
+// if any is on no server: a hole stops playback, and a set taken down in part is usually
+// missing far more than the sample finds.
+func (r *Release) Check(ctx context.Context, ss Servers, perVolume, percent int) error {
 	var ids []string
 	for _, v := range r.Volumes {
 		n := len(v.IDs)
-		step := max(1, n/(perVolume+1))
+		step := max(1, n/(max(perVolume, n*percent/100)+1))
 		for i := 0; i < n; i += step {
 			ids = append(ids, v.IDs[i])
 		}

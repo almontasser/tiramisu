@@ -85,7 +85,7 @@ func TestFiledItemsSurviveARestartWithoutCredentials(t *testing.T) {
 	srv := rangeServer(data, false)
 	defer srv.Close()
 	dir := t.TempDir()
-	s, err := Start(dir, &Client{hc: srv.Client()}, nil)
+	s, err := Start(dir, &Client{hc: srv.Client()}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestFiledItemsSurviveARestartWithoutCredentials(t *testing.T) {
 	if err := s.Keep(context.Background(), it.ID()); err != nil {
 		t.Fatal(err)
 	}
-	s2, err := Start(dir, nil, nil)
+	s2, err := Start(dir, nil, nil, nil)
 	if err != nil || !s2.Kept(it.ID()) || s2.CanSearch() {
 		t.Fatalf("restart: kept=%v canSearch=%v err=%v", s2.Kept(it.ID()), s2.CanSearch(), err)
 	}
@@ -211,7 +211,7 @@ func TestRateAveragesFullSeconds(t *testing.T) {
 
 // What a release reads shows on the dashboard with its sources, named by host.
 func TestActivityListsAReleaseAndItsSources(t *testing.T) {
-	s, err := Start(t.TempDir(), nil, nil)
+	s, err := Start(t.TempDir(), nil, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

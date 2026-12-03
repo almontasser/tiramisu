@@ -205,6 +205,7 @@ func (s *MovieSearcher) Search(ctx context.Context, imdb, title string, year int
 		})
 	}
 	s.engine.easynewsMovies(ctx, title, year, &out)
+	s.engine.indexerMovies(ctx, imdb, title, year, &out)
 	finishCandidates(ctx, s.engine.prowlarr, &out, func(h string) bool {
 		_, banned := s.engine.blacklist.Hashes[h]
 		return banned
@@ -272,7 +273,7 @@ func (s *ShowSearcher) Search(ctx context.Context, imdb string, tmdbID int, seas
 			Season: t.Season, Episode: t.EpisodeNum, Score: t.Priority, QualityScore: t.QualityScore,
 		})
 	}
-	for _, t := range s.engine.easynewsEpisodes(ctx, name, known, &out) {
+	for _, t := range s.engine.easynewsEpisodes(ctx, tmdbID, name, known, &out) {
 		out.Candidates = append(out.Candidates, Candidate{
 			Hash: t.Hash, Name: firstLine(t.Title), ReleaseTitle: t.Title, Source: easynewsSource(t.Hash),
 			SizeGB: t.SizeGB, Seeders: t.Seeders, Is4K: reTV4K.MatchString(t.Title),

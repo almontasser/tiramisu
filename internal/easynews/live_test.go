@@ -102,7 +102,7 @@ func TestLiveSet(t *testing.T) {
 		t.Skip("EASYNEWS_LIVE=1, the logins and EASYNEWS_SET_QUERY run it")
 	}
 	ctx := context.Background()
-	s, err := Start(t.TempDir(), ClientFromEnv(), usenet.ServersFromEnv())
+	s, err := Start(t.TempDir(), ClientFromEnv(), nil, usenet.ServersFromEnv())
 	if err != nil || !s.CanSearchSets() {
 		t.Fatalf("start: %v, sets %v", err, s.CanSearchSets())
 	}

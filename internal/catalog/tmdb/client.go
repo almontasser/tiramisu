@@ -165,6 +165,31 @@ func (c *Client) TVExternalIDs(ctx context.Context, tmdbID int) (string, error) 
 	return result.IMDBID, nil
 }
 
+// TVDBID returns the TVDB id of a TMDB TV show, 0 when TMDB knows none: Newznab indexers
+// (NZBGeek) search shows by it.
+func (c *Client) TVDBID(ctx context.Context, tmdbID int) (int, error) {
+	if err := c.limiter.Wait(ctx); err != nil {
+		return 0, err
+	}
+	urlStr := fmt.Sprintf("%s/tv/%d/external_ids?api_key=%s", baseURL, tmdbID, c.apiKey)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := catalog.Do(ctx, c.http, req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	var result struct {
+		TVDBID int `json:"tvdb_id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return 0, err
+	}
+	return result.TVDBID, nil
+}
+
 // MovieDetails returns full movie details including watch providers.
 func (c *Client) MovieDetails(ctx context.Context, tmdbID int) (*MovieDetail, error) {
 	if err := c.limiter.Wait(ctx); err != nil {

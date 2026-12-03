@@ -36,6 +36,10 @@ type Item struct {
 	Farm     string `json:"farm,omitempty"`
 	Port     string `json:"port,omitempty"`
 	Vols     []Vol  `json:"vols,omitempty"` // a set's volumes, first first
+	// NZB is the indexer's GUID of a set an indexer's NZB lays out (Hash "nzbgeek-<GUID>",
+	// Filename the indexer's release name). Filed, it reads like any set: an older build
+	// that knows no indexer still serves it.
+	NZB string `json:"nzb,omitempty"`
 }
 
 // Vol is one volume of a RAR set, as Easynews lists it.
