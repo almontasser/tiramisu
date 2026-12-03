@@ -384,7 +384,7 @@ type Config struct {
 		MusicLibraryID int    `json:"music_library_id"`
 	} `json:"plex"`
 	TMDBAPIKey   string `json:"tmdb_api_key"`
-	TorrentioURL string `json:"torrentio_url"` // Torrentio base URL (used when Prowlarr is disabled)
+	TorrentioURL string `json:"torrentio_url"` // Torrentio base URL; empty turns Torrentio off
 
 	// --- Prowlarr Indexer ---
 	Prowlarr prowlarr.ConfigProwlarr `json:"prowlarr"`

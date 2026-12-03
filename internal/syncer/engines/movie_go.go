@@ -3,6 +3,7 @@ package engines
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -390,6 +391,30 @@ func (e *MovieGoEngine) Run(ctx context.Context) error {
 		e.blacklist = bl
 	}
 
+	if !e.torrentIndexerOn() {
+		// Nothing could be searched: no title is looked at, so none is cached or reaped.
+		e.logger.Printf("[MovieSync] %v: discovery and the dead-title reaper skipped", errNoTorrentIndexer)
+	} else if err := e.searchDiscovered(ctx); err != nil {
+		return err
+	}
+
+	// Saved here, and again by the deferred call: what the run learned is on disk
+	// before the long rehydrate/cleanup phases, which a SIGKILL would cut through.
+	e.saveAllCaches()
+	e.rehydrateMissingTorrents(ctx)
+	e.cleanupOrphanedFiles(ctx)
+
+	// Plex skips this without a section ID; Jellyfin skips it too, because each stub
+	// written or removed was already reported to it.
+	if err := e.mediasrv.RefreshLibrary(context.Background(), e.plexLib); err != nil {
+		e.logger.Printf("[MovieSync] Warning: media server library refresh failed: %v", err)
+	}
+
+	return nil
+}
+
+// searchDiscovered searches the discovered titles and then the flagged ones discovery left out.
+func (e *MovieGoEngine) searchDiscovered(ctx context.Context) error {
 	e.logger.Printf("[MovieSync] Starting discovery...")
 	movies, err := e.discoverMovies(ctx)
 	if err != nil {
@@ -420,17 +445,6 @@ func (e *MovieGoEngine) Run(ctx context.Context) error {
 	e.reapFlaggedTitles(ctx, existingIndex, diskHashes)
 
 	e.logger.Printf("[MovieSync] Processing complete: %d created out of %d discovered", created, len(movies))
-	// Saved here, and again by the deferred call: what the run learned is on disk
-	// before the long rehydrate/cleanup phases, which a SIGKILL would cut through.
-	e.saveAllCaches()
-	e.rehydrateMissingTorrents(ctx)
-	e.cleanupOrphanedFiles(ctx)
-
-	// Plex skips this without a section ID; Jellyfin refreshes every library and ignores it.
-	if err := e.mediasrv.RefreshLibrary(context.Background(), e.plexLib); err != nil {
-		e.logger.Printf("[MovieSync] Warning: media server library refresh failed: %v", err)
-	}
-
 	return nil
 }
 
@@ -816,7 +830,18 @@ type streamSearch struct {
 	Complete bool
 }
 
+// errNoTorrentIndexer is the search error when Prowlarr is off and torrentio_url is empty.
+// It is an error, not an empty answer: a search that asked nobody must not condemn a title
+// or cache it as having no releases.
+var errNoTorrentIndexer = errors.New("no torrent indexer is on (Prowlarr is off and torrentio_url is empty)")
+
+// torrentIndexerOn reports whether the film search has a torrent indexer to ask.
+func (e *MovieGoEngine) torrentIndexerOn() bool { return e.prowlarr != nil || e.torrentio.On() }
+
 func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title string, year int) ([]MovieStream, streamSearch, error) {
+	if !e.torrentIndexerOn() {
+		return nil, streamSearch{}, errNoTorrentIndexer
+	}
 	var streams []prowlarr.Stream
 	prowlarrOK, torrentioOK := false, false
 	rawBy := map[string]int{}
@@ -846,8 +871,9 @@ func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title strin
 		prowlarrOK = true // not configured: nothing to fail
 	}
 
-	tioStreams, err := e.torrentio.FetchMovieStreams(ctx, imdbID)
-	if err != nil {
+	if !e.torrentio.On() {
+		torrentioOK = true // off: nothing to fail
+	} else if tioStreams, err := e.torrentio.FetchMovieStreams(ctx, imdbID); err != nil {
 		e.logger.Printf("[MovieSync] Torrentio search failed: %v", err)
 	} else {
 		torrentioOK = true

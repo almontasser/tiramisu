@@ -626,7 +626,7 @@
                                     </div>
                                     <div class="field" id="torrentio-field"><label>Torrentio URL</label>
                                         <div class="input mono"><input type="text" name="torrentio_url" id="torrentio_url_input" placeholder="https://torrentio.strem.fun"></div>
-                                        <div class="hint" id="torrentio_url_hint">Torrentio base URL (used when Prowlarr is disabled)</div>
+                                        <div class="hint" id="torrentio_url_hint">Torrentio base URL. Leave it empty to turn Torrentio off.</div>
                                     </div>
                                 </div>
                             </div>
@@ -1266,7 +1266,7 @@
             document.getElementById('torrentio-field').classList.toggle('is-disabled', !!enabled);
             urlHint.textContent = enabled
                 ? 'Fallback only: not used while Prowlarr is enabled.'
-                : 'Torrentio base URL (used when Prowlarr is disabled)';
+                : 'Torrentio base URL. Leave it empty to turn Torrentio off.';
         }
 
         // --- BlockList state → URL field readonly when disabled ---
@@ -1989,11 +1989,12 @@
             ENGINE_ROOT_KEYS.forEach(k => {
                 let v = formData.get(k);
 
-                // Empty means "clear it" for the blocklist filter - skipping it would make
-                // the filter impossible to remove once set. Every other field keeps the
-                // original value so a blank input cannot wipe a default.
+                // Empty means "clear it" for the blocklist filter and the Torrentio URL -
+                // skipping it would make the filter impossible to remove once set, and
+                // Torrentio impossible to turn off. Every other field keeps the original
+                // value so a blank input cannot wipe a default.
                 if (v === null) return;
-                if (v === "" && k !== 'blocklist_filter') return;
+                if (v === "" && k !== 'blocklist_filter' && k !== 'torrentio_url') return;
 
                 if (k === 'log_level' || k === 'gostorm_url' || k === 'blocklist_url' ||
                     k === 'blocklist_filter' || k === 'media_server_type' ||

@@ -23,6 +23,10 @@ import (
 // Cloudflare edge, so retrying it would only spend another rate-limit slot before failing.
 var ErrCloudflareChallenge = errors.New("torrentio cloudflare challenge")
 
+// ErrOff answers every request of a client built without a base URL: an empty torrentio_url
+// turns Torrentio off.
+var ErrOff = errors.New("torrentio is off (torrentio_url is empty)")
+
 // Client is a Torrentio API client with rate limiting.
 type Client struct {
 	http     *http.Client
@@ -42,6 +46,10 @@ func NewClient(baseURL, config string) *Client {
 		fallback: strings.TrimRight(baseURL, "/"),
 	}
 }
+
+// On reports whether the client has a base URL to ask. Callers skip a client that is off the
+// way they skip an unconfigured Prowlarr.
+func (c *Client) On() bool { return c != nil && c.baseURL != "" }
 
 // Stream represents a parsed Torrentio stream entry.
 type Stream struct {
@@ -65,6 +73,9 @@ func (c *Client) FetchEpisodeStreams(ctx context.Context, imdbID string, season,
 }
 
 func (c *Client) fetchStreams(ctx context.Context, contentType, imdbID string, _ string, season, episode int) ([]Stream, error) {
+	if !c.On() {
+		return nil, ErrOff
+	}
 	var url string
 	if contentType == "movie" {
 		url = fmt.Sprintf("%s/%s/stream/movie/%s.json", c.baseURL, c.config, imdbID)

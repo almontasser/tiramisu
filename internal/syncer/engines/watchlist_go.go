@@ -441,6 +441,12 @@ func (e *WatchlistGoEngine) getStreams(ctx context.Context, imdbID, title string
 		streams = ps
 	}
 
+	if !e.torrentio.On() {
+		if e.prowlarr == nil {
+			return nil, errNoTorrentIndexer
+		}
+		return streams, nil
+	}
 	tioStreams, err := e.torrentio.FetchMovieStreams(ctx, imdbID)
 	if err != nil {
 		if len(streams) > 0 {
