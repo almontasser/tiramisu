@@ -306,6 +306,7 @@ func TestRunConvertsUnderTheOldIDs(t *testing.T) {
 		{"hashD", "Film.D.2022.1080p-GRP", ".mkv", 4000},                                      // other size on Easynews, right one on Prowlarr
 		{"hashE", "Film.E.2023.1080p-GRP", ".mkv", 5000},                                      // nowhere
 		{"hashF", "Film.F.2024.1080p-GRP", ".mkv", 6000},                                      // articles gone, nowhere else
+		{"hashG", "Film.G.2025.1080p-GRP", ".mkv", 7000},                                      // a 7z, nowhere else
 	}
 	state := writeState(t, posts)
 	f := newFake(t)
@@ -326,6 +327,8 @@ func TestRunConvertsUnderTheOldIDs(t *testing.T) {
 	f.prNZB["/prowlarr/nzb/d"] = "d2 size=4000"
 	f.searches[solrClean(posts[5].name)] = []map[string]any{row4(posts[5], "hashF")}
 	f.nzbs["hashF"] = "f missing"
+	f.searches[solrClean(posts[6].name)] = []map[string]any{row4(posts[6], "hashG")}
+	f.nzbs["hashG"] = "g sevenzip"
 
 	before, _ := refsOf(t, state)
 	o := testOptions(t, f, state)
@@ -342,7 +345,7 @@ func TestRunConvertsUnderTheOldIDs(t *testing.T) {
 		}
 	}
 	want := map[string]string{"hashA": outConverted, "hashB": outConverted, "hashC": outConverted,
-		"hashD": outConvertedProwlarr, "hashE": outNotFound, "hashF": outArticlesMissing}
+		"hashD": outConvertedProwlarr, "hashE": outNotFound, "hashF": outArticlesMissing, "hashG": outLayoutRefused}
 	rep := loadTestReport(t, o.report)
 	for _, p := range posts {
 		id := postID(p.hash)
@@ -392,19 +395,19 @@ func TestRunConvertsUnderTheOldIDs(t *testing.T) {
 			t.Errorf("Easynews requests %d and %d %s apart", i-1, i, d)
 		}
 	}
-	if rep.Totals[outConverted] != 3 || rep.Totals[outConvertedProwlarr] != 1 || len(rep.NotConverted) != 2 || rep.PostsLeft != 2 {
+	if rep.Totals[outConverted] != 3 || rep.Totals[outConvertedProwlarr] != 1 || len(rep.NotConverted) != 3 || rep.PostsLeft != 3 {
 		t.Errorf("totals %v, not converted %v, left %d", rep.Totals, rep.NotConverted, rep.PostsLeft)
 	}
 	// easynews.json keeps the set and the two left, in order.
 	data, _ := os.ReadFile(filepath.Join(state, "easynews.json"))
 	var left []map[string]any
 	json.Unmarshal(data, &left)
-	if len(left) != 3 || left[0]["kind"] != "set" || left[1]["hash"] != "hashE" || left[2]["hash"] != "hashF" ||
-		left[1]["farm"] != "auto" {
+	if len(left) != 4 || left[0]["kind"] != "set" || left[1]["hash"] != "hashE" || left[2]["hash"] != "hashF" ||
+		left[3]["hash"] != "hashG" || left[1]["farm"] != "auto" {
 		t.Errorf("easynews.json left %v", left)
 	}
 
-	// A second run tries nothing: E and F were given up on.
+	// A second run tries nothing: E, F and G were given up on.
 	n := len(f.times)
 	if err := runMain(context.Background(), testOptions(t, f, state)); err != nil {
 		t.Fatal(err)

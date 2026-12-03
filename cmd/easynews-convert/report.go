@@ -14,14 +14,17 @@ const (
 	outNotFound          = "not-found"
 	outSizeMismatch      = "size-mismatch"
 	outArticlesMissing   = "articles-missing"
-	outError             = "error"
+	// outLayoutRefused is an NZB that holds no release readable in place: a compressed or
+	// encrypted RAR set, a 7z, RAR volumes named at random, several videos.
+	outLayoutRefused = "layout-refused"
+	outError         = "error"
 )
 
 // terminal outcomes are not tried again by a later run unless --only names the post or
 // --retry-failed is given; an error is.
 func terminal(outcome string) bool {
 	switch outcome {
-	case outConverted, outConvertedProwlarr, outNotFound, outSizeMismatch, outArticlesMissing:
+	case outConverted, outConvertedProwlarr, outNotFound, outSizeMismatch, outArticlesMissing, outLayoutRefused:
 		return true
 	}
 	return false

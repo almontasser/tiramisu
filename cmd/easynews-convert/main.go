@@ -119,7 +119,7 @@ func parseFlags(args []string) (*options, error) {
 	fs.StringVar(&only, "only", "", "comma-separated post ids: only these, even if an earlier run gave up on them")
 	fs.BoolVar(&o.dryRun, "dry-run", false, "search and check, write nothing (the report goes to stdout)")
 	fs.StringVar(&o.snapshot, "snapshot", "", "no conversion: write what the minimal build's store lists of STATE (id, name, size, parked) to this file, after loading every served layout, and exit")
-	fs.BoolVar(&o.retryFailed, "retry-failed", false, "try again the posts an earlier run found gone, of another size or missing articles")
+	fs.BoolVar(&o.retryFailed, "retry-failed", false, "try again the posts an earlier run found gone, of another size, missing articles or not readable in place")
 	// Measured on this account on 2026-12-03 through jf-vpn: 64 unpaced searches got HTTP
 	// 429, the same searches 4 s apart got none.
 	fs.DurationVar(&o.pace, "pace", 4*time.Second, "at most one Easynews request (search or dl-nzb) per this interval; never lower it")

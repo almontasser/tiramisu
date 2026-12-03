@@ -34,7 +34,7 @@ type converter struct {
 
 // failure is why one source could not convert a post.
 type failure struct {
-	outcome string // not-found, size-mismatch, articles-missing, error
+	outcome string // not-found, size-mismatch, articles-missing, layout-refused, error
 	detail  string
 	// fallback: Prowlarr may still find the post. An Easynews answer that said nothing
 	// (throttling, a timeout) or a server that did not answer is left for the next run.
@@ -136,7 +136,7 @@ func (c *converter) layoutAndCheck(ctx context.Context, files []usenet.NZBFile, 
 	case err != nil && unanswered(err):
 		return nil, &failure{outcome: outError, detail: "layout: " + err.Error()}
 	case err != nil:
-		return nil, &failure{outcome: outError, detail: "layout refused: " + err.Error(), fallback: true}
+		return nil, &failure{outcome: outLayoutRefused, detail: err.Error(), fallback: true}
 	}
 	rec.Layout, rec.Articles = describe(rel)
 	if rel.Size != p.Size {
