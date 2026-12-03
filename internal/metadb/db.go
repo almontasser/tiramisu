@@ -350,6 +350,9 @@ CREATE TABLE IF NOT EXISTS metadata_failures (
 	if err := d.execUpstreamSchema(); err != nil {
 		return err
 	}
+	if err := d.execHealthSchema(); err != nil {
+		return err
+	}
 	if err := d.execStateSchema(); err != nil {
 		return err
 	}

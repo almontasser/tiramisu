@@ -118,6 +118,18 @@ var Groups = []Group{
 			Errors:   []Status{{405, "not GET"}, {500, "a media directory or the gaps could not be read"}, {503, "audio registry unavailable"}},
 		},
 		{
+			Method: "GET", Path: "/api/library/health", Summary: "Releases that stream too slowly",
+			Desc: "The releases slow in real playback on two days, at least 24 hours apart, of the last 14. A session " +
+				"is real playback when it ran a minute or more, in order, at no more than 1.25 times the film's bitrate " +
+				"(probes, scans and subtitle extraction are not). It is slow when, past the first minute after the start " +
+				"and after each seek, a read gave up, one stall lasted over 10 s, or stalls took over a tenth of the time. Times are Unix seconds; " +
+				"sessions counts every real playback, slow_sessions the slow ones counted.",
+			Example:  "curl -H 'Authorization: Bearer tmr_…' \\\n  '{{ORIGIN}}/api/library/health'",
+			Response: "[\n  {\n    \"hash\": \"0a1b2c3d…\",\n    \"sessions\": 5,\n    \"slow_sessions\": 2,\n    \"last_slow\": 1764500000,\n    \"prev_slow\": 1764300000,\n    \"worst_stall_ms\": 23000\n  }\n]",
+			OK:       200,
+			Errors:   []Status{{405, "not GET"}, {500, "the state DB could not be read"}, {503, "state DB unavailable"}},
+		},
+		{
 			Method: "GET", Path: "/api/library/diagnostics", Summary: "Read-only consistency check of the library against the engine",
 			Desc: "Compares the torrents Tentacle holds with what the library references (stubs under movies/ and tv/, tv_episodes, audio " +
 				"projections) and with the inode map. Each check has a count and up to 20 samples: orphan_torrents (with " +

@@ -679,6 +679,7 @@ func (h *MkvHandle) applyFilmBitrate(r *bridge.NativeReader) {
 		return
 	}
 	r.SetBitrate(b)
+	filmBitrates.Store(h.path, b)
 	h.bitrateKnown.Store(true)
 	logger.Printf("[Streamer] Film bitrate %.1f MB/s for %s", float64(b)/(1<<20), filepath.Base(h.path))
 }
