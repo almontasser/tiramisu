@@ -43,7 +43,9 @@ type Reporter struct {
 	// New titles waiting to be listed so they can be refreshed; see listThenRefresh.
 	awaiting map[string]bool
 
-	// The queue of stub changes Track examines.
+	// Watch state of stubs a release change removed, and the queue that examines
+	// them; see Track. A nil store means nothing is held between restarts.
+	store     *pendingStore
 	track     chan string
 	trackOnce sync.Once
 }
@@ -60,6 +62,7 @@ func NewReporter(serverType, url, token, root string, logger *log.Logger) *Repor
 		root:   filepath.Clean(root),
 		delay:  5 * time.Second,
 		logger: logger,
+		store:  newPendingStore(""),
 	}
 }
 

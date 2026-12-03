@@ -165,6 +165,11 @@ func Run(version string) {
 	// reported once the head of its file is on SSD, so Jellyfin's probe of it never
 	// waits on the swarm (see warmup.HeadGate).
 	if reporter := mediaserver.NewReporter(gc().MediaServerType, gc().Plex.URL, gc().Plex.Token, source, logger); reporter != nil {
+		// A release change is a new path, and Jellyfin keys watch state by path, so the
+		// reporter follows every stub through one (see mediaserver.Track). The state of
+		// a removed stub is held here until the release replacing it arrives, which for
+		// the reaper's dead releases can be runs later, or after a restart.
+		reporter.UsePendingStore(filepath.Join(GetStateDir(), "carry-pending.json"))
 		jellyfinReporter = reporter
 		gate := warmup.NewHeadGate(reporter.Changed,
 			func(path string) (string, int, bool) {
