@@ -1,0 +1,391 @@
+// Command easynews-convert turns the Easynews posts of a Tiramisu STATE (the fork's
+// easynews.json) into Usenet releases read over NNTP, each under the post's old id, so its
+// stub, registry rows and watch state stay with it and the minimal build needs no Easynews
+// HTTPS reader. It is a one-shot tool, not part of the server; delete it once the
+// conversion is done.
+//
+// Per post: search Easynews for it (its hash, else its exact name and size, else a shorter
+// query), fetch its NZB with dl-nzb, lay it out with usenet.FromNZB, check that the video
+// holds exactly the post's size and that a sample of its articles is on the servers, then
+// file it with usenetstore (layout, usenet.json, and last its removal from easynews.json).
+// A post Easynews no longer lists, or whose NZB fails, is searched for on Prowlarr's tagged
+// Usenet indexers by name. Easynews gets one request every --pace at most.
+//
+// Run it against a copy of STATE, inside the VPN's network namespace:
+//
+//	easynews-convert --limit 20 /work/STATE
+//
+// Credentials come from the environment only: EASYNEWS_USERNAME, EASYNEWS_PASSWORD,
+// USENET_SERVER_n, USENET_USER_n, USENET_PASS_n, USENET_CONNECTIONS_n (n = 1..9, as the
+// server reads them) and PROWLARR_API_KEY. A run resumes where the last one stopped: the
+// converted posts have left easynews.json, and the report file remembers the rest.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"tiramisu/internal/prowlarr"
+	"tiramisu/internal/usenet"
+	"tiramisu/internal/usenetstore"
+)
+
+type options struct {
+	state        string
+	report       string
+	limit        int
+	only         map[string]bool
+	onlyList     []string
+	dryRun       bool
+	retryFailed  bool
+	pace         time.Duration
+	backoff      time.Duration
+	max429       int
+	easynewsURL  string
+	ipURL        string
+	forbidIP     string
+	noProwlarr   bool
+	prowlarrURL  string
+	prowlarrTag  string
+	maxGrabs     int
+	checkTries   int
+	checkWait    time.Duration
+	skipIPCheck  bool // tests only: no flag sets it
+	logger       *log.Logger
+	stdout       io.Writer
+	servers      usenet.Servers
+	httpClient   *http.Client
+	envUser      string
+	envPass      string
+	prowlarrKey  string
+	layout       func(ctx context.Context, files []usenet.NZBFile, name string) (*usenet.Release, error)
+	check        func(ctx context.Context, rel *usenet.Release) error
+	stopSignaled *atomic.Bool
+}
+
+func main() {
+	o, err := parseFlags(os.Args[1:])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	o.logger = log.New(os.Stderr, "", log.LstdFlags)
+	o.stdout = os.Stdout
+	o.servers = usenet.ServersFromEnv()
+	o.httpClient = &http.Client{}
+	o.envUser, o.envPass = os.Getenv("EASYNEWS_USERNAME"), os.Getenv("EASYNEWS_PASSWORD")
+	o.prowlarrKey = strings.TrimSpace(os.Getenv("PROWLARR_API_KEY"))
+
+	// The first SIGINT or SIGTERM stops the run after the current post; a second one
+	// interrupts it.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	o.stopSignaled = &atomic.Bool{}
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		<-sigs
+		o.logger.Printf("signal: stopping after the current post (again to interrupt it)")
+		o.stopSignaled.Store(true)
+		<-sigs
+		o.logger.Printf("signal: interrupting")
+		cancel()
+	}()
+	if err := runMain(ctx, o); err != nil {
+		o.logger.Printf("error: %v", err)
+		os.Exit(1)
+	}
+}
+
+func parseFlags(args []string) (*options, error) {
+	fs := flag.NewFlagSet("easynews-convert", flag.ContinueOnError)
+	o := &options{}
+	var only string
+	fs.StringVar(&o.report, "report", "", "the cumulative JSON report and progress file (default: easynews-convert-report.json beside STATE)")
+	fs.IntVar(&o.limit, "limit", 0, "convert at most N posts this run (0: all)")
+	fs.StringVar(&only, "only", "", "comma-separated post ids: only these, even if an earlier run gave up on them")
+	fs.BoolVar(&o.dryRun, "dry-run", false, "search and check, write nothing (the report goes to stdout)")
+	fs.BoolVar(&o.retryFailed, "retry-failed", false, "try again the posts an earlier run found gone, of another size or missing articles")
+	// Measured on this account on 2026-12-03 through jf-vpn: 64 unpaced searches got HTTP
+	// 429, the same searches 4 s apart got none.
+	fs.DurationVar(&o.pace, "pace", 4*time.Second, "at most one Easynews request (search or dl-nzb) per this interval; never lower it")
+	fs.DurationVar(&o.backoff, "backoff", 60*time.Second, "wait after a 429 that carries no Retry-After (not a published Easynews figure: the owner's choice)")
+	fs.IntVar(&o.max429, "max-429", 5, "429 answers in a row to one request that stop the run")
+	fs.StringVar(&o.easynewsURL, "easynews-url", "https://members.easynews.com", "Easynews members API")
+	fs.StringVar(&o.ipURL, "ip-url", "https://api.ipify.org", "service that answers the public IP")
+	fs.StringVar(&o.forbidIP, "forbid-ip", "46.4.38.218", "refuse to run when the public IP is this one (the server's own)")
+	fs.BoolVar(&o.noProwlarr, "no-prowlarr", false, "no Prowlarr fallback")
+	fs.StringVar(&o.prowlarrURL, "prowlarr-url", "http://127.0.0.1:9696/prowlarr", "Prowlarr, as seen inside the VPN's namespace")
+	fs.StringVar(&o.prowlarrTag, "prowlarr-tag", "tiramisu", "the Prowlarr tag of the indexers to search")
+	fs.IntVar(&o.maxGrabs, "prowlarr-max-grabs", 2, "Prowlarr NZBs fetched per post at most (each counts a grab)")
+	fs.IntVar(&o.checkTries, "check-tries", 3, "attempts of a layout or article check that got no answer from the servers")
+	fs.DurationVar(&o.checkWait, "check-wait", 5*time.Second, "wait between those attempts")
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "usage: easynews-convert [flags] STATE")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return nil, err
+	}
+	if fs.NArg() != 1 {
+		fs.Usage()
+		return nil, fmt.Errorf("one STATE directory, please")
+	}
+	o.state = fs.Arg(0)
+	if o.report == "" {
+		o.report = filepath.Join(filepath.Dir(filepath.Clean(o.state)), "easynews-convert-report.json")
+	}
+	if o.pace < 4*time.Second {
+		return nil, fmt.Errorf("--pace %s: Easynews answered 429 below 4 s", o.pace)
+	}
+	if only != "" {
+		o.only = map[string]bool{}
+		for _, id := range strings.Split(only, ",") {
+			if id = strings.ToLower(strings.TrimSpace(id)); id != "" {
+				o.only[id] = true
+				o.onlyList = append(o.onlyList, id)
+			}
+		}
+	}
+	return o, nil
+}
+
+func runMain(ctx context.Context, o *options) error {
+	logf := logfOrDiscard(o.logger)
+	store, err := usenetstore.Open(o.state, o.servers, nil)
+	if err != nil {
+		return fmt.Errorf("STATE: %w", err)
+	}
+	if _, err := os.Stat(filepath.Join(o.state, "easynews.json")); err != nil {
+		return fmt.Errorf("STATE: %w", err)
+	}
+	rep, err := loadReport(o.report, o.state)
+	if err != nil {
+		return fmt.Errorf("report %s: %w", o.report, err)
+	}
+	if o.dryRun {
+		rep.path = "" // never written
+	}
+	posts := store.Posts()
+	todo, notes := selectPosts(posts, rep, o)
+	logf("%d Easynews posts parked; %d to try this run", len(posts), len(todo))
+	r := run{Started: time.Now().UTC(), Limit: o.limit, Only: o.onlyList, DryRun: o.dryRun, Notes: notes}
+	runNo := len(rep.Runs) + 1
+
+	finish := func(stopped string) error {
+		r.Ended = time.Now().UTC()
+		r.Seconds = r.Ended.Sub(r.Started).Seconds()
+		r.Stopped = stopped
+		r.PostsLeft = len(store.Posts())
+		rep.Runs = append(rep.Runs, r)
+		rep.summarize(r.PostsLeft)
+		if o.dryRun {
+			data, err := rep.marshal()
+			if err != nil {
+				return err
+			}
+			_, err = o.stdout.Write(append(data, '\n'))
+			return err
+		}
+		if err := rep.save(); err != nil {
+			return err
+		}
+		logf("report: %s (%s)", o.report, stopped)
+		return nil
+	}
+	if len(todo) == 0 {
+		return finish("done: nothing to convert")
+	}
+
+	if o.envUser == "" || o.envPass == "" {
+		return fmt.Errorf("EASYNEWS_USERNAME and EASYNEWS_PASSWORD must be set")
+	}
+	if len(o.servers) == 0 && o.layout == nil {
+		return fmt.Errorf("no NNTP server: set USENET_SERVER_1 (and _2, _3 ...)")
+	}
+	if !o.skipIPCheck {
+		ip, err := publicIP(ctx, o.httpClient, o.ipURL)
+		if err != nil {
+			return fmt.Errorf("public IP: %w (refusing to run without knowing it)", err)
+		}
+		logf("public IP %s", ip)
+		if ip == o.forbidIP {
+			return fmt.Errorf("public IP %s is the server's own: run inside the VPN's namespace", ip)
+		}
+		r.Notes = append(r.Notes, "public IP "+ip)
+	}
+	if o.layout == nil {
+		if err := loginServers(ctx, o.servers, logf); err != nil {
+			return err
+		}
+		ss := o.servers
+		o.layout = func(ctx context.Context, files []usenet.NZBFile, name string) (*usenet.Release, error) {
+			return usenet.FromNZB(ctx, ss, files, name)
+		}
+		o.check = func(ctx context.Context, rel *usenet.Release) error { return usenetstore.CheckRelease(ctx, ss, rel) }
+	}
+
+	c := &converter{store: store, layout: o.layout, check: o.check, tries: o.checkTries, retryWait: o.checkWait,
+		maxGrabs: o.maxGrabs, dryRun: o.dryRun, now: time.Now, logf: logf,
+		en: &easynews{base: strings.TrimRight(o.easynewsURL, "/"), user: o.envUser, pass: o.envPass, hc: o.httpClient,
+			pace: newPacer(o.pace), backoff: o.backoff, max429: o.max429, logf: logf}}
+	if !o.noProwlarr && o.prowlarrKey != "" {
+		pr := &prowlarrSearch{base: strings.TrimRight(o.prowlarrURL, "/"), key: o.prowlarrKey, tag: o.prowlarrTag,
+			hc: o.httpClient, pace: newPacer(o.pace), fetch: prowlarr.FetchNZB}
+		if names, err := pr.load(ctx); err != nil {
+			logf("prowlarr: %v: no fallback this run", err)
+			r.Notes = append(r.Notes, "no Prowlarr fallback: "+err.Error())
+		} else {
+			logf("prowlarr fallback: %s", strings.Join(names, ", "))
+			r.Notes = append(r.Notes, "Prowlarr fallback: "+strings.Join(names, ", "))
+			c.pr = pr
+		}
+	} else {
+		r.Notes = append(r.Notes, "no Prowlarr fallback (--no-prowlarr or no PROWLARR_API_KEY)")
+	}
+
+	meta, err := openMeta(filepath.Join(o.state, "tiramisu.db"))
+	if err != nil {
+		logf("tiramisu.db: %v: the report goes without titles and episode keys", err)
+		r.Notes = append(r.Notes, "no titles: "+err.Error())
+	}
+	defer meta.close()
+
+	stopped := "done"
+	for i, p := range todo {
+		if o.stopSignaled != nil && o.stopSignaled.Load() {
+			stopped = "signal"
+			break
+		}
+		if ctx.Err() != nil {
+			stopped = "interrupted"
+			break
+		}
+		m := meta.lookup(p.ID)
+		rec := record{ID: p.ID, Title: m.Title, Kind: m.kind(), EpisodeKey: m.EpisodeKey, Name: p.Filename + p.Ext,
+			Size: p.Size, Run: runNo}
+		t0 := time.Now()
+		err := c.convert(ctx, p, &rec)
+		rec.Seconds = float64(time.Since(t0).Milliseconds()) / 1000
+		rec.At = time.Now().UTC()
+		r.Processed++
+		if !(errors.Is(err, errAbort) && ctx.Err() != nil) {
+			rep.put(rec) // an interrupted post is not recorded: the next run tries it again
+		}
+		logf("[%d/%d] %s %s -> %s %s (%.1fs)", i+1, len(todo), p.ID, rec.Name, rec.Outcome, oneLine(rec.Detail, rec.Prowlarr), rec.Seconds)
+		if !o.dryRun {
+			rep.summarize(len(store.Posts()))
+			if serr := rep.save(); serr != nil {
+				return fmt.Errorf("report: %w", serr)
+			}
+		}
+		if errors.Is(err, errAbort) {
+			stopped = "stopped: " + err.Error()
+			break
+		}
+	}
+	return finish(stopped)
+}
+
+func oneLine(parts ...string) string {
+	var out []string
+	for _, p := range parts {
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	s := strings.Join(out, " | ")
+	if len(s) > 300 {
+		s = s[:300] + "..."
+	}
+	return s
+}
+
+// selectPosts picks this run's posts: --only's (in its order), else every parked post the
+// report holds no final outcome for (or any, with --retry-failed), at most --limit.
+func selectPosts(posts []usenetstore.Post, rep *report, o *options) ([]usenetstore.Post, []string) {
+	var notes []string
+	var out []usenetstore.Post
+	if o.only != nil {
+		byID := map[string]usenetstore.Post{}
+		for _, p := range posts {
+			byID[p.ID] = p
+		}
+		for _, id := range o.onlyList {
+			if p, ok := byID[id]; ok {
+				out = append(out, p)
+			} else {
+				notes = append(notes, id+" is not a parked post (converted already, a set or unknown)")
+			}
+		}
+	} else {
+		skipped := 0
+		for _, p := range posts {
+			if last, ok := rep.last(p.ID); ok && terminal(last.Outcome) && !converted(last.Outcome) && !o.retryFailed {
+				skipped++
+				continue
+			}
+			out = append(out, p)
+		}
+		if skipped > 0 {
+			notes = append(notes, fmt.Sprintf("%d posts an earlier run gave up on were skipped (--retry-failed tries them)", skipped))
+		}
+	}
+	if o.limit > 0 && len(out) > o.limit {
+		out = out[:o.limit]
+	}
+	return out, notes
+}
+
+func publicIP(ctx context.Context, hc *http.Client, u string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256))
+	if err != nil {
+		return "", err
+	}
+	ip := strings.TrimSpace(string(body))
+	if ip == "" || strings.ContainsAny(ip, " \n<") {
+		return "", fmt.Errorf("not an IP: %q", ip)
+	}
+	return ip, nil
+}
+
+// loginServers logs in to every NNTP server with a STAT of an article no one has: a login
+// that fails stops the run before Easynews gets a request.
+func loginServers(ctx context.Context, ss usenet.Servers, logf func(string, ...any)) error {
+	for i, s := range ss {
+		ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		_, err := s.Stat(ctx, "easynews-convert-login-check@invalid")
+		cancel()
+		if err != nil {
+			return fmt.Errorf("NNTP server %d (%s): %w", i+1, s.Addr, err)
+		}
+		logf("NNTP server %d: %s logged in", i+1, s.Addr)
+	}
+	return nil
+}

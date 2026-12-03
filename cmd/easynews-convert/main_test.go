@@ -1,0 +1,561 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha1"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"tiramisu/internal/usenet"
+	"tiramisu/internal/usenetstore"
+)
+
+func TestShortQuery(t *testing.T) {
+	for _, c := range []struct{ in, want string }{
+		// The sample's post 317: the full name finds nothing, "-SiGMA" reading as "not SiGMA".
+		{"3rd Rock from the Sun (1996) - S03E16 - Pickles and Ice Cream - [AMZN WEBDL-1080p AAC 5.1] [72389]-SiGMA",
+			"3rd Rock from the Sun 1996 S03E16 Pickles and Ice Cream"},
+		{"The.Penguins.Of.Madagascar.S03E32.Tunnel.of.Love.AAC2.0.1080p.WEBRip.x265-PoF",
+			"The.Penguins.Of.Madagascar.S03E32.Tunnel.of.Love.AAC2.0.1080p.WEBRip.x265"},
+		{"Show S01E02 {tracker} [eztv]", "Show S01E02"},
+	} {
+		if got := shortQuery(c.in); got != c.want {
+			t.Errorf("shortQuery(%q) = %q; want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestMatchPrefersTheHash(t *testing.T) {
+	p := usenetstore.Post{Hash: "H1", Filename: "Film.2020.1080p-GRP", Ext: ".mkv", Size: 100}
+	rows := []row{
+		{Hash: "OTHER", Filename: "Film.2020.1080p-GRP", Ext: ".mkv", Size: 100},
+		{Hash: "h1", Filename: "renamed", Ext: ".mkv", Size: 5},
+	}
+	if r, how, ok := match(rows, p); !ok || how != "hash" || r.Hash != "h1" {
+		t.Errorf("match = %+v %q %v", r, how, ok)
+	}
+	if r, how, ok := match(rows[:1], p); !ok || how != "name+size" || r.Hash != "OTHER" {
+		t.Errorf("name+size match = %+v %q %v", r, how, ok)
+	}
+	off := []row{{Hash: "X", Filename: "Film.2020.1080p-GRP", Ext: ".mkv", Size: 101}}
+	if _, _, ok := match(off, p); ok {
+		t.Error("a row one byte off matched")
+	}
+	pw := []row{{Hash: "X", Filename: "Film.2020.1080p-GRP", Ext: ".mkv", Size: 100, Passwd: true}}
+	if _, _, ok := match(pw, p); ok {
+		t.Error("a passworded row matched by name")
+	}
+}
+
+// The dl-nzb form is the fork's: autoNZB, the key "0&sig=<sig>" naming hash|b64(name):b64(ext)
+// (unpadded), and nameZipQ0.
+func TestNZBForm(t *testing.T) {
+	form := nzbForm(row{Hash: "abc", Filename: "Film", Ext: ".mkv", Sig: "S/IG+="})
+	v, err := url.ParseQuery(form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v.Get("autoNZB") != "1" || v.Get("nameZipQ0") != "Film" {
+		t.Errorf("form %v", v)
+	}
+	if got := v.Get("0&sig=S/IG+="); got != "abc|RmlsbQ:Lm1rdg" {
+		t.Errorf("volume key: %q (form %s)", got, form)
+	}
+}
+
+func TestDecodeRows(t *testing.T) {
+	rows, err := decodeRows([]byte(`{"data":[{"0":"h","10":"Name","11":"MKV","rawSize":12,"sig":"s","5":"06-12-2010 03:25:58"},{"0":"","10":"x"},"junk"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0].Ext != ".mkv" || rows[0].Size != 12 || rows[0].Posted != "06-12-2010 03:25:58" {
+		t.Errorf("rows %+v", rows)
+	}
+}
+
+// --- a fake Easynews, Prowlarr and NNTP ---
+
+type fakePost struct {
+	hash, name, ext string
+	size            int64
+}
+
+func postID(hash string) string {
+	sum := sha1.Sum([]byte("easynews:" + hash))
+	return hex.EncodeToString(sum[:])
+}
+
+// fake serves the members API and Prowlarr. NZB subjects carry what the fake layout returns:
+// "size=N" and "missing".
+type fake struct {
+	t        *testing.T
+	mu       sync.Mutex
+	searches map[string][]map[string]any // gps -> rows
+	nzbs     map[string]string           // hash -> subject
+	answers  []int                       // queued statuses for the next Easynews requests
+	empty    int                         // empty search bodies to send
+	times    []time.Time                 // every Easynews request
+	nzbAsked []url.Values
+	// Prowlarr
+	prResults map[string][]map[string]any // query -> results
+	prNZB     map[string]string           // path -> subject
+	prFetched []string
+	prQueries []string
+	srv       *httptest.Server
+}
+
+func nzbDoc(subject string) string {
+	return `<?xml version="1.0" encoding="iso-8859-1"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb"><file subject="` + subject + `"><segments><segment number="1" bytes="10">a@b</segment></segments></file></nzb>`
+}
+
+func newFake(t *testing.T) *fake {
+	f := &fake{t: t, searches: map[string][]map[string]any{}, nzbs: map[string]string{},
+		prResults: map[string][]map[string]any{}, prNZB: map[string]string{}}
+	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	switch {
+	case strings.HasPrefix(r.URL.Path, "/prowlarr/"):
+		f.serveProwlarr(w, r)
+		return
+	case strings.HasPrefix(r.URL.Path, "/2.0/"):
+	default:
+		http.NotFound(w, r)
+		return
+	}
+	f.times = append(f.times, time.Now())
+	if u, p, ok := r.BasicAuth(); !ok || u != "user" || p != "pass" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	if len(f.answers) > 0 {
+		code := f.answers[0]
+		f.answers = f.answers[1:]
+		if code != http.StatusOK {
+			w.WriteHeader(code)
+			return
+		}
+	}
+	switch r.URL.Path {
+	case "/2.0/search/solr-search/":
+		if f.empty > 0 {
+			f.empty--
+			return
+		}
+		q := r.URL.Query()
+		if q.Get("fty[]") != "VIDEO" || q.Get("pby") != "250" {
+			f.t.Errorf("search params %v", q)
+		}
+		json.NewEncoder(w).Encode(map[string]any{"data": f.searches[q.Get("gps")]})
+	case "/2.0/api/dl-nzb":
+		body, _ := io.ReadAll(r.Body)
+		v, _ := url.ParseQuery(string(body))
+		f.nzbAsked = append(f.nzbAsked, v)
+		for k, val := range v {
+			if strings.HasPrefix(k, "0") {
+				hash := strings.SplitN(val[0], "|", 2)[0]
+				io.WriteString(w, nzbDoc(f.nzbs[hash]))
+				return
+			}
+		}
+		f.t.Errorf("dl-nzb without a volume: %v", v)
+	}
+}
+
+func (f *fake) serveProwlarr(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/prowlarr/nzb/") {
+		f.prFetched = append(f.prFetched, r.URL.Path)
+		io.WriteString(w, nzbDoc(f.prNZB[r.URL.Path]))
+		return
+	}
+	if r.Header.Get("X-Api-Key") != "prkey" {
+		w.WriteHeader(http.StatusUnauthorized)
+		return
+	}
+	switch r.URL.Path {
+	case "/prowlarr/api/v1/tag":
+		io.WriteString(w, `[{"id":3,"label":"other"},{"id":7,"label":"Tiramisu"}]`)
+	case "/prowlarr/api/v1/indexer":
+		io.WriteString(w, `[{"id":1,"name":"NZBgeek","enable":true,"protocol":"usenet","tags":[7]},
+			{"id":2,"name":"Torrents","enable":true,"protocol":"torrent","tags":[7]},
+			{"id":3,"name":"Off","enable":false,"protocol":"usenet","tags":[7]}]`)
+	case "/prowlarr/api/v1/search":
+		q := r.URL.Query()
+		if got := q["indexerIds"]; len(got) != 1 || got[0] != "1" {
+			f.t.Errorf("prowlarr indexers %v", got)
+		}
+		f.prQueries = append(f.prQueries, q.Get("query"))
+		json.NewEncoder(w).Encode(f.prResults[q.Get("query")])
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+var reSizeTag = regexp.MustCompile(`size=(\d+)`)
+
+// fakeLayout lays out what an NZB's subject says.
+func fakeLayout(_ context.Context, files []usenet.NZBFile, name string) (*usenet.Release, error) {
+	subj := files[0].Subject
+	if strings.Contains(subj, "missing") {
+		return nil, fmt.Errorf("usenet: first article of x: article <a@b>: %w", usenet.ErrNoArticle)
+	}
+	if strings.Contains(subj, "sevenzip") {
+		return nil, fmt.Errorf("usenet: x is a 7z archive: compressed, it cannot be read in place")
+	}
+	m := reSizeTag.FindStringSubmatch(subj)
+	n, _ := strconv.ParseInt(m[1], 10, 64)
+	return &usenet.Release{Name: name + ".mkv", Size: n,
+		Volumes: []usenet.Volume{{Name: name + ".mkv", Size: n, PartSize: n, IDs: files[0].IDs}},
+		Extents: []usenet.Extent{{Volume: 0, Offset: 0, Length: n}}}, nil
+}
+
+// writeState writes a fork STATE with posts and one RAR set (with its layout).
+func writeState(t *testing.T, posts []fakePost) string {
+	t.Helper()
+	dir := filepath.Join(t.TempDir(), "STATE")
+	os.MkdirAll(filepath.Join(dir, "usenet"), 0o700)
+	var items []map[string]any
+	for i, p := range posts {
+		items = append(items, map[string]any{"hash": p.hash, "filename": p.name, "ext": p.ext, "size": p.size,
+			"down_url": "https://members.example.invalid/dl", "farm": "auto", "port": "443"})
+		if i == 1 {
+			items = append(items, map[string]any{"kind": "set", "hash": "nzbgeek-g1", "filename": "Set.Film", "ext": ".mkv", "size": 7000, "nzb": "g1"})
+		}
+	}
+	data, _ := json.MarshalIndent(items, "", "  ")
+	os.WriteFile(filepath.Join(dir, "easynews.json"), data, 0o600)
+	layout, err := os.ReadFile("../../internal/usenetstore/testdata/fork-state/usenet/b268c04ec5f0b4ddefde33e5e5bfca88e2a45e74.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha1.Sum([]byte("easynews-set:nzbgeek-g1"))
+	os.WriteFile(filepath.Join(dir, "usenet", hex.EncodeToString(sum[:])+".json"), layout, 0o600)
+	return dir
+}
+
+func testOptions(t *testing.T, f *fake, state string) *options {
+	return &options{state: state, report: filepath.Join(filepath.Dir(state), "report.json"),
+		pace: 30 * time.Millisecond, backoff: 10 * time.Millisecond, max429: 2,
+		easynewsURL: f.srv.URL, prowlarrURL: f.srv.URL + "/prowlarr", prowlarrTag: "tiramisu", maxGrabs: 2,
+		checkTries: 2, checkWait: time.Millisecond, skipIPCheck: true,
+		logger: log.New(io.Discard, "", 0), stdout: io.Discard, httpClient: f.srv.Client(),
+		envUser: "user", envPass: "pass", prowlarrKey: "prkey",
+		layout: fakeLayout, check: func(context.Context, *usenet.Release) error { return nil }}
+}
+
+func row4(p fakePost, hash string) map[string]any {
+	return map[string]any{"0": hash, "10": p.name, "11": strings.TrimPrefix(p.ext, "."), "rawSize": p.size,
+		"sig": "sig-" + hash, "5": "01-02-2020 03:04:05", "type": "VIDEO"}
+}
+
+type refInfo struct {
+	name string
+	size int64
+}
+
+func refsOf(t *testing.T, state string) (map[string]refInfo, *usenetstore.Store) {
+	t.Helper()
+	s, err := usenetstore.Open(state, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]refInfo{}
+	for _, r := range s.Refs() {
+		out[r.ID] = refInfo{r.Name, r.Size}
+	}
+	return out, s
+}
+
+func loadTestReport(t *testing.T, path string) *report {
+	t.Helper()
+	r, err := loadReport(path, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r
+}
+
+// A run converts what it can under the old ids, leaves the rest parked, and lists every id
+// with the same name and size before and after.
+func TestRunConvertsUnderTheOldIDs(t *testing.T) {
+	posts := []fakePost{
+		{"hashA", "Film.A.2020.1080p-GRP", ".mkv", 1000},                                      // by hash
+		{"hashB", "Film.B.2021.1080p-GRP", ".mp4", 2000},                                      // same name and size, other hash
+		{"hashC", "Show (1996) - S03E16 - Title - [WEBDL-1080p] [72389]-SiGMA", ".mkv", 3000}, // short query
+		{"hashD", "Film.D.2022.1080p-GRP", ".mkv", 4000},                                      // other size on Easynews, right one on Prowlarr
+		{"hashE", "Film.E.2023.1080p-GRP", ".mkv", 5000},                                      // nowhere
+		{"hashF", "Film.F.2024.1080p-GRP", ".mkv", 6000},                                      // articles gone, nowhere else
+	}
+	state := writeState(t, posts)
+	f := newFake(t)
+	f.searches[solrClean(posts[0].name)] = []map[string]any{row4(posts[0], "hashA")}
+	f.nzbs["hashA"] = "a size=1000"
+	f.searches[solrClean(posts[1].name)] = []map[string]any{row4(posts[1], "hashB-relisted")}
+	f.nzbs["hashB-relisted"] = "b size=2000"
+	f.searches[shortQuery(posts[2].name)] = []map[string]any{row4(posts[2], "hashC")}
+	f.nzbs["hashC"] = "c size=3000"
+	f.searches[solrClean(posts[3].name)] = []map[string]any{row4(posts[3], "hashD")}
+	f.nzbs["hashD"] = "d size=3999"
+	f.prResults[posts[3].name] = []map[string]any{
+		{"guid": "https://nzbgeek.info/geekseek.php?guid=gD", "title": "Film.D.2022.1080p-GRP", "size": 4200,
+			"protocol": "usenet", "indexer": "NZBgeek", "indexerId": 1, "downloadUrl": f.srv.URL + "/prowlarr/nzb/d"},
+		{"guid": "x2", "title": "Other.Film", "size": 4200, "protocol": "usenet", "indexer": "NZBgeek", "indexerId": 1,
+			"downloadUrl": f.srv.URL + "/prowlarr/nzb/x"},
+	}
+	f.prNZB["/prowlarr/nzb/d"] = "d2 size=4000"
+	f.searches[solrClean(posts[5].name)] = []map[string]any{row4(posts[5], "hashF")}
+	f.nzbs["hashF"] = "f missing"
+
+	before, _ := refsOf(t, state)
+	o := testOptions(t, f, state)
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	after, s := refsOf(t, state)
+	if len(after) != len(before) {
+		t.Fatalf("refs %d -> %d", len(before), len(after))
+	}
+	for id, r := range before {
+		if after[id] != r {
+			t.Errorf("ref %s: %+v -> %+v", id, r, after[id])
+		}
+	}
+	want := map[string]string{"hashA": outConverted, "hashB": outConverted, "hashC": outConverted,
+		"hashD": outConvertedProwlarr, "hashE": outNotFound, "hashF": outArticlesMissing}
+	rep := loadTestReport(t, o.report)
+	for _, p := range posts {
+		id := postID(p.hash)
+		rec, ok := rep.last(id)
+		if !ok || rec.Outcome != want[p.hash] {
+			t.Errorf("%s: %+v; want %s", p.hash, rec, want[p.hash])
+		}
+		if parked := s.Parked(id); parked == converted(want[p.hash]) {
+			t.Errorf("%s parked %v", p.hash, parked)
+		}
+		if converted(want[p.hash]) {
+			e, ok := s.Filed(id)
+			if !ok || e.Name != p.name || e.Ext != p.ext || e.Size != p.size {
+				t.Errorf("%s entry %+v", p.hash, e)
+			}
+		}
+	}
+	if rec, _ := rep.last(postID("hashB")); rec.Match != "name+size" {
+		t.Errorf("B matched by %q", rec.Match)
+	}
+	if rec, _ := rep.last(postID("hashC")); rec.Match != "short query, hash" {
+		t.Errorf("C matched by %q", rec.Match)
+	}
+	if e, _ := s.Filed(postID("hashD")); e.GUID != "gD" || e.Indexer != "NZBgeek" || e.IndexerID != 1 {
+		t.Errorf("D entry %+v", e)
+	}
+	if e, _ := s.Filed(postID("hashA")); e.GUID != "easynews:hashA" || e.Indexer != "easynews" {
+		t.Errorf("A entry %+v", e)
+	}
+	// dl-nzb asked with the hit's hash and sig, never the stored hash, for B.
+	foundB := false
+	for _, v := range f.nzbAsked {
+		if v.Get("0&sig=sig-hashB-relisted") != "" {
+			foundB = true
+		}
+	}
+	if !foundB {
+		t.Errorf("dl-nzb for B: %v", f.nzbAsked)
+	}
+	// Only D's named result was fetched: one grab.
+	if len(f.prFetched) != 1 || f.prFetched[0] != "/prowlarr/nzb/d" {
+		t.Errorf("prowlarr fetched %v", f.prFetched)
+	}
+	// Paced.
+	for i := 1; i < len(f.times); i++ {
+		if d := f.times[i].Sub(f.times[i-1]); d < 29*time.Millisecond {
+			t.Errorf("Easynews requests %d and %d %s apart", i-1, i, d)
+		}
+	}
+	if rep.Totals[outConverted] != 3 || rep.Totals[outConvertedProwlarr] != 1 || len(rep.NotConverted) != 2 || rep.PostsLeft != 2 {
+		t.Errorf("totals %v, not converted %v, left %d", rep.Totals, rep.NotConverted, rep.PostsLeft)
+	}
+	// easynews.json keeps the set and the two left, in order.
+	data, _ := os.ReadFile(filepath.Join(state, "easynews.json"))
+	var left []map[string]any
+	json.Unmarshal(data, &left)
+	if len(left) != 3 || left[0]["kind"] != "set" || left[1]["hash"] != "hashE" || left[2]["hash"] != "hashF" ||
+		left[1]["farm"] != "auto" {
+		t.Errorf("easynews.json left %v", left)
+	}
+
+	// A second run tries nothing: E and F were given up on.
+	n := len(f.times)
+	if err := runMain(context.Background(), testOptions(t, f, state)); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.times) != n {
+		t.Errorf("second run sent %d Easynews requests", len(f.times)-n)
+	}
+	rep = loadTestReport(t, o.report)
+	if len(rep.Runs) != 2 || rep.Runs[1].Processed != 0 {
+		t.Errorf("runs %+v", rep.Runs)
+	}
+	// --only names F: tried again.
+	o3 := testOptions(t, f, state)
+	o3.only, o3.onlyList = map[string]bool{postID("hashF"): true}, []string{postID("hashF")}
+	if err := runMain(context.Background(), o3); err != nil {
+		t.Fatal(err)
+	}
+	if rep = loadTestReport(t, o.report); rep.Runs[2].Processed != 1 {
+		t.Errorf("--only run %+v", rep.Runs[2])
+	}
+}
+
+// A 429 waits and asks again; too many in a row stop the run with the post left to retry.
+// An empty search body twice is inconclusive: an error, never not-found, and no fallback.
+func TestThrottlingIsNeverNotFound(t *testing.T) {
+	posts := []fakePost{{"hashA", "Film.A", ".mkv", 1000}, {"hashB", "Film.B", ".mkv", 2000}, {"hashC", "Film.C", ".mkv", 3000}}
+	state := writeState(t, posts)
+	f := newFake(t)
+	f.searches["Film.A"] = []map[string]any{row4(posts[0], "hashA")}
+	f.nzbs["hashA"] = "a size=1000"
+	f.answers = []int{429, 200} // A's search: one 429, then fine
+	o := testOptions(t, f, state)
+	o.limit = 1
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := loadTestReport(t, o.report).last(postID("hashA")); rec.Outcome != outConverted {
+		t.Fatalf("A after one 429: %+v", rec)
+	}
+	// B: two empty bodies.
+	f.empty = 2
+	o = testOptions(t, f, state)
+	o.limit = 1
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	rep := loadTestReport(t, o.report)
+	if rec, _ := rep.last(postID("hashB")); rec.Outcome != outError || rec.Prowlarr != "" {
+		t.Errorf("B after empty answers: %+v", rec)
+	}
+	if len(f.prQueries) != 0 {
+		t.Errorf("prowlarr asked %v", f.prQueries)
+	}
+	// B again (errors are retried) and C: 429s past max-429 stop the run at B.
+	f.answers = []int{429, 429, 429, 429}
+	o = testOptions(t, f, state)
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	rep = loadTestReport(t, o.report)
+	last := rep.Runs[len(rep.Runs)-1]
+	if last.Processed != 1 || !strings.Contains(last.Stopped, "429") {
+		t.Errorf("run %+v", last)
+	}
+	if _, ok := rep.last(postID("hashC")); ok {
+		t.Error("C was tried after the run stopped")
+	}
+	_, s := refsOf(t, state)
+	if !s.Parked(postID("hashB")) || !s.Parked(postID("hashC")) {
+		t.Error("B or C unparked")
+	}
+}
+
+// A dry run searches and checks but writes nothing.
+func TestDryRunWritesNothing(t *testing.T) {
+	posts := []fakePost{{"hashA", "Film.A", ".mkv", 1000}}
+	state := writeState(t, posts)
+	before, _ := os.ReadFile(filepath.Join(state, "easynews.json"))
+	f := newFake(t)
+	f.searches["Film.A"] = []map[string]any{row4(posts[0], "hashA")}
+	f.nzbs["hashA"] = "a size=1000"
+	o := testOptions(t, f, state)
+	o.dryRun = true
+	var out bytes.Buffer
+	o.stdout = &out
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	after, _ := os.ReadFile(filepath.Join(state, "easynews.json"))
+	if !bytes.Equal(before, after) {
+		t.Error("easynews.json changed")
+	}
+	for _, p := range []string{filepath.Join(state, "usenet.json"), filepath.Join(state, "usenet", postID("hashA")+".json"), o.report} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Errorf("%s written", p)
+		}
+	}
+	var rep report
+	if err := json.Unmarshal(out.Bytes(), &rep); err != nil || len(rep.Posts) != 1 || rep.Posts[0].Outcome != outConverted {
+		t.Errorf("dry-run report %v %s", err, out.String())
+	}
+}
+
+// A post a fresh easynews.json put back over a converted copy is finished without a request.
+func TestRerunFinishesWithoutRequests(t *testing.T) {
+	posts := []fakePost{{"hashA", "Film.A", ".mkv", 1000}}
+	state := writeState(t, posts)
+	fresh, _ := os.ReadFile(filepath.Join(state, "easynews.json"))
+	f := newFake(t)
+	f.searches["Film.A"] = []map[string]any{row4(posts[0], "hashA")}
+	f.nzbs["hashA"] = "a size=1000"
+	if err := runMain(context.Background(), testOptions(t, f, state)); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(state, "easynews.json"), fresh, 0o600)
+	n := len(f.times)
+	if err := runMain(context.Background(), testOptions(t, f, state)); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.times) != n {
+		t.Errorf("%d requests to finish", len(f.times)-n)
+	}
+	_, s := refsOf(t, state)
+	if s.Parked(postID("hashA")) {
+		t.Error("still parked")
+	}
+}
+
+// A refused account stops the run at once.
+func TestUnauthorizedStops(t *testing.T) {
+	posts := []fakePost{{"hashA", "Film.A", ".mkv", 1000}, {"hashB", "Film.B", ".mkv", 2000}}
+	state := writeState(t, posts)
+	f := newFake(t)
+	o := testOptions(t, f, state)
+	o.envPass = "wrong"
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	rep := loadTestReport(t, o.report)
+	if len(f.times) != 1 || rep.Runs[0].Processed != 1 || !strings.Contains(rep.Runs[0].Stopped, "401") {
+		t.Errorf("%d requests, run %+v", len(f.times), rep.Runs[0])
+	}
+}
+
+// The --pace floor holds.
+func TestPaceFloor(t *testing.T) {
+	if _, err := parseFlags([]string{"--pace", "3s", "/x/STATE"}); err == nil {
+		t.Error("--pace 3s accepted")
+	}
+	o, err := parseFlags([]string{"--only", "AB, cd", "/x/STATE"})
+	if err != nil || o.report != "/x/easynews-convert-report.json" || len(o.onlyList) != 2 || o.onlyList[0] != "ab" {
+		t.Errorf("%+v %v", o, err)
+	}
+}

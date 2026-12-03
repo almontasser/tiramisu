@@ -1,0 +1,270 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// errInconclusive is an Easynews answer that says nothing about the post: an empty search
+// body, a timeout, a 5xx. The post is left for the next run, never reported as gone.
+var errInconclusive = errors.New("inconclusive Easynews answer")
+
+// errAbort stops the run: the account was refused (401, 403) or Easynews kept answering 429.
+var errAbort = errors.New("run stopped")
+
+// pacer spaces requests at least every apart, across every caller.
+type pacer struct {
+	every time.Duration
+	mu    sync.Mutex
+	last  time.Time
+	now   func() time.Time
+	sleep func(ctx context.Context, d time.Duration) error
+}
+
+func newPacer(every time.Duration) *pacer {
+	return &pacer{every: every, now: time.Now, sleep: sleepCtx}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// wait returns when the next request may go.
+func (p *pacer) wait(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.last.IsZero() {
+		if err := p.sleep(ctx, p.last.Add(p.every).Sub(p.now())); err != nil {
+			return err
+		}
+	}
+	p.last = p.now()
+	return nil
+}
+
+// row is one search hit, the fields the converter reads. Sig is what dl-nzb needs: never
+// print it.
+type row struct {
+	Hash     string
+	Filename string
+	Ext      string // lowercase, with the dot
+	Size     int64
+	Posted   string
+	Type     string
+	Passwd   bool
+	Virus    bool
+	Sig      string
+}
+
+// easynews talks to the members API: the solr search and dl-nzb, both paced.
+type easynews struct {
+	base       string
+	user, pass string
+	hc         *http.Client
+	pace       *pacer
+	backoff    time.Duration // a 429 without Retry-After waits this long
+	max429     int           // 429s in a row on one request that stop the run
+	logf       func(format string, args ...any)
+}
+
+// requestTimeout bounds one Easynews request: the sample's searches took up to 8.6 s and its
+// NZBs up to 3.4 s.
+const requestTimeout = 60 * time.Second
+
+// do sends one request built by build, paced, and returns the body of a 200. A 429 waits for
+// Retry-After (or e.backoff) and asks again at the same pace, up to e.max429 times in a row; a
+// timeout or a network error is asked once more. 401 and 403 stop the run.
+func (e *easynews) do(ctx context.Context, what string, build func(ctx context.Context) (*http.Request, error)) ([]byte, error) {
+	n429, netErrs := 0, 0
+	for {
+		if err := e.pace.wait(ctx); err != nil {
+			return nil, err
+		}
+		body, status, retryAfter, err := e.once(ctx, build)
+		switch {
+		case err != nil && ctx.Err() != nil:
+			return nil, ctx.Err()
+		case err != nil:
+			if netErrs++; netErrs < 2 {
+				continue
+			}
+			return nil, fmt.Errorf("easynews %s: %v: %w", what, err, errInconclusive)
+		case status == http.StatusOK:
+			return body, nil
+		case status == http.StatusTooManyRequests:
+			if n429++; n429 > e.max429 {
+				return nil, fmt.Errorf("easynews %s: %d answers 429 in a row: %w", what, n429, errAbort)
+			}
+			wait := e.backoff
+			if retryAfter > 0 {
+				wait = retryAfter
+			}
+			e.logf("[easynews] %s: 429, waiting %s before asking again", what, wait)
+			if err := sleepCtx(ctx, wait); err != nil {
+				return nil, err
+			}
+		case status == http.StatusUnauthorized || status == http.StatusForbidden:
+			return nil, fmt.Errorf("easynews %s: HTTP %d: %w", what, status, errAbort)
+		default:
+			return nil, fmt.Errorf("easynews %s: HTTP %d: %w", what, status, errInconclusive)
+		}
+	}
+}
+
+func (e *easynews) once(ctx context.Context, build func(ctx context.Context) (*http.Request, error)) ([]byte, int, time.Duration, error) {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	req, err := build(ctx)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	req.SetBasicAuth(e.user, e.pass)
+	resp, err := e.hc.Do(req)
+	if err != nil {
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err // never print the URL
+		}
+		return nil, 0, 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		return nil, resp.StatusCode, retryAfter(resp.Header.Get("Retry-After")), nil
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	return body, resp.StatusCode, 0, nil
+}
+
+// retryAfter reads a Retry-After header in seconds or as a date; 0 for none.
+func retryAfter(h string) time.Duration {
+	h = strings.TrimSpace(h)
+	if h == "" {
+		return 0
+	}
+	if n, err := strconv.Atoi(h); err == nil && n > 0 {
+		return time.Duration(n) * time.Second
+	}
+	if t, err := http.ParseTime(h); err == nil {
+		if d := time.Until(t); d > 0 {
+			return d
+		}
+	}
+	return 0
+}
+
+// search runs the fork's search (internal/easynews solrOnce on nzbgeek-indexer): video posts,
+// 250 a page, by relevance. An empty body, which Easynews sends when it is throttling, is
+// asked once more and is then inconclusive.
+func (e *easynews) search(ctx context.Context, query string) ([]row, error) {
+	q := url.Values{
+		"fly": {"2"}, "sb": {"1"}, "pno": {"1"}, "u": {"1"}, "chxu": {"1"}, "chxgx": {"1"},
+		"st": {"basic"}, "gps": {solrClean(query)}, "vv": {"1"}, "safeO": {"0"}, "s1": {"relevance"}, "s1d": {"-"},
+		"fty[]": {"VIDEO"}, "pby": {"250"},
+	}
+	for attempt := 0; ; attempt++ {
+		body, err := e.do(ctx, "search", func(ctx context.Context) (*http.Request, error) {
+			return http.NewRequestWithContext(ctx, http.MethodGet, e.base+"/2.0/search/solr-search/?"+q.Encode(), nil)
+		})
+		if err != nil {
+			return nil, err
+		}
+		if len(bytes.TrimSpace(body)) > 0 {
+			return decodeRows(body)
+		}
+		if attempt == 1 {
+			return nil, fmt.Errorf("easynews search: empty answer twice: %w", errInconclusive)
+		}
+	}
+}
+
+// decodeRows reads a search page's rows.
+func decodeRows(body []byte) ([]row, error) {
+	var page struct {
+		Data []json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(body, &page); err != nil {
+		return nil, fmt.Errorf("easynews search: %v: %w", err, errInconclusive)
+	}
+	var out []row
+	for _, raw := range page.Data {
+		var r struct {
+			Hash     string `json:"0"`
+			Posted   string `json:"5"`
+			Filename string `json:"10"`
+			Ext      string `json:"11"`
+			RawSize  int64  `json:"rawSize"`
+			Type     string `json:"type"`
+			Passwd   bool   `json:"passwd"`
+			Virus    bool   `json:"virus"`
+			Sig      string `json:"sig"`
+		}
+		if json.Unmarshal(raw, &r) != nil || r.Hash == "" || r.Filename == "" {
+			continue
+		}
+		ext := strings.ToLower(r.Ext)
+		if ext != "" && ext[0] != '.' {
+			ext = "." + ext
+		}
+		out = append(out, row{Hash: r.Hash, Filename: r.Filename, Ext: ext, Size: r.RawSize, Posted: r.Posted,
+			Type: r.Type, Passwd: r.Passwd, Virus: r.Virus, Sig: r.Sig})
+	}
+	return out, nil
+}
+
+// nzb asks dl-nzb for one post's NZB, as the fork asks for a set's volumes (internal/easynews
+// nzb on nzbgeek-indexer): the post's hash, its name and extension (base64, unpadded) under
+// the key "0&sig=<sig>". Without the sig the NZB comes back empty.
+func (e *easynews) nzb(ctx context.Context, r row) ([]byte, error) {
+	form := nzbForm(r)
+	return e.do(ctx, "dl-nzb", func(ctx context.Context) (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.base+"/2.0/api/dl-nzb", strings.NewReader(form))
+		if err == nil {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		return req, err
+	})
+}
+
+func nzbForm(r row) string {
+	b64 := func(s string) string { return strings.TrimRight(base64.StdEncoding.EncodeToString([]byte(s)), "=") }
+	key := "0"
+	if r.Sig != "" {
+		key += "&sig=" + r.Sig
+	}
+	return "autoNZB=1&" + url.QueryEscape(key) + "=" + url.QueryEscape(r.Hash+"|"+b64(r.Filename)+":"+b64(r.Ext)) +
+		"&nameZipQ0=" + url.QueryEscape(r.Filename)
+}
+
+// logfOrDiscard is log.Printf, or nothing for a nil logger.
+func logfOrDiscard(l *log.Logger) func(string, ...any) {
+	if l == nil {
+		return func(string, ...any) {}
+	}
+	return l.Printf
+}
