@@ -133,7 +133,9 @@ func (c *converter) layoutAndCheck(ctx context.Context, files []usenet.NZBFile, 
 	switch {
 	case errors.Is(err, usenet.ErrNoArticle):
 		return nil, &failure{outcome: outArticlesMissing, detail: err.Error(), fallback: true}
-	case err != nil && unanswered(err):
+	case err != nil && (unanswered(err) || strings.Contains(err.Error(), "first article of")):
+		// An article fetch that failed without a 430 (a 4xx/5xx answer, a protocol or yEnc
+		// error) says nothing about the release: the next run tries again.
 		return nil, &failure{outcome: outError, detail: "layout: " + err.Error()}
 	case err != nil:
 		return nil, &failure{outcome: outLayoutRefused, detail: err.Error(), fallback: true}

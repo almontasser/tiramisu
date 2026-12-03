@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -219,6 +220,9 @@ func fakeLayout(_ context.Context, files []usenet.NZBFile, name string) (*usenet
 	subj := files[0].Subject
 	if strings.Contains(subj, "missing") {
 		return nil, fmt.Errorf("usenet: first article of x: article <a@b>: %w", usenet.ErrNoArticle)
+	}
+	if strings.Contains(subj, "badanswer") {
+		return nil, fmt.Errorf("usenet: first article of x: article <a@b>: usenet news.example:563: BODY: 502 not now")
 	}
 	if strings.Contains(subj, "sevenzip") {
 		return nil, fmt.Errorf("usenet: x is a 7z archive: compressed, it cannot be read in place")
@@ -623,5 +627,60 @@ func TestPublicIPGate(t *testing.T) {
 	}
 	if len(f.times) != 0 {
 		t.Errorf("%d Easynews requests", len(f.times))
+	}
+}
+
+// A first article fetched without a 430 (a 502, say) is an error the next run retries, never
+// layout-refused, and Prowlarr is not asked.
+func TestAnUnansweredArticleIsNotARefusal(t *testing.T) {
+	posts := []fakePost{{"hashA", "Film.A", ".mkv", 1000}}
+	state := writeState(t, posts)
+	f := newFake(t)
+	f.searches["Film.A"] = []map[string]any{row4(posts[0], "hashA")}
+	f.nzbs["hashA"] = "a badanswer"
+	o := testOptions(t, f, state)
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := loadTestReport(t, o.report).last(postID("hashA")); rec.Outcome != outError || len(f.prQueries) != 0 {
+		t.Errorf("%+v, prowlarr asked %v", rec, f.prQueries)
+	}
+}
+
+// A stop signal during a post lets it finish and be recorded; the next post is untouched,
+// and the next run resumes there.
+func TestStopSignalResumes(t *testing.T) {
+	posts := []fakePost{{"hashA", "Film.A", ".mkv", 1000}, {"hashB", "Film.B", ".mkv", 2000}}
+	state := writeState(t, posts)
+	f := newFake(t)
+	for _, p := range posts {
+		f.searches[p.name] = []map[string]any{row4(p, p.hash)}
+		f.nzbs[p.hash] = fmt.Sprintf("%s size=%d", p.hash, p.size)
+	}
+	o := testOptions(t, f, state)
+	o.stopSignaled = &atomic.Bool{}
+	o.layout = func(ctx context.Context, files []usenet.NZBFile, name string) (*usenet.Release, error) {
+		o.stopSignaled.Store(true) // the signal arrives mid-post
+		return fakeLayout(ctx, files, name)
+	}
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	rep := loadTestReport(t, o.report)
+	if rec, _ := rep.last(postID("hashA")); rec.Outcome != outConverted {
+		t.Errorf("A: %+v", rec)
+	}
+	if _, ok := rep.last(postID("hashB")); ok {
+		t.Error("B was tried after the signal")
+	}
+	if r := rep.Runs[0]; r.Stopped != "signal" || r.Processed != 1 || r.PostsLeft != 1 {
+		t.Errorf("run %+v", r)
+	}
+	if err := runMain(context.Background(), testOptions(t, f, state)); err != nil {
+		t.Fatal(err)
+	}
+	rep = loadTestReport(t, o.report)
+	if rec, _ := rep.last(postID("hashB")); rec.Outcome != outConverted || rep.Runs[1].Processed != 1 || rep.PostsLeft != 0 {
+		t.Errorf("resume: B %+v, run %+v", rec, rep.Runs[1])
 	}
 }
