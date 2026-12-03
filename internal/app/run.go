@@ -731,6 +731,7 @@ func Run(version string) {
 				AnimeSync:     scheduler.DailyJobConfig(gc().Scheduler.AnimeSync),
 				MusicSync:     scheduler.DailyJobConfig(gc().Scheduler.MusicSync),
 				WatchlistSync: scheduler.WatchlistSyncConfig(gc().Scheduler.WatchlistSync),
+				TVFeed:        scheduler.DailyJobConfig(gc().Scheduler.TVFeed),
 			}
 		}
 
@@ -813,6 +814,9 @@ func Run(version string) {
 				return engines.TVModeAll
 			}),
 			"anime": newSeriesSyncer("anime", logsDir, func() engines.TVSyncMode { return engines.TVModeAnime }),
+			// Every 15 minutes by default: the absent, aired episodes in the indexers' recent
+			// releases, over both trees (P12c).
+			"tv_feed": engines.NewTVFeedSyncer(seriesConfig("tv_feed", logsDir, nil)),
 			"music": engines.NewMusicSyncEngine(engines.MusicSyncConfig{
 				PlexURL:      gc().Plex.URL,
 				PlexToken:    gc().Plex.Token,

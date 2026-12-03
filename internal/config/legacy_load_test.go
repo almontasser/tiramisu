@@ -59,6 +59,7 @@ func legacyLoadConfig() Config {
 			AnimeSync:     DailyJobConfig{Enabled: false, DaysOfWeek: []int{3, 5}, Hour: 5, Minute: 0}, // fork
 			MusicSync:     DailyJobConfig{Enabled: true, DaysOfWeek: []int{0}, Hour: 15, Minute: 0},
 			WatchlistSync: WatchlistSyncConfig{Enabled: true, IntervalHours: 1},
+			TVFeed:        DailyJobConfig{Enabled: true, IntervalMinutes: 15}, // fork (P12)
 		},
 
 		Usenet: UsenetConfig{Movies: true, TV: true, Anime: true}, // fork (P12)

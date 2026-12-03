@@ -31,6 +31,9 @@ type DailyJobConfig struct {
 	// IntervalHours, above zero, runs the job every that many hours, measured
 	// from the end of its last run, instead of on DaysOfWeek at Hour:Minute.
 	IntervalHours int `json:"interval_hours,omitempty"`
+	// IntervalMinutes, above zero, does the same in minutes (the TV feed's 15); it wins over
+	// IntervalHours.
+	IntervalMinutes int `json:"interval_minutes,omitempty"`
 }
 
 type WatchlistSyncConfig struct {
@@ -125,6 +128,9 @@ type SchedulerConfig struct {
 	AnimeSync     DailyJobConfig      `json:"anime_sync"`
 	MusicSync     DailyJobConfig      `json:"music_sync"`
 	WatchlistSync WatchlistSyncConfig `json:"watchlist_sync"`
+	// TVFeed reads the indexers' recent TV releases and files the absent, aired episodes of
+	// library shows: Sonarr's RSS sync, every 15 minutes by default.
+	TVFeed DailyJobConfig `json:"tv_feed"`
 }
 
 // OrphanCollectionConfig removes, after each successful movie sync, the torrents nothing
@@ -582,6 +588,7 @@ func defaults() Config {
 			AnimeSync:     DailyJobConfig{Enabled: false, DaysOfWeek: []int{3, 5}, Hour: 5, Minute: 0},
 			MusicSync:     DailyJobConfig{Enabled: true, DaysOfWeek: []int{0}, Hour: 15, Minute: 0},
 			WatchlistSync: WatchlistSyncConfig{Enabled: true, IntervalHours: 1},
+			TVFeed:        DailyJobConfig{Enabled: true, IntervalMinutes: 15},
 		},
 
 		Usenet: UsenetConfig{Movies: true, TV: true, Anime: true},

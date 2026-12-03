@@ -133,6 +133,12 @@ type TVGoEngine struct {
 	// lockedSeasons are the show's seasons the numbering guard leaves for a hand re-file.
 	lockedSeasons map[int]bool
 
+	// The feed (tv_feed): indexers whose empty query failed, the shows its releases name (by
+	// folder and by TVDB id), and the marks without a DB (tests).
+	feedSkip        map[int]bool
+	feedFolderShows sync.Map
+	feedMarks       map[int]prowlarr.FeedMark
+
 	numbersMu   sync.Mutex
 	numbers     map[[2]int]*seasonNumbers // TMDB's numbering per (show, season), per run
 	sourceFiles map[string][]FileStat     // a release's files by hash, per run

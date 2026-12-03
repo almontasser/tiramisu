@@ -147,3 +147,23 @@ func TestBlockedDailyJobRunsOnceTheBlockerEnds(t *testing.T) {
 		t.Errorf("anime should run once and its NextRun advance: %+v", st)
 	}
 }
+
+// interval_minutes runs a job every that many minutes (the TV feed's 15), winning over
+// interval_hours; the feed's own job reads it.
+func TestIntervalMinutes(t *testing.T) {
+	feed := DailyJobConfig{Enabled: true, IntervalMinutes: 15, IntervalHours: 6}
+	cfg := SchedulerConfig{TVFeed: feed}
+	if !shouldRun(cfg, "tv_feed", JobState{}) {
+		t.Error("a feed that never ran is not due")
+	}
+	if shouldRun(cfg, "tv_feed", JobState{LastRun: time.Now().Add(-14 * time.Minute)}) {
+		t.Error("due after 14 minutes")
+	}
+	if !shouldRun(cfg, "tv_feed", JobState{LastRun: time.Now().Add(-15 * time.Minute)}) {
+		t.Error("not due after 15 minutes")
+	}
+	hourly := DailyJobConfig{Enabled: true, IntervalHours: 1}
+	if shouldRun(SchedulerConfig{TVSync: hourly}, "tv", JobState{LastRun: time.Now().Add(-59 * time.Minute)}) {
+		t.Error("interval_hours broke")
+	}
+}

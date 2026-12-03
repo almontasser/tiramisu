@@ -17,6 +17,9 @@ func TestP12Defaults(t *testing.T) {
 	if u := cfg.Usenet; !u.Movies || !u.TV || !u.Anime {
 		t.Errorf("usenet switches %+v", u)
 	}
+	if f := cfg.Scheduler.TVFeed; !f.Enabled || f.IntervalMinutes != 15 {
+		t.Errorf("tv_feed %+v", f)
+	}
 	off, _ := Resolve([]byte(`{"usenet":{"tv":false},"quality_scoring":{"tv":{"usenet_score":0}}}`), Env{})
 	if off.Usenet.TV || !off.Usenet.Anime || off.QualityScoringConfig.TVWeights().Usenet() != 0 {
 		t.Errorf("explicit values: %+v, usenet_score %d", off.Usenet, off.QualityScoringConfig.TVWeights().Usenet())

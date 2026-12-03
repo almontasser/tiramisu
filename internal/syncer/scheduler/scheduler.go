@@ -87,6 +87,7 @@ type SchedulerConfig struct {
 	AnimeSync     DailyJobConfig
 	MusicSync     DailyJobConfig
 	WatchlistSync WatchlistSyncConfig
+	TVFeed        DailyJobConfig
 }
 
 // DailyJobConfig mirrors config.go.
@@ -96,8 +97,17 @@ type DailyJobConfig struct {
 	Hour       int
 	Minute     int
 	// IntervalHours, above zero, runs the job every that many hours instead of
-	// on DaysOfWeek at Hour:Minute.
-	IntervalHours int
+	// on DaysOfWeek at Hour:Minute. IntervalMinutes does the same in minutes and wins.
+	IntervalHours   int
+	IntervalMinutes int
+}
+
+// interval is the job's interval schedule, 0 when it runs on days of the week.
+func (j DailyJobConfig) interval() time.Duration {
+	if j.IntervalMinutes > 0 {
+		return time.Duration(j.IntervalMinutes) * time.Minute
+	}
+	return time.Duration(max(j.IntervalHours, 0)) * time.Hour
 }
 
 // WatchlistSyncConfig mirrors config.go.
@@ -273,6 +283,8 @@ func jobConfig(cfg SchedulerConfig, name string) (DailyJobConfig, bool) {
 		return cfg.MusicSync, true
 	case "watchlist":
 		return DailyJobConfig{Enabled: cfg.WatchlistSync.Enabled, IntervalHours: cfg.WatchlistSync.IntervalHours}, true
+	case "tv_feed":
+		return cfg.TVFeed, true
 	}
 	return DailyJobConfig{}, false
 }
@@ -285,8 +297,8 @@ func shouldRun(cfg SchedulerConfig, name string, state JobState) bool {
 	if !ok {
 		return false
 	}
-	if job.IntervalHours > 0 {
-		return shouldRunInterval(state, job.Enabled, job.IntervalHours)
+	if every := job.interval(); every > 0 {
+		return shouldRunInterval(state, job.Enabled, every)
 	}
 	return shouldRunDaily(state, job.Enabled, job.DaysOfWeek, job.Hour, job.Minute)
 }
@@ -329,8 +341,8 @@ func shouldRunDaily(state JobState, enabled bool, daysOfWeek []int, hour, minute
 // shouldRunInterval measures the interval from the end of the last run, so a
 // run that takes longer than its interval is followed by the next one at once,
 // never overlapped by it.
-func shouldRunInterval(state JobState, enabled bool, intervalHours int) bool {
-	if !enabled || intervalHours <= 0 {
+func shouldRunInterval(state JobState, enabled bool, every time.Duration) bool {
+	if !enabled || every <= 0 {
 		return false
 	}
 
@@ -338,7 +350,7 @@ func shouldRunInterval(state JobState, enabled bool, intervalHours int) bool {
 		return true
 	}
 
-	return time.Since(state.LastRun) >= time.Duration(intervalHours)*time.Hour
+	return time.Since(state.LastRun) >= every
 }
 
 // start registers the job's cancel before it runs, so a stop sent right after the run
@@ -429,8 +441,8 @@ func (s *Scheduler) updateNextRuns(cfg SchedulerConfig, blocked map[string]bool)
 
 		var next time.Time
 		if job, ok := jobConfig(cfg, name); ok && job.Enabled {
-			if job.IntervalHours > 0 {
-				next = state.LastRun.Add(time.Duration(job.IntervalHours) * time.Hour)
+			if every := job.interval(); every > 0 {
+				next = state.LastRun.Add(every)
 			} else {
 				next = nextRunTime(job.Enabled, job.DaysOfWeek, job.Hour, job.Minute)
 			}
