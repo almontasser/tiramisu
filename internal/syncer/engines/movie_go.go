@@ -160,8 +160,12 @@ var (
 	reMStereo = regexp.MustCompile(`(?i)stereo|aac|mp3|2\.0`)
 	// Same rule as library.BuildMovieFilename: no separator required before the word,
 	// so "BDRemux" and "UHDRemux" count as the remux they are.
-	reMRemux   = regexp.MustCompile(`(?i)remux(?:$|[^A-Za-z0-9])`)
-	reMGarbage = regexp.MustCompile(`(?i)camrip|hdcam|hdts|telesync|\bts\b|telecine|\btc\b|\bscr\b|screener|webscreener`)
+	reMRemux = regexp.MustCompile(`(?i)remux(?:$|[^A-Za-z0-9])`)
+	// The sources Radarr parses as CAM, TELESYNC, TELECINE, DVDSCR and WORKPRINT (Radarr
+	// 33b361f3b2, src/NzbDrone.Core/Parser/QualityParser.cs lines 28-32), as the TV filter
+	// already rejects a bare "cam". Torrentio filtered these before; Easynews does not.
+	reMGarbage = regexp.MustCompile(`(?i)camrip|hdcam|hdts|telesync|\bts\b|telecine|\btc\b|\bscr\b|screener|webscreener|` +
+		`\b(?:new)?cam\b|\bhd-cam|\bhqcam\b|\bpdvd\b|\btsrip\b|\bhd-?tc\b|\bdvdscr\b|\bworkprint\b`)
 	reMSeeders = regexp.MustCompile(`👤\s*(\d+)`)
 	// reQualityMarker: where a stub filename stops being the title and starts being
 	// release metadata. No audio-channel alternative (5.1, 7.1): titleFromStubName
@@ -888,15 +892,18 @@ func (e *MovieGoEngine) withUsenet(ctx context.Context, imdbID, title string, ye
 		if answered {
 			rawBy["easynews"] = len(s)
 		}
-		streams = append(streams, s...)
+		streams = append(streams, e.leadingTitle(s, title, year)...)
 	}
 	if easynews.Active.CanSearchIndexer() {
-		s, err := e.indexerMovieStreams(ctx, imdbID, title, year)
+		s, byName, err := e.indexerMovieStreams(ctx, imdbID, title, year)
 		if err != nil {
 			e.logger.Printf("[MovieSync] NZBGeek search failed for %s: %v", imdbID, err)
 			failed = append(failed, fmt.Errorf("NZBGeek: %w", err))
 		} else {
 			rawBy["nzbgeek"] = len(s)
+		}
+		if byName {
+			s = e.leadingTitle(s, title, year)
 		}
 		streams = append(streams, s...)
 	}
@@ -927,6 +934,20 @@ func (e *MovieGoEngine) withUsenet(ctx context.Context, imdbID, title string, ye
 		return nil, search, errors.Join(failed...)
 	}
 	return cands, search, nil
+}
+
+// leadingTitle keeps the releases found by text whose name is the film's title then its year
+// (library.MovieLeads, Radarr's rule). The sync files them unseen, and a search's looser match
+// (every title word anywhere) took a Wacken concert, "perform behemoths", for the film Behemoth
+// on 3 December 2026.
+func (e *MovieGoEngine) leadingTitle(streams []prowlarr.Stream, title string, year int) []prowlarr.Stream {
+	var out []prowlarr.Stream
+	for _, st := range streams {
+		if library.MovieLeads(firstLine(st.Title), title, year) {
+			out = append(out, st)
+		}
+	}
+	return out
 }
 
 // usenetRefused reports a Usenet release that cannot be filed whatever the moment: gone,

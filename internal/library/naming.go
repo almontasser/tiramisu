@@ -291,6 +291,42 @@ func onlyFeature(files []*FileStat) *FileStat {
 // other year.
 func NamesMovie(name, title string, year int) bool { return namesMovie(name, title, year) }
 
+// MovieLeads reports whether a release name is the film's title followed by its year, as Radarr
+// reads a release found by text (Radarr 33b361f3b2, src/NzbDrone.Core/Parser/Parser.cs):
+// ReportMovieTitleRegex takes the title as what comes before the year, and CleanMovieTitle
+// compares titles without punctuation and without "a", "an", "the", "and", "or" and "of" after
+// the first word (NormalizeRegex). A title word inside another name ("behemoths") is no match.
+func MovieLeads(name, title string, year int) bool {
+	if year <= 0 {
+		return false
+	}
+	nameWords := words(name) // no extension trim: "Film.2026" has no ".2026" extension
+	want := cleanTitle(words(title))
+	y := strconv.Itoa(year)
+	for i, w := range nameWords {
+		if w == y && i > 0 && cleanTitle(nameWords[:i]) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanTitle is Radarr's CleanMovieTitle over words: joined, articles and conjunctions after
+// the first word dropped.
+func cleanTitle(ws []string) string {
+	var b strings.Builder
+	for i, w := range ws {
+		switch w {
+		case "a", "an", "the", "and", "or", "of":
+			if i > 0 {
+				continue
+			}
+		}
+		b.WriteString(w)
+	}
+	return b.String()
+}
+
 func namesMovie(name, title string, year int) bool {
 	nameWords := words(strings.TrimSuffix(name, filepath.Ext(name)))
 	titleWords := words(title)

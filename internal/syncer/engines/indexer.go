@@ -26,7 +26,7 @@ func (e *MovieGoEngine) indexerMovies(ctx context.Context, imdb, title string, y
 	if !easynews.Active.CanSearchIndexer() || (imdb == "" && title == "") {
 		return
 	}
-	streams, err := e.indexerMovieStreams(ctx, imdb, title, year)
+	streams, _, err := e.indexerMovieStreams(ctx, imdb, title, year)
 	if err != nil {
 		e.logger.Printf("[Search] NZBGeek search failed for %s %q: %v", imdb, title, err)
 		out.Complete = false
@@ -49,13 +49,12 @@ func (e *MovieGoEngine) indexerMovies(ctx context.Context, imdb, title string, y
 // indexerMovieStreams returns the indexer's releases of a film as streams: by IMDb id, then by
 // "title year" when the id found nothing. The id's releases are the film's whatever their names
 // say (a translated title); a name search's must name it.
-func (e *MovieGoEngine) indexerMovieStreams(ctx context.Context, imdb, title string, year int) ([]prowlarr.Stream, error) {
+func (e *MovieGoEngine) indexerMovieStreams(ctx context.Context, imdb, title string, year int) (streams []prowlarr.Stream, byName bool, err error) {
 	var items []easynews.Item
-	var err error
 	if imdb != "" {
 		items, _, err = easynews.Active.SearchIndexer(ctx, newznab.Query{Type: "movie", Cats: newznab.MovieCategories, IMDb: imdb})
 	}
-	byName := err == nil && len(items) == 0 && title != ""
+	byName = err == nil && len(items) == 0 && title != ""
 	if byName {
 		q := title
 		if year > 0 {
@@ -64,16 +63,15 @@ func (e *MovieGoEngine) indexerMovieStreams(ctx context.Context, imdb, title str
 		items, _, err = easynews.Active.SearchIndexer(ctx, newznab.Query{Type: "search", Cats: newznab.MovieCategories, Q: q})
 	}
 	if err != nil {
-		return nil, err
+		return nil, byName, err
 	}
-	var streams []prowlarr.Stream
 	for _, it := range items {
 		if byName && !library.NamesMovie(it.Filename+it.Ext, title, year) {
 			continue
 		}
 		streams = append(streams, easynewsStream(it, e.weights.SeederCap))
 	}
-	return streams, nil
+	return streams, byName, nil
 }
 
 // tvdbID is the show's TVDB id, which the indexer's TV search takes; 0 when TMDB has none.

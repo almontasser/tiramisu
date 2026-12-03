@@ -322,3 +322,39 @@ func TestTVSyncSearchesEasynewsOnlyForMissingEpisodes(t *testing.T) {
 		t.Errorf("S02E02 is missing: want its post, got %d searches and %v", searches.Load(), got)
 	}
 }
+
+// The movie sync's filings of 3 December 2026: two CAM rips and a Wacken concert for the film
+// Behemoth. None is filed now; the WEB-DL beside the CAM is.
+func TestMovieSyncRefusesCamsAndOtherTitles(t *testing.T) {
+	withEasynewsPosts(t,
+		fakePost{name: "Paper.Tiger.2026.1080p.CAM.H264-CinemaCity", size: 5 << 30},
+		fakePost{name: "Paper.Tiger.2026.1080p.WEB-DL.DDP5.1.H.264-GRP", size: 4 << 30})
+	dir := t.TempDir()
+	e := usenetMovieEngine(t, dir)
+	if !e.evaluateTitle(context.Background(), "tt1", "Paper Tiger", "2026", 2026, movieFile{}, map[string]bool{}) {
+		t.Fatal("the WEB-DL was not filed")
+	}
+	stubs, _ := filepath.Glob(filepath.Join(dir, "*.mkv"))
+	if len(stubs) != 1 {
+		t.Fatalf("want one stub, got %v", stubs)
+	}
+	if data, _ := os.ReadFile(stubs[0]); !strings.Contains(string(data), "link="+postID(1)) {
+		t.Errorf("want the WEB-DL filed, not the CAM: %s", data)
+	}
+
+	for _, name := range []string{
+		"Josephine 2026 1080p HC CAM x264-NLSubs-SJK",
+		"misthytmin_x_nergal_(perform_behemoths_sventevith)-live_at_wacken_open_air_(2026)-ddc-1080p-h264-2026-srp",
+	} {
+		withEasynewsPost(t, name, 5<<30)
+		dir := t.TempDir()
+		e := usenetMovieEngine(t, dir)
+		title := "Josephine"
+		if strings.Contains(name, "wacken") {
+			title = "Behemoth"
+		}
+		if e.evaluateTitle(context.Background(), "tt2", title, "2026", 2026, movieFile{}, map[string]bool{}) {
+			t.Errorf("%s was filed for %s", name, title)
+		}
+	}
+}
