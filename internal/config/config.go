@@ -131,6 +131,9 @@ type SchedulerConfig struct {
 	// TVFeed reads the indexers' recent TV releases and files the absent, aired episodes of
 	// library shows: Sonarr's RSS sync, every 15 minutes by default.
 	TVFeed DailyJobConfig `json:"tv_feed"`
+	// Health measures every filed release and replaces the dead, thin and slow ones (P13b):
+	// daily at 09:00 by default, the hour of the stack's swarm-health cron it replaces.
+	Health DailyJobConfig `json:"health"`
 }
 
 // OrphanCollectionConfig removes, after each successful movie sync, the torrents nothing
@@ -428,6 +431,9 @@ type Config struct {
 	// --- Usenet ---
 	Usenet UsenetConfig `json:"usenet"`
 
+	// --- Health job (P13b) ---
+	Health HealthConfig `json:"health"`
+
 	// --- Built-in Sync Scheduler ---
 	Scheduler SchedulerConfig `json:"scheduler"`
 
@@ -589,9 +595,12 @@ func defaults() Config {
 			MusicSync:     DailyJobConfig{Enabled: true, DaysOfWeek: []int{0}, Hour: 15, Minute: 0},
 			WatchlistSync: WatchlistSyncConfig{Enabled: true, IntervalHours: 1},
 			TVFeed:        DailyJobConfig{Enabled: true, IntervalMinutes: 15},
+			Health:        DailyJobConfig{Enabled: true, DaysOfWeek: []int{0, 1, 2, 3, 4, 5, 6}, Hour: 9, Minute: 0},
 		},
 
 		Usenet: UsenetConfig{Movies: true, TV: true, Anime: true},
+
+		Health: HealthConfig{DryRun: true, LowReadsPerRun: 60},
 
 		MusicDiscovery: DefaultMusicDiscovery(),
 
@@ -803,4 +812,18 @@ type UsenetConfig struct {
 	Movies bool `json:"movies"`
 	TV     bool `json:"tv"`
 	Anime  bool `json:"anime"`
+}
+
+// HealthConfig is the daily health job's (P13b): what it may change, and how much.
+type HealthConfig struct {
+	// DryRun writes the measurements and verdicts, logs every planned replacement, drop and
+	// upgrade, and changes nothing else. Default true: turn it off after reading one run.
+	DryRun bool `json:"dry_run"`
+	// LowReadsPerRun is how many releases with at most 2 seeders in the latest scrape only get
+	// an 8 MiB read from the middle a run, a third of them films (refile-dead.py --check-low,
+	// default 60). A failed read counts as a failure.
+	LowReadsPerRun int `json:"low_reads_per_run"`
+	// BadHashesFile lists releases, one info hash a line, that the job never replaces, files
+	// or upgrades (the stack's bridge-state/bad-hashes.txt). Empty: none.
+	BadHashesFile string `json:"bad_hashes_file"`
 }

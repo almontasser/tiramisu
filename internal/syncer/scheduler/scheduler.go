@@ -43,7 +43,8 @@ var ErrNotRunning = errors.New("job not running")
 // and anime jobs are one engine over two trees, and each run's cleanup deletes
 // the stubs and torrents that the registry it loaded does not list, which would
 // include the other run's newest.
-var exclusionGroups = map[string]string{"tv": "series", "anime": "series"}
+// The health job replaces episodes through the same engine, so it joins them.
+var exclusionGroups = map[string]string{"tv": "series", "anime": "series", "health": "series"}
 
 // Scheduler manages scheduled and manual sync jobs.
 type Scheduler struct {
@@ -88,6 +89,7 @@ type SchedulerConfig struct {
 	MusicSync     DailyJobConfig
 	WatchlistSync WatchlistSyncConfig
 	TVFeed        DailyJobConfig
+	Health        DailyJobConfig
 }
 
 // DailyJobConfig mirrors config.go.
@@ -285,6 +287,8 @@ func jobConfig(cfg SchedulerConfig, name string) (DailyJobConfig, bool) {
 		return DailyJobConfig{Enabled: cfg.WatchlistSync.Enabled, IntervalHours: cfg.WatchlistSync.IntervalHours}, true
 	case "tv_feed":
 		return cfg.TVFeed, true
+	case "health":
+		return cfg.Health, true
 	}
 	return DailyJobConfig{}, false
 }

@@ -68,3 +68,21 @@ func (d *DB) SlowReleases(since time.Time) ([]ReleasePlayback, error) {
 	}
 	return out, rows.Err()
 }
+
+// PlayedSince lists the releases with a real playback that ended at or after since.
+func (d *DB) PlayedSince(since time.Time) (map[string]bool, error) {
+	rows, err := d.reader().Query(`SELECT lower(hash) FROM release_playback WHERE last_session >= ?`, since.Unix())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]bool{}
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return nil, err
+		}
+		out[h] = true
+	}
+	return out, rows.Err()
+}

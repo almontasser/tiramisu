@@ -118,14 +118,19 @@ var Groups = []Group{
 			Errors:   []Status{{405, "not GET"}, {500, "a media directory or the gaps could not be read"}, {503, "audio registry unavailable"}},
 		},
 		{
-			Method: "GET", Path: "/api/library/health", Summary: "Releases that stream too slowly",
-			Desc: "The releases slow in real playback on two days, at least 24 hours apart, of the last 14. A session " +
-				"is real playback when it ran a minute or more, in order, at no more than 1.25 times the film's bitrate " +
-				"(probes, scans and subtitle extraction are not). It is slow when, past the first minute after the start " +
-				"and after each seek, a read gave up, one stall lasted over 10 s, or stalls took over a tenth of the time. Times are Unix seconds; " +
-				"sessions counts every real playback, slow_sessions the slow ones counted.",
+			Method: "GET", Path: "/api/library/health", Summary: "Unhealthy releases and the last health run",
+			Desc: "What the daily health job knows. slow: the releases slow in real playback on two days, at least 24 hours apart, " +
+				"of the last 14. A session is real playback when it ran a minute or more, in order, at no more than 1.25 times the " +
+				"film's bitrate (probes, scans and subtitle extraction are not). It is slow when, past the first minute after the " +
+				"start and after each seek, a read gave up, one stall lasted over 10 s, or stalls took over a tenth of the time; " +
+				"sessions counts every real playback, slow_sessions the slow ones counted. dead and thin: the filed releases so " +
+				"judged by the last measurements (a torrent dead with 0 seeders now and in a scrape at least 3 days older, thin " +
+				"with at most 2 in both; a Usenet release dead after two failed reads in a row or as an Easynews post this build " +
+				"cannot serve; any release past upstream's failure threshold). last_run: the last run's start, whether it was a " +
+				"dry run, and its summary lines verbatim (swarm health: …, refile: …); null before the first. Times are Unix " +
+				"seconds except last_run's.",
 			Example:  "curl -H 'Authorization: Bearer tmr_…' \\\n  '{{ORIGIN}}/api/library/health'",
-			Response: "[\n  {\n    \"hash\": \"0a1b2c3d…\",\n    \"sessions\": 5,\n    \"slow_sessions\": 2,\n    \"last_slow\": 1764500000,\n    \"prev_slow\": 1764300000,\n    \"worst_stall_ms\": 23000\n  }\n]",
+			Response: "{\n  \"slow\": [{\"hash\": \"0a1b2c3d…\", \"sessions\": 5, \"slow_sessions\": 2, \"last_slow\": 1764500000, \"prev_slow\": 1764300000, \"worst_stall_ms\": 23000}],\n  \"dead\": [{\"hash\": \"4e5f…\", \"verdict\": \"dead\", \"usenet\": false, \"seeders\": 0, \"reason\": \"0 seeders now and 3 days before\"}],\n  \"thin\": [],\n  \"last_run\": {\"started\": \"2026-12-05T09:00:00+02:00\", \"finished\": \"2026-12-05T10:12:41+02:00\", \"dry_run\": true,\n    \"summary\": [\"swarm health: 44908 stubs, dead 1497, thin 1187, slow 0, low 600 (unconfirmed)\", \"refile: episodes 200 replaced (12 from Usenet) of 200 tried; films 17 replaced of 20 tried (dry run)\"]}\n}",
 			OK:       200,
 			Errors:   []Status{{405, "not GET"}, {500, "the state DB could not be read"}, {503, "state DB unavailable"}},
 		},

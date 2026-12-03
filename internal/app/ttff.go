@@ -508,23 +508,23 @@ var recordPlayback = func(hash string, slow bool, stall time.Duration) {
 }
 
 // releaseHealth answers GET /api/library/health: the releases slow in real playback on two days of
-// the last 14, for the stack's daily replacement job (swarm-health.py).
+// the last 14, the dead and thin ones, and the health job's last run (P13b).
 func releaseHealth(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		http.Error(w, "GET only", http.StatusMethodNotAllowed)
 		return
 	}
-	if stateDB == nil {
+	if stateDB == nil || healthJob == nil {
 		http.Error(w, "state DB unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	rows, err := stateDB.SlowReleases(time.Now().Add(-slowWindow))
+	rep, err := healthJob.Report()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(rows)
+	json.NewEncoder(w).Encode(rep)
 }
 
 func boolToInt(b bool) int {

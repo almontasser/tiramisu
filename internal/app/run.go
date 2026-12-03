@@ -733,6 +733,7 @@ func Run(version string) {
 				MusicSync:     scheduler.DailyJobConfig(gc().Scheduler.MusicSync),
 				WatchlistSync: scheduler.WatchlistSyncConfig(gc().Scheduler.WatchlistSync),
 				TVFeed:        scheduler.DailyJobConfig(gc().Scheduler.TVFeed),
+				Health:        scheduler.DailyJobConfig(gc().Scheduler.Health),
 			}
 		}
 
@@ -777,7 +778,10 @@ func Run(version string) {
 			return engines.NewTVSyncer(seriesConfig(name, logsDir, mode))
 		}
 
+		healthJob = newHealthJob(logsDir, &libraryRef)
 		syncers := map[string]scheduler.Syncer{
+			// Daily at 09:00: measures every filed release and replaces the unhealthy (P13b).
+			"health": healthJob,
 			"movies": engines.NewMoviesSyncer(engines.MoviesSyncerConfig{
 				GoStormURL:      gc().GoStormBaseURL,
 				Torrents:        torrentBackend(),
