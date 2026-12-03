@@ -10,6 +10,7 @@ import (
 	"tiramisu/internal/autoremove"
 	"tiramisu/internal/bridge"
 	"tiramisu/internal/cache"
+	"tiramisu/internal/catalog/mediaserver"
 	"tiramisu/internal/config"
 	"tiramisu/internal/engine"
 	"tiramisu/internal/enginehost"
@@ -77,6 +78,10 @@ type tailFillTarget struct {
 }
 
 var tailFillTargets sync.Map // path -> tailFillTarget
+
+// jellyfinReporter is set at startup when the media server is Jellyfin; the webhook
+// uses it to find the file behind an item.
+var jellyfinReporter *mediaserver.Reporter
 
 // Global sync cache manager (FASE 4.13 - Sync Script Caches)
 var globalSyncCacheManager *syncercache.SyncCacheManager

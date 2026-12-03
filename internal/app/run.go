@@ -160,6 +160,38 @@ func Run(version string) {
 	// these files make up.
 	library.SetOwner(gc().FileUID, gc().FileGID, source)
 
+	// Likewise before anything writes or removes one: Jellyfin learns about each
+	// changed stub from this, and refreshes only the folder holding it. A new stub is
+	// reported once the head of its file is on SSD, so Jellyfin's probe of it never
+	// waits on the swarm (see warmup.HeadGate).
+	if reporter := mediaserver.NewReporter(gc().MediaServerType, gc().Plex.URL, gc().Plex.Token, source, logger); reporter != nil {
+		jellyfinReporter = reporter
+		gate := warmup.NewHeadGate(reporter.Changed,
+			func(path string) (string, int, bool) {
+				m, err := vfs.ReadMetadataFromFile(path)
+				if err != nil {
+					return "", 0, false
+				}
+				hash, fileID := vfs.ExtractHashAndIndex(m.URL)
+				return hash, fileID, hash != ""
+			},
+			func(hash string, fileID int) {
+				if nativeBridge == nil || eng == nil || eng.Get(hash) != nil {
+					return
+				}
+				_ = nativeBridge.Wake(context.Background(), "magnet:?xt=urn:btih:"+hash, fileID)
+			})
+		library.StubChanged = func(path string) {
+			// Audio projections take no SSD warmup (upstream's policy), and an album
+			// folder would read to the reporter as a show.
+			if !pathUsesSSDWarmup(path) {
+				return
+			}
+			reporter.Track(path)
+			gate.Changed(path)
+		}
+	}
+
 	// Same bound the FUSE read uses, applied where the wait actually happens: a
 	// block fetch that never receives its first bytes. Wrapping the read in a
 	// context achieves nothing on its own, because the fetch does not consult one.

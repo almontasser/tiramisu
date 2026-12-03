@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -17,8 +18,6 @@ import (
 
 // handlePlexWebhook gestisce i messaggi in arrivo dal server Plex
 func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
-	logger.Printf("[PLEX] Webhook connection from %s", r.RemoteAddr)
-
 	var payloadStr string
 	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 		body, err := io.ReadAll(io.LimitReader(r.Body, 10*1024*1024))
@@ -60,15 +59,9 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Logga il payload per debug (limitato ai primi 500 caratteri per non intasare)
-	displayPayload := payloadStr
-	if len(displayPayload) > 500 {
-		displayPayload = displayPayload[:500] + "..."
-	}
-	logger.Printf("[DEBUG] Webhook received: %s", displayPayload)
-
 	var payload struct {
 		Event    string `json:"event"`
+		ItemID   string `json:"itemId"` // Jellyfin only
 		Metadata struct {
 			Title              string `json:"title"`
 			GrandparentTitle   string `json:"grandparentTitle"` // for TV series
@@ -122,16 +115,37 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Pass-1 keys from the payload, shared by the play and stop branches.
+	var basenames []string
+	for _, m := range payload.Metadata.Media {
+		for _, p := range m.Part {
+			if b := filepath.Base(p.File); b != "" && b != "." {
+				basenames = append(basenames, b)
+			}
+		}
+	}
+
+	// Jellyfin sends no file, and the rest of the matching can't pick the right one:
+	// the title matches any episode of the show. So ask Jellyfin for the item's file
+	// and match that alone; when no open stub is that file, nothing matches.
+	resolved := false
+	if payload.ItemID != "" && jellyfinReporter != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		p, err := jellyfinReporter.ItemPath(ctx, payload.ItemID)
+		cancel()
+		if err != nil {
+			logger.Printf("[PLEX] Cannot resolve Jellyfin item %s: %v", payload.ItemID, err)
+		}
+		if p != "" {
+			resolved = true
+			basenames = []string{filepath.Base(p)}
+		}
+	}
+
 	if payload.Event == "media.play" || payload.Event == "media.resume" {
 		targetTitle := strings.ToLower(payload.Metadata.Title)
 		seriesTitle := strings.ToLower(payload.Metadata.GrandparentTitle)
 		targetYear := payload.Metadata.Year
-
-		logger.Printf("[DEBUG] Webhook for '%s' / '%s' (%d). Current registry:", targetTitle, seriesTitle, targetYear)
-		playbackRegistry.Range(func(key, value interface{}) bool {
-			logger.Printf("  - Registered: %s", key.(string))
-			return true
-		})
 
 		// Two-pass matching: exact first (filename, IMDB), fuzzy only as fallback.
 		// The hash suffix is not a key: season-pack episodes share it (HashPrefix =
@@ -142,24 +156,18 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		webhookImdbID := webhook.ImdbID(payloadStr)
 		identities := webhook.IdentityKeysFromPayload(sanitized)
 
-		// Pass 1: Exact matches only (filename, IMDB ID).
-		var basenames []string
-		for _, m := range payload.Metadata.Media {
-			for _, p := range m.Part {
-				if b := filepath.Base(p.File); b != "" && b != "." {
-					basenames = append(basenames, b)
-				}
-			}
+		// Pass 1: Exact matches only (filename, IMDB ID). A resolved Jellyfin item is
+		// its own file: its IMDB id names the show, so it would match any episode.
+		keys := exactMatchKeys{imdbID: webhookImdbID, identities: identities, basenames: basenames}
+		if resolved {
+			keys.imdbID = ""
 		}
-		exactMatch, exactState := findExactMatch(
-			exactMatchKeys{imdbID: webhookImdbID, identities: identities, basenames: basenames},
-			snapshotPlaybackEntries(),
-		)
+		exactMatch, exactState := findExactMatch(keys, snapshotPlaybackEntries())
 
 		// Pass 1c: IMDB bootstrap — if webhookImdbID is available but no state has it yet,
 		// find the unique registered path of the matching library type with empty ImdbID.
 		// One-time bootstrap: saves webhookImdbID into state so future sessions match via 0a.
-		if exactMatch == "" && webhookImdbID != "" {
+		if !resolved && exactMatch == "" && webhookImdbID != "" {
 			sectionDir := ""
 			switch payload.Metadata.LibrarySectionType {
 			case "show":
@@ -191,7 +199,7 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		// Pass 2: Fuzzy matches only if no exact match found. Never for audio: the
 		// identity pass above is the precise match, and a name guess on a music payload
 		// could confirm a different track of the same album.
-		if exactMatch == "" && !audioWebhook {
+		if !resolved && exactMatch == "" && !audioWebhook {
 			var bestMatch string
 			var bestState *PlaybackState
 			bestLevel := 0 // higher = better match
@@ -245,6 +253,8 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if exactMatch != "" && exactState != nil {
+			// Jellyfin repeats PlaybackProgress every few seconds; log only a new confirmation.
+			wasHealthy := exactState.GetStatus()
 			exactState.SetHealthy(true)
 			eng.FriendsPlayback(exactState.Hash, exactMatch, "webhook", true)
 			exactState.mu.Lock()
@@ -257,13 +267,17 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 				logger.Printf("[PLEX] IMDB ID cached for future matching: %s → %s", filepath.Base(exactMatch), webhookImdbID)
 			}
 			exactState.mu.Unlock()
-			logger.Printf("[PLEX] Playback confirmed by webhook for: %s", filepath.Base(exactMatch))
+			if !wasHealthy {
+				logger.Printf("[PLEX] Playback confirmed by webhook for: %s", filepath.Base(exactMatch))
+			}
 
 			if exactState.Hash != "" {
 				if t := eng.Get(exactState.Hash); t != nil {
 					t.IsPriority.Store(true)
 					nativeBridge.SetAggressive(exactState.Hash, true, GetEffectiveConcurrencyLimit())
-					logger.Printf("[PLEX] High Priority + Aggressive Mode for: %s", exactState.Hash)
+					if !wasHealthy {
+						logger.Printf("[PLEX] High Priority + Aggressive Mode for: %s", exactState.Hash)
+					}
 				}
 			}
 		}
@@ -275,26 +289,19 @@ func handlePlexWebhook(w http.ResponseWriter, r *http.Request) {
 		stopImdbID := webhook.ImdbID(payloadStr)
 		stopIdentities := webhook.IdentityKeysFromPayload(sanitized)
 
-		var basenames []string
-		for _, m := range payload.Metadata.Media {
-			for _, p := range m.Part {
-				if b := filepath.Base(p.File); b != "" && b != "." {
-					basenames = append(basenames, b)
-				}
-			}
-		}
-
 		// Pass 1: Exact matches (filename, IMDB ID) — never the shared hash suffix.
-		stopMatch, stopState := findExactMatch(
-			exactMatchKeys{imdbID: stopImdbID, identities: stopIdentities, basenames: basenames},
-			snapshotPlaybackEntries(),
-		)
+		// A resolved Jellyfin item is its own file; its IMDB id names the show.
+		stopKeys := exactMatchKeys{imdbID: stopImdbID, identities: stopIdentities, basenames: basenames}
+		if resolved {
+			stopKeys.imdbID = ""
+		}
+		stopMatch, stopState := findExactMatch(stopKeys, snapshotPlaybackEntries())
 
 		stopMatchFromFuzzy := false
 
 		// Pass 2: Fuzzy matches only if no exact match, and never for audio (see the
 		// play path): a name guess must not stop the wrong track.
-		if stopMatch == "" && !audioWebhook {
+		if !resolved && stopMatch == "" && !audioWebhook {
 			bestLevel := 0
 			playbackRegistry.Range(func(key, value interface{}) bool {
 				path := key.(string)

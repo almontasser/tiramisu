@@ -286,6 +286,7 @@ func invalidateSyncRemovedPath(path string) {
 		}
 	}
 	globalDirCache.Delete(path)
+	library.StubChanged(path)
 	notifyKernelEntry(path)
 }
 
@@ -366,6 +367,7 @@ func (d *VirtualDirNode) Unlink(ctx context.Context, name string) syscall.Errno 
 	if metaCache != nil {
 		metaCache.Delete(fullPath)
 	}
+	library.StubChanged(fullPath)
 
 	logger.Printf("UNLINK COMPLETE: file deleted successfully")
 	return 0

@@ -161,6 +161,12 @@ func IsVideoFile(path string) bool {
 	return false
 }
 
+// StubChanged is called with the path of every stub or stub directory written or
+// removed, so the media server can refresh just that folder. WriteStub calls it; the
+// removals call it from main, where they go through the FUSE layer's invalidation.
+// main sets it before anything writes a stub.
+var StubChanged = func(path string) {}
+
 // WriteStub writes the virtual .mkv: a small JSON file the FUSE layer exposes at the
 // declared size.
 func WriteStub(path, streamURL string, size int64, magnet, imdbID string) error {
@@ -182,7 +188,7 @@ func WriteStub(path, streamURL string, size int64, magnet, imdbID string) error 
 // WriteStubData writes a stub only when its content changes, through a rename. The stub's mtime
 // is the virtual file's mtime: rewriting identical content made Plex re-analyse the file, and an
 // in-place write let a concurrent lookup read truncated JSON and answer ENOENT. A written stub
-// takes the configured owner.
+// takes the configured owner and is reported through StubChanged.
 func WriteStubData(path string, data []byte) error {
 	if old, err := os.ReadFile(path); err == nil && bytes.Equal(old, data) {
 		return nil
@@ -208,6 +214,7 @@ func WriteStubData(path string, data []byte) error {
 		os.Remove(tmp)
 		return err
 	}
+	StubChanged(path)
 	notifyStub(path)
 	return nil
 }

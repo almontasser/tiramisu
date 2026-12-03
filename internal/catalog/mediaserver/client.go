@@ -10,9 +10,9 @@ import (
 )
 
 // Client refreshes a media server library section. Each implementation decides what it
-// needs: Plex addresses one section and does nothing without an ID, Jellyfin refreshes
-// everything and ignores the argument, so callers pass whatever they have and let the
-// client skip the call when it cannot make it.
+// needs: Plex addresses one section and does nothing without an ID, Jellyfin does
+// nothing because a Reporter tells it which paths changed, so callers pass whatever
+// they have and let the client skip the call when it cannot make it.
 type Client interface {
 	RefreshLibrary(ctx context.Context, sectionID int) error
 }
@@ -75,30 +75,10 @@ type JellyfinClient struct {
 	Token string
 }
 
-// RefreshLibrary triggers a Jellyfin library scan. sectionID is ignored: the endpoint
-// refreshes every library, which is why a Jellyfin setup leaves the section IDs at 0.
-func (c *JellyfinClient) RefreshLibrary(ctx context.Context, _ int) error {
-	if c.URL == "" || c.Token == "" {
-		return nil
-	}
-
-	urlStr := fmt.Sprintf("%s/Library/Refresh", c.URL)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, urlStr, nil)
-	if err != nil {
-		return err
-	}
-	// Jellyfin 12.0 stopped parsing X-Emby-Token; the MediaBrowser scheme works on 10.x too.
-	req.Header.Set("Authorization", fmt.Sprintf("MediaBrowser Token=%q", c.Token))
-
-	resp, err := catalog.Do(ctx, c.http, req)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("jellyfin refresh: status %d", resp.StatusCode)
-	}
-
+// RefreshLibrary does nothing. A Reporter tells Jellyfin about each stub written or
+// removed, and Jellyfin refreshes only the folders holding them. POST /Library/Refresh
+// restarted the Scan Media Library task over every library, and a refresh of one
+// library still walked all of it.
+func (c *JellyfinClient) RefreshLibrary(context.Context, int) error {
 	return nil
 }
