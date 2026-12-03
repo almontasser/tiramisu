@@ -559,3 +559,42 @@ func TestPaceFloor(t *testing.T) {
 		t.Errorf("%+v %v", o, err)
 	}
 }
+
+func TestMetaTitle(t *testing.T) {
+	for _, c := range []struct {
+		m           postMeta
+		title, kind string
+	}{
+		{postMeta{Path: "/mnt/tiramisu-mkv-real/tv/3rd_Rock_from_the_Sun (1996)/Season.03/3rd_Rock_from_the_Sun_S03E16_b9c8d1be.mkv",
+			EpisodeKey: "3rdrockfromthesun1996_s03e16"}, "3rd Rock from the Sun (1996)", "episode"},
+		{postMeta{Path: "/mnt/tiramisu-mkv-real/movies/CQ_2001_1080p_9f3b9939.mkv"}, "CQ 2001 1080p", "film"},
+		{postMeta{}, "", "unknown"},
+	} {
+		if c.m.title() != c.title || c.m.kind() != c.kind {
+			t.Errorf("%+v: %q %q", c.m, c.m.title(), c.m.kind())
+		}
+	}
+}
+
+// A snapshot lists the set's layout as served and the posts as parked.
+func TestSnapshot(t *testing.T) {
+	state := writeState(t, []fakePost{{"hashA", "Film.A", ".mkv", 1000}, {"hashB", "Film.B", ".mkv", 2000}})
+	f := newFake(t)
+	o := testOptions(t, f, state)
+	o.snapshot = filepath.Join(t.TempDir(), "snap.json")
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(o.snapshot)
+	var refs []snapRef
+	json.Unmarshal(data, &refs)
+	parked := 0
+	for _, r := range refs {
+		if r.Parked {
+			parked++
+		}
+	}
+	if len(refs) != 3 || parked != 2 || len(f.times) != 0 {
+		t.Errorf("snapshot %v, %d requests", refs, len(f.times))
+	}
+}

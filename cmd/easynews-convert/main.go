@@ -49,6 +49,7 @@ type options struct {
 	only         map[string]bool
 	onlyList     []string
 	dryRun       bool
+	snapshot     string
 	retryFailed  bool
 	pace         time.Duration
 	backoff      time.Duration
@@ -117,6 +118,7 @@ func parseFlags(args []string) (*options, error) {
 	fs.IntVar(&o.limit, "limit", 0, "convert at most N posts this run (0: all)")
 	fs.StringVar(&only, "only", "", "comma-separated post ids: only these, even if an earlier run gave up on them")
 	fs.BoolVar(&o.dryRun, "dry-run", false, "search and check, write nothing (the report goes to stdout)")
+	fs.StringVar(&o.snapshot, "snapshot", "", "no conversion: write what the minimal build's store lists of STATE (id, name, size, parked) to this file, after loading every served layout, and exit")
 	fs.BoolVar(&o.retryFailed, "retry-failed", false, "try again the posts an earlier run found gone, of another size or missing articles")
 	// Measured on this account on 2026-12-03 through jf-vpn: 64 unpaced searches got HTTP
 	// 429, the same searches 4 s apart got none.
@@ -167,6 +169,9 @@ func runMain(ctx context.Context, o *options) error {
 	store, err := usenetstore.Open(o.state, o.servers, nil)
 	if err != nil {
 		return fmt.Errorf("STATE: %w", err)
+	}
+	if o.snapshot != "" {
+		return writeSnapshot(o.state, store, o.snapshot, logf)
 	}
 	if _, err := os.Stat(filepath.Join(o.state, "easynews.json")); err != nil {
 		return fmt.Errorf("STATE: %w", err)
@@ -274,7 +279,7 @@ func runMain(ctx context.Context, o *options) error {
 			break
 		}
 		m := meta.lookup(p.ID)
-		rec := record{ID: p.ID, Title: m.Title, Kind: m.kind(), EpisodeKey: m.EpisodeKey, Name: p.Filename + p.Ext,
+		rec := record{ID: p.ID, Title: m.title(), Kind: m.kind(), EpisodeKey: m.EpisodeKey, Name: p.Filename + p.Ext,
 			Size: p.Size, Run: runNo}
 		t0 := time.Now()
 		err := c.convert(ctx, p, &rec)
