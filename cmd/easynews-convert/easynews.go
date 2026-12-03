@@ -84,8 +84,8 @@ type easynews struct {
 	user, pass string
 	hc         *http.Client
 	pace       *pacer
-	backoff    time.Duration // a 429 without Retry-After waits this long
-	max429     int           // 429s in a row on one request that stop the run
+	backoffs   []time.Duration // the nth 429 in a row without Retry-After waits backoffs[n-1] (the last one past the end)
+	max429     int             // 429s in a row on one request that stop the run
 	logf       func(format string, args ...any)
 }
 
@@ -93,8 +93,15 @@ type easynews struct {
 // NZBs up to 3.4 s.
 const requestTimeout = 60 * time.Second
 
+// sonarrBackoffs is Sonarr's escalation for an indexer that keeps failing, without its
+// leading 0: 1, 5, 15 and 30 minutes, then 1, 3, 6, 12 and 24 hours
+// (Sonarr/Sonarr develop, src/NzbDrone.Core/ThingiProvider/Status/EscalationBackOff.cs).
+// Easynews publishes no figure of its own.
+var sonarrBackoffs = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute,
+	time.Hour, 3 * time.Hour, 6 * time.Hour, 12 * time.Hour, 24 * time.Hour}
+
 // do sends one request built by build, paced, and returns the body of a 200. A 429 waits for
-// Retry-After (or e.backoff) and asks again at the same pace, up to e.max429 times in a row; a
+// Retry-After (or the escalating e.backoffs) and asks again at the same pace, up to e.max429 times in a row; a
 // timeout or a network error is asked once more. 401 and 403 stop the run.
 func (e *easynews) do(ctx context.Context, what string, build func(ctx context.Context) (*http.Request, error)) ([]byte, error) {
 	n429, netErrs := 0, 0
@@ -117,7 +124,7 @@ func (e *easynews) do(ctx context.Context, what string, build func(ctx context.C
 			if n429++; n429 > e.max429 {
 				return nil, fmt.Errorf("easynews %s: %d answers 429 in a row: %w", what, n429, errAbort)
 			}
-			wait := e.backoff
+			wait := e.backoffs[min(n429, len(e.backoffs))-1]
 			if retryAfter > 0 {
 				wait = retryAfter
 			}

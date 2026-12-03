@@ -260,7 +260,7 @@ func writeState(t *testing.T, posts []fakePost) string {
 
 func testOptions(t *testing.T, f *fake, state string) *options {
 	return &options{state: state, report: filepath.Join(filepath.Dir(state), "report.json"),
-		pace: 30 * time.Millisecond, backoff: 10 * time.Millisecond, max429: 2,
+		pace: 30 * time.Millisecond, backoffs: []time.Duration{10 * time.Millisecond}, max429: 2,
 		easynewsURL: f.srv.URL, prowlarrURL: f.srv.URL + "/prowlarr", prowlarrTag: "tiramisu", maxGrabs: 2,
 		checkTries: 2, checkWait: time.Millisecond, skipIPCheck: true,
 		logger: log.New(io.Discard, "", 0), stdout: io.Discard, httpClient: f.srv.Client(),

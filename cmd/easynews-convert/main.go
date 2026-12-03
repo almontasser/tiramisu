@@ -54,8 +54,8 @@ type options struct {
 	publicIP     string
 	retryFailed  bool
 	pace         time.Duration
-	backoff      time.Duration
 	max429       int
+	backoffs     []time.Duration // sonarrBackoffs; tests shorten them
 	easynewsURL  string
 	ipURL        string
 	forbidIP     string
@@ -127,8 +127,10 @@ func parseFlags(args []string) (*options, error) {
 	// Measured on this account on 2026-12-03 through jf-vpn: 64 unpaced searches got HTTP
 	// 429, the same searches 4 s apart got none.
 	fs.DurationVar(&o.pace, "pace", 4*time.Second, "at most one Easynews request (search or dl-nzb) per this interval; never lower it")
-	fs.DurationVar(&o.backoff, "backoff", 60*time.Second, "wait after a 429 that carries no Retry-After (not a published Easynews figure: the owner's choice)")
-	fs.IntVar(&o.max429, "max-429", 5, "429 answers in a row to one request that stop the run")
+	// A 429 without Retry-After waits Sonarr's escalating back-off (sonarrBackoffs); the run
+	// stops only once the last step, 24 h, was answered 429 too.
+	o.backoffs = sonarrBackoffs
+	fs.IntVar(&o.max429, "max-429", len(sonarrBackoffs), "429 answers in a row to one request that stop the run")
 	fs.StringVar(&o.easynewsURL, "easynews-url", "https://members.easynews.com", "Easynews members API")
 	fs.StringVar(&o.ipURL, "ip-url", "https://api.ipify.org", "service that answers the public IP")
 	fs.StringVar(&o.forbidIP, "forbid-ip", "46.4.38.218", "refuse to run when the public IP is this one (the server's own)")
@@ -136,8 +138,10 @@ func parseFlags(args []string) (*options, error) {
 	fs.StringVar(&o.prowlarrURL, "prowlarr-url", "http://127.0.0.1:9696/prowlarr", "Prowlarr, as seen inside the VPN's namespace")
 	fs.StringVar(&o.prowlarrTag, "prowlarr-tag", "tiramisu", "the Prowlarr tag of the indexers to search")
 	fs.IntVar(&o.maxGrabs, "prowlarr-max-grabs", 2, "Prowlarr NZBs fetched per post at most (each counts a grab)")
+	// NZBGet's defaults for an article that got no answer: ArticleRetries=3, ArticleInterval=10
+	// (nzbgetcom/nzbget develop, nzbget.conf).
 	fs.IntVar(&o.checkTries, "check-tries", 3, "attempts of a layout or article check that got no answer from the servers")
-	fs.DurationVar(&o.checkWait, "check-wait", 5*time.Second, "wait between those attempts")
+	fs.DurationVar(&o.checkWait, "check-wait", 10*time.Second, "wait between those attempts")
 	fs.Usage = func() {
 		fmt.Fprintln(fs.Output(), "usage: easynews-convert [flags] STATE")
 		fs.PrintDefaults()
@@ -255,7 +259,7 @@ func runMain(ctx context.Context, o *options) error {
 	c := &converter{store: store, layout: o.layout, check: o.check, tries: o.checkTries, retryWait: o.checkWait,
 		maxGrabs: o.maxGrabs, dryRun: o.dryRun, now: time.Now, logf: logf,
 		en: &easynews{base: strings.TrimRight(o.easynewsURL, "/"), user: o.envUser, pass: o.envPass, hc: o.httpClient,
-			pace: newPacer(o.pace), backoff: o.backoff, max429: o.max429, logf: logf}}
+			pace: newPacer(o.pace), backoffs: o.backoffs, max429: o.max429, logf: logf}}
 	if !o.noProwlarr && o.prowlarrKey != "" {
 		pr := &prowlarrSearch{base: strings.TrimRight(o.prowlarrURL, "/"), key: o.prowlarrKey, tag: o.prowlarrTag,
 			hc: o.httpClient, pace: newPacer(o.pace), fetch: prowlarr.FetchNZB}
