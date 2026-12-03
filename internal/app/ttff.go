@@ -256,6 +256,11 @@ func (s *TTFFSession) reportSwarmVerdict() {
 	if bridge.ReachabilityOutcome == nil || s.hash == "" {
 		return
 	}
+	// An Easynews post is listed but not served until it is converted: its failed reads say
+	// nothing about the release, and condemning it would have the reaper drop its stubs.
+	if usenetStore.Parked(s.hash) {
+		return
+	}
 	// The swarm answered at some point in this session: that clears whatever the
 	// counter had gathered, however the session ended afterwards. Without this the
 	// count only ever grows, and a release broken for a day by a tracker outage is

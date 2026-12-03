@@ -1,0 +1,265 @@
+// Package usenet reads files posted to Usenet: articles fetched over NNTP from the user's
+// providers, decoded from yEnc, laid out by an NZB and, for a RAR set, mapped through the
+// volumes' headers to the one file stored inside.
+package usenet
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/textproto"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ErrNoArticle is a 430 (or a 423): the server does not have the article (never posted there,
+// expired or taken down). The next server may. Only this answer counts an article missing: a
+// timeout, a refused connection or a part that fails its checks says nothing about it.
+var ErrNoArticle = errors.New("usenet: no such article")
+
+// cmdTimeout bounds one command and its answer, a whole article included.
+const cmdTimeout = 60 * time.Second
+
+// Server is one provider: an NNTPS address, its login and a cap on connections.
+type Server struct {
+	Addr       string // host:port
+	user, pass string
+	slots      chan struct{} // one per open connection, capacity = the cap
+	idle       chan *conn
+	dial       func(ctx context.Context) (net.Conn, error)
+}
+
+type conn struct {
+	nc net.Conn
+	tp *textproto.Conn
+}
+
+// NewServer opens connections lazily, up to conns at once.
+func NewServer(addr, user, pass string, conns int) *Server {
+	conns = max(conns, 1)
+	host, _, _ := net.SplitHostPort(addr)
+	d := &tls.Dialer{NetDialer: &net.Dialer{Timeout: 20 * time.Second}, Config: &tls.Config{ServerName: host}}
+	return &Server{Addr: addr, user: user, pass: pass, slots: make(chan struct{}, conns), idle: make(chan *conn, conns),
+		dial: func(ctx context.Context) (net.Conn, error) { return d.DialContext(ctx, "tcp", addr) }}
+}
+
+// Servers are the providers in the order they are asked.
+type Servers []*Server
+
+// ServersFromEnv reads USENET_SERVER_n (host:port, NNTPS), USENET_USER_n, USENET_PASS_n and
+// USENET_CONNECTIONS_n (default 10) for n = 1..9, in that order.
+func ServersFromEnv() Servers {
+	var out Servers
+	for n := 1; n <= 9; n++ {
+		addr := os.Getenv(fmt.Sprintf("USENET_SERVER_%d", n))
+		if addr == "" {
+			continue
+		}
+		conns, err := strconv.Atoi(os.Getenv(fmt.Sprintf("USENET_CONNECTIONS_%d", n)))
+		if err != nil || conns <= 0 {
+			conns = 10
+		}
+		out = append(out, NewServer(addr, os.Getenv(fmt.Sprintf("USENET_USER_%d", n)), os.Getenv(fmt.Sprintf("USENET_PASS_%d", n)), conns))
+	}
+	return out
+}
+
+func (s *Server) get(ctx context.Context) (*conn, error) {
+	select {
+	case c := <-s.idle:
+		return c, nil
+	default:
+	}
+	select {
+	case c := <-s.idle:
+		return c, nil
+	case s.slots <- struct{}{}:
+		c, err := s.connect(ctx)
+		if err != nil {
+			<-s.slots
+			return nil, err
+		}
+		return c, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (s *Server) put(c *conn) {
+	select {
+	case s.idle <- c:
+	default:
+		s.drop(c)
+	}
+}
+
+func (s *Server) drop(c *conn) {
+	c.nc.Close()
+	<-s.slots
+}
+
+func (s *Server) connect(ctx context.Context) (*conn, error) {
+	nc, err := s.dial(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("usenet %s: %w", s.Addr, err)
+	}
+	nc.SetDeadline(time.Now().Add(cmdTimeout))
+	c := &conn{nc: nc, tp: textproto.NewConn(nc)}
+	fail := func(err error) (*conn, error) {
+		nc.Close()
+		return nil, fmt.Errorf("usenet %s: %w", s.Addr, err)
+	}
+	if code, msg, err := c.tp.ReadCodeLine(0); err != nil || (code != 200 && code != 201) {
+		return fail(fmt.Errorf("greeting %d %s: %v", code, msg, err))
+	}
+	if s.user != "" {
+		code, msg, err := c.cmd("AUTHINFO USER %s", s.user)
+		if err == nil && code == 381 {
+			code, msg, err = c.cmd("AUTHINFO PASS %s", s.pass)
+		}
+		if err != nil || code != 281 {
+			return fail(fmt.Errorf("login refused: %d %s %v", code, msg, err))
+		}
+	}
+	nc.SetDeadline(time.Time{})
+	return c, nil
+}
+
+func (c *conn) cmd(format string, args ...any) (int, string, error) {
+	if err := c.tp.PrintfLine(format, args...); err != nil {
+		return 0, "", err
+	}
+	return c.tp.ReadCodeLine(0)
+}
+
+// do runs one command on a pooled connection. A connection that failed, or that the context
+// interrupted, is closed rather than pooled: it may be mid-answer. One that came from the pool
+// gets one retry on a fresh connection, since the server may have closed it while idle.
+func (s *Server) do(ctx context.Context, f func(c *conn) error) error {
+	for attempt := 0; ; attempt++ {
+		c, err := s.get(ctx)
+		if err != nil {
+			return err
+		}
+		c.nc.SetDeadline(time.Now().Add(cmdTimeout))
+		stop := context.AfterFunc(ctx, func() { c.nc.SetDeadline(time.Unix(1, 0)) })
+		err = f(c)
+		interrupted := !stop()
+		switch {
+		case interrupted:
+			s.drop(c)
+			return ctx.Err()
+		case err == nil || errors.Is(err, ErrNoArticle):
+			c.nc.SetDeadline(time.Time{})
+			s.put(c)
+			return err
+		}
+		s.drop(c)
+		if attempt > 0 || ctx.Err() != nil {
+			return fmt.Errorf("usenet %s: %w", s.Addr, err)
+		}
+	}
+}
+
+// Body returns an article's body, dot-unstuffed, lines ending in \n.
+func (s *Server) Body(ctx context.Context, id string) ([]byte, error) {
+	var body []byte
+	err := s.do(ctx, func(c *conn) error {
+		code, msg, err := c.cmd("BODY <%s>", id)
+		switch {
+		case err != nil:
+			return err
+		case code == 430 || code == 423:
+			return ErrNoArticle
+		case code != 222:
+			return fmt.Errorf("BODY: %d %s", code, msg)
+		}
+		body, err = io.ReadAll(c.tp.DotReader())
+		return err
+	})
+	return body, err
+}
+
+// Stat reports whether the server has the article.
+func (s *Server) Stat(ctx context.Context, id string) (bool, error) {
+	var have bool
+	err := s.do(ctx, func(c *conn) error {
+		code, msg, err := c.cmd("STAT <%s>", id)
+		switch {
+		case err != nil:
+			return err
+		case code == 223:
+			have = true
+		case code != 430 && code != 423:
+			return fmt.Errorf("STAT: %d %s", code, msg)
+		}
+		return nil
+	})
+	return have, err
+}
+
+type meterKey struct{}
+
+// WithMeter has the servers report, within ctx, the article bytes each one serves: the
+// dashboard draws a release's servers as its peers.
+func WithMeter(ctx context.Context, count func(server string, n int)) context.Context {
+	return context.WithValue(ctx, meterKey{}, count)
+}
+
+// Part fetches and decodes an article from the first server that has it whole: a server that
+// lacks it or sends a part that fails its checks makes way for the next one. The error wraps
+// ErrNoArticle only when every server answered that it has no such article.
+func (ss Servers) Part(ctx context.Context, id string) (Part, error) {
+	err := error(ErrNoArticle)
+	missing := true
+	for _, s := range ss {
+		body, ferr := s.Body(ctx, id)
+		if ferr == nil {
+			var p Part
+			if p, ferr = decodeYEnc(body); ferr == nil {
+				if count, ok := ctx.Value(meterKey{}).(func(string, int)); ok {
+					count(s.Addr, len(body))
+				}
+				return p, nil
+			}
+		}
+		if ctx.Err() != nil {
+			return Part{}, ctx.Err()
+		}
+		if !errors.Is(ferr, ErrNoArticle) {
+			missing, err = false, ferr
+		} else if missing {
+			err = ferr
+		}
+	}
+	return Part{}, fmt.Errorf("article <%s>: %w", id, err)
+}
+
+// Has reports whether any server has the article.
+func (ss Servers) Has(ctx context.Context, id string) (bool, error) {
+	var last error
+	for _, s := range ss {
+		ok, err := s.Stat(ctx, id)
+		if ok {
+			return true, nil
+		}
+		if err != nil {
+			last = err
+		}
+	}
+	return false, last
+}
+
+// String names the servers, for logs.
+func (ss Servers) String() string {
+	names := make([]string, len(ss))
+	for i, s := range ss {
+		names[i] = s.Addr
+	}
+	return strings.Join(names, ", ")
+}

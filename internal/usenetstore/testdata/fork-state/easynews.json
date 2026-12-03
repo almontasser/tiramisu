@@ -1,0 +1,31 @@
+[
+  {
+    "hash": "fedcba9876543210fedcba9876543210fedcba98",
+    "filename": "Film.2024.1080p.WEB-DL.DDP5.1.H.264-GRP",
+    "ext": ".mkv",
+    "size": 4294967296,
+    "down_url": "https://members.example.invalid/dl",
+    "farm": "auto",
+    "port": "443"
+  },
+  {
+    "kind": "set",
+    "hash": "0123456789abcdef0123456789abcdef01234567",
+    "filename": "Show.S01E01.1080p.WEB.h264-GRP",
+    "ext": ".mkv",
+    "size": 7000,
+    "vols": [
+      {"hash": "1111111111111111111111111111111111111111", "filename": "show.s01e01.1080p.web.h264-grp.part1", "ext": ".rar", "sig": "sig-anon-1", "size": 3100},
+      {"hash": "2222222222222222222222222222222222222222", "filename": "show.s01e01.1080p.web.h264-grp.part2", "ext": ".rar", "sig": "sig-anon-2", "size": 3100},
+      {"hash": "3333333333333333333333333333333333333333", "filename": "show.s01e01.1080p.web.h264-grp.part3", "ext": ".rar", "sig": "sig-anon-3", "size": 1100}
+    ]
+  },
+  {
+    "kind": "set",
+    "hash": "nzbgeek-g1",
+    "filename": "Film.2023.1080p.WEB-DL.DDP5.1.H.264-GRP",
+    "ext": ".mkv",
+    "size": 7000,
+    "nzb": "g1"
+  }
+]
