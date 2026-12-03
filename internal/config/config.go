@@ -433,6 +433,12 @@ type Config struct {
 
 	// --- Health job (P13b) ---
 	Health HealthConfig `json:"health"`
+	// ChangeBudget caps, per local day, what the health job, the sync reaper, the syncs'
+	// in-run upgrades and a Library search's replace mode change together (P13b section 6).
+	ChangeBudget ChangeBudgetConfig `json:"change_budget"`
+	// TV and Movies cap each sync run's in-run upgrades.
+	TV     SyncUpgradeConfig `json:"tv"`
+	Movies SyncUpgradeConfig `json:"movies"`
 
 	// --- Built-in Sync Scheduler ---
 	Scheduler SchedulerConfig `json:"scheduler"`
@@ -601,6 +607,11 @@ func defaults() Config {
 		Usenet: UsenetConfig{Movies: true, TV: true, Anime: true},
 
 		Health: HealthConfig{DryRun: true, LowReadsPerRun: 60},
+		// Owner decision 9 and release-selection.md, "Caps": guards against a bug or bad data
+		// swapping the library, not a pace.
+		ChangeBudget: ChangeBudgetConfig{Episodes: 2000, Films: 200, UpgradeEpisodes: 2000, UpgradeFilms: 200},
+		TV:           SyncUpgradeConfig{MaxUpgradesPerRun: 500},
+		Movies:       SyncUpgradeConfig{MaxUpgradesPerRun: 50},
 
 		MusicDiscovery: DefaultMusicDiscovery(),
 
@@ -826,4 +837,18 @@ type HealthConfig struct {
 	// BadHashesFile lists releases, one info hash a line, that the job never replaces, files
 	// or upgrades (the stack's bridge-state/bad-hashes.txt). Empty: none.
 	BadHashesFile string `json:"bad_hashes_file"`
+}
+
+// ChangeBudgetConfig is the daily change_budget's caps. 0 allows no change of that kind.
+type ChangeBudgetConfig struct {
+	Episodes        int `json:"episodes"`         // episodes replaced or dropped
+	Films           int `json:"films"`            // films replaced or dropped
+	UpgradeEpisodes int `json:"upgrade_episodes"` // episodes upgraded
+	UpgradeFilms    int `json:"upgrade_films"`    // films upgraded
+}
+
+// SyncUpgradeConfig caps the upgrades of one sync run (each TV and each anime run for tv).
+// 0 allows none.
+type SyncUpgradeConfig struct {
+	MaxUpgradesPerRun int `json:"max_upgrades_per_run"`
 }

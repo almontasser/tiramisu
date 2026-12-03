@@ -50,6 +50,9 @@ type MoviesSyncerConfig struct {
 	// ReleaseFiles reads a filed release's own name, which the upgrade comparison scores the
 	// film by; nil scores it by its stub name.
 	ReleaseFiles ReleaseFilesFunc
+	// MaxUpgrades caps a run's upgrades of films on disk (movies.max_upgrades_per_run), read at
+	// the start of every run; nil is no cap. 0 or less allows none.
+	MaxUpgrades func() int
 }
 
 // NewMoviesSyncer creates a new Go-based movie syncer.
@@ -91,6 +94,7 @@ func NewMoviesSyncer(cfg MoviesSyncerConfig) *MoviesSyncer {
 		Release:         cfg.Release,
 		Usenet:          cfg.Usenet,
 		ReleaseFiles:    cfg.ReleaseFiles,
+		MaxUpgrades:     cfg.MaxUpgrades,
 	}
 
 	return &MoviesSyncer{

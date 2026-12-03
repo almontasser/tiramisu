@@ -53,6 +53,11 @@ func (e *TVGoEngine) flagDeadPacks() []deadPack {
 			// on every run for good. The movie engine keeps its own counters.
 			continue
 		}
+		// One owner per release per day (P13b section 6): the health job took it this morning.
+		if ownedByHealth(hash) {
+			e.logger.Printf("[TVSync] Dead release %s: the health job took it today, left to it", hash[:8])
+			continue
+		}
 		// Excluded from this run's candidates right away, not only in the reaper pass:
 		// the discovery loop would otherwise retry the silent release once, at the cost
 		// of a full metadata wait.
@@ -196,7 +201,8 @@ func (e *TVGoEngine) dropReplacedPack(ctx context.Context, pack deadPack, search
 	removed := 0
 	released := false
 	kept := 0
-	apiKept := 0
+	locked := 0
+	deferred := 0
 	for _, ep := range pack.Episodes {
 		if !verified[seasonFromEpisodeKey(ep.EpisodeKey)] {
 			kept++
@@ -208,12 +214,19 @@ func (e *TVGoEngine) dropReplacedPack(ctx context.Context, pack deadPack, search
 		if !ok || !strings.EqualFold(current.Hash, pack.Hash) {
 			continue
 		}
-		// Filed through the Library API, by file name rather than TMDB's numbering: the
-		// sync never replaces these (protectedScore), and removing one would hand the
-		// hole to a gap re-search that numbers episodes the TMDB way, which for ONE PIECE
-		// files another episode. The API's own tools refill them.
-		if current.Source == "api" {
-			apiKept++
+		// The numbering rule (design Q3) replaces the old skip of every row filed through the
+		// Library API: a row whose own file does not carry its key's number, or in a season
+		// where another row does not, is kept, since a gap re-search numbers episodes the TMDB
+		// way, which for ONE PIECE files another episode. Only TMDB-numbered rows are dropped
+		// (owner decision 8).
+		if why := e.rowLocked(ep.EpisodeKey); why != "" ||
+			e.seasonNumberingDiffers(showKeyOfEpisodeKey(ep.EpisodeKey), seasonFromEpisodeKey(ep.EpisodeKey), nil) != "" {
+			locked++
+			continue
+		}
+		// A drop is a change: the day's budget (P13b section 6).
+		if !reserveChange(metadb.BudgetEpisodes) {
+			deferred++
 			continue
 		}
 		// The torrent is shared by every episode of the pack, so it is dropped once,
@@ -241,7 +254,7 @@ func (e *TVGoEngine) dropReplacedPack(ctx context.Context, pack deadPack, search
 	if removed > 0 {
 		// One call for the whole pack: every episode points at the same torrent. A stub
 		// kept above still needs it, so the torrent only goes when none is left.
-		if kept == 0 && apiKept == 0 {
+		if kept == 0 && locked == 0 && deferred == 0 {
 			var err error
 			if released, err = e.dropTorrent(ctx, pack.Hash); err != nil {
 				e.logger.Printf("[TVSync] WARNING: failed to remove torrent %s: %v", pack.Hash[:8], err)
@@ -254,9 +267,13 @@ func (e *TVGoEngine) dropReplacedPack(ctx context.Context, pack deadPack, search
 		e.logger.Printf("[TVSync] Dead release %s: kept %d stub(s) whose season could not be read from the key, torrent left in place",
 			pack.Hash[:8], kept)
 	}
-	if apiKept > 0 {
-		e.logger.Printf("[TVSync] Dead release %s: kept %d stub(s) filed through the Library API, torrent left in place",
-			pack.Hash[:8], apiKept)
+	if locked > 0 {
+		e.logger.Printf("[TVSync] Dead release %s: kept %d stub(s) the numbering rule locks (re-file by hand), torrent left in place",
+			pack.Hash[:8], locked)
+	}
+	if deferred > 0 {
+		e.logger.Printf("[TVSync] Dead release %s: %d drop(s) deferred, the day's episodes budget is spent",
+			pack.Hash[:8], deferred)
 	}
 	// The counter outlives the release otherwise: the row stays and is re-read every
 	// run, and a hash picked again later would arrive already condemned. A torrent

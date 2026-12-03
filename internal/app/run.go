@@ -772,6 +772,7 @@ func Run(version string) {
 				InvalidatePath:  invalidateSyncRemovedPath,
 				Usenet:          usenetForShows,
 				ReleaseFiles:    releaseFiles,
+				MaxUpgrades:     func() int { return gc().TV.MaxUpgradesPerRun },
 			}
 		}
 		newSeriesSyncer := func(name, logsDir string, mode func() engines.TVSyncMode) scheduler.Syncer {
@@ -808,6 +809,7 @@ func Run(version string) {
 				},
 				Usenet:       func() bool { return gc().Usenet.Movies },
 				ReleaseFiles: releaseFiles,
+				MaxUpgrades:  func() int { return gc().Movies.MaxUpgradesPerRun },
 			}),
 			// While the anime job is enabled, the TV job leaves anime to it; while it
 			// is not, the TV job covers both, as upstream does. The scheduler never

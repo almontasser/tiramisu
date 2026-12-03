@@ -70,6 +70,9 @@ type MovieGoEngine struct {
 	usenetRun bool
 	// releaseFiles reads a filed release's own name (nil: score films by their stub name).
 	releaseFiles ReleaseFilesFunc
+	// maxUpgrades caps a run's upgrades (nil: none); upgrades counts them this run.
+	maxUpgrades func() int
+	upgrades    int
 
 	reITA         *regexp.Regexp
 	reExclLang    *regexp.Regexp
@@ -122,9 +125,10 @@ type MovieEngineConfig struct {
 	// InvalidatePath, when set, is called after removing a stub file so the FUSE
 	// layer drops its cached state for it (see main.invalidateSyncRemovedPath).
 	InvalidatePath func(string)
-	// Usenet and ReleaseFiles: see MoviesSyncerConfig.
+	// Usenet, ReleaseFiles and MaxUpgrades: see MoviesSyncerConfig.
 	Usenet       func() bool
 	ReleaseFiles ReleaseFilesFunc
+	MaxUpgrades  func() int
 }
 
 // mMovieMetadataWait/mMovie4KMetadataWait are how long a candidate is given to
@@ -204,6 +208,7 @@ func NewMovieGoEngine(cfg MovieEngineConfig) *MovieGoEngine {
 		invalidatePath: cfg.InvalidatePath,
 		usenet:         cfg.Usenet,
 		releaseFiles:   cfg.ReleaseFiles,
+		maxUpgrades:    cfg.MaxUpgrades,
 
 		reITA:         CompileLanguageRegex(cfg.Language.PreferredTerms, cfg.Language.PreferredFlags),
 		reExclLang:    CompileLanguageRegex(ExcludedTitleTerms(cfg.Language.ExcludedFlags), cfg.Language.ExcludedFlags),
@@ -290,6 +295,11 @@ func (e *MovieGoEngine) flagDeadTitles(existingIndex map[string]movieFile) {
 		if mf.hash == "" || !deadSet[strings.ToLower(mf.hash)] {
 			continue
 		}
+		// One owner per release per day (P13b section 6): the health job took it this morning.
+		if ownedByHealth(mf.hash) {
+			e.logger.Printf("[MovieSync] Dead release for %s (%s): the health job took it today, left to it", filepath.Base(mf.path), mf.hash[:8])
+			continue
+		}
 		e.deadTitles[imdbID] = true
 		e.setCache(e.noMKVCache, mf.hash, CacheEntry{Reason: "dead_swarm", TS: time.Now().Unix()})
 		// Every negative cache has to go, not just the recheck one: a title that hit
@@ -314,6 +324,11 @@ func (e *MovieGoEngine) dropDeadStub(ctx context.Context, imdbID string, existin
 	// this an indexer outage would empty the library in a single pass.
 	if !conclusive || ctx.Err() != nil {
 		e.logger.Printf("[MovieSync] Dead release for %s: search was inconclusive, keeping the stub", filepath.Base(existing.path))
+		return false
+	}
+	// A drop is a change: the day's budget (P13b section 6).
+	if !reserveChange(metadb.BudgetFilms) {
+		e.logger.Printf("[MovieSync] Dead release for %s: drop deferred, the day's films budget is spent", filepath.Base(existing.path))
 		return false
 	}
 	e.logger.Printf("[MovieSync] No live release for %s (raw releases seen: %t): removing dead stub", filepath.Base(existing.path), rawSeen)
@@ -408,6 +423,7 @@ func (e *MovieGoEngine) Run(ctx context.Context) error {
 	}
 
 	e.usenetRun = e.usenet != nil && e.usenet()
+	e.upgrades = 0
 	if !e.torrentIndexerOn() {
 		// Nothing could be searched: no title is looked at, so none is cached or reaped.
 		e.logger.Printf("[MovieSync] %v: discovery and the dead-title reaper skipped", errNoTorrentIndexer)
@@ -716,6 +732,10 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 	// A Usenet candidate means Usenet may hold the film: its answer never drops a dead stub
 	// (fork 3e13757). usenetDown stops the film's Usenet tries once Usenet is unavailable.
 	usenetSeen, usenetDown := false, false
+	// change is what replacing the film on disk reserved (P13b): given back unless a stub is
+	// written.
+	change := ""
+	defer func() { e.releaseFilmChange(change) }()
 
 	// Try candidates
 	for _, c := range candidates {
@@ -747,6 +767,15 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 			if e.skipMovieHash(c.Hash, tried, diskHashes) {
 				continue
 			}
+		}
+		// Replacing the film on disk costs the day's budget, an upgrade the run's cap too:
+		// reserved once, at the first candidate that clears the bar, before anything is fetched.
+		if existingPath != "" && change == "" {
+			k, ok := e.claimFilmChange(imdbID, title)
+			if !ok {
+				return false
+			}
+			change = k
 		}
 		hash, src, ok := fetchRelease(ctx, e.prowlarr, c.Hash, title, c.DownloadURL, e.logger.Printf)
 		if !ok {
@@ -819,6 +848,7 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 		streamURL := fmt.Sprintf("%s/stream?link=%s&index=%d&play", e.gostorm.baseURL, hash, bestFile.ID)
 
 		if e.createMKV(mkvPath, streamURL, bestFile.Length, magnet, imdbID) {
+			change = "" // spent
 			// The old release goes only once the new one exists: a failed create no
 			// longer leaves the title with nothing.
 			if existingPath != "" && existingPath != mkvPath {

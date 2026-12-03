@@ -119,6 +119,9 @@ type TVGoEngine struct {
 	// numbering guard; nil leaves it to TMDB's numbers.
 	usenet       func(anime bool) bool
 	releaseFiles ReleaseFilesFunc
+	// maxUpgrades is the run's cap on upgrades of live episodes (tv.max_upgrades_per_run); nil
+	// is no cap of its own (the health job, bounded by its seasons per run).
+	maxUpgrades func() int
 	// usenetRefused keeps the Usenet releases an add refused out for usenetRefusedTTL;
 	// usenetDown stops the show's Usenet tries once Usenet was unavailable (reset per show).
 	usenetRefused map[string]time.Time
@@ -162,12 +165,18 @@ type TVSyncStats struct {
 	EpisodesCreated int `json:"episodes_created"`
 	EpisodesSkipped int `json:"episodes_skipped"`
 	Upgrades        int `json:"upgrades"`
+	// claimed counts the upgrades this run reserved, against maxUpgrades; capLogged notes
+	// that the cap was reported.
+	claimed   int
+	capLogged bool
 }
 
 // TVEngineConfig holds config for the TV engine.
 type TVEngineConfig struct {
 	// Name is the scheduler job, and names the log file.
 	Name string
+	// MaxUpgrades: see TVSyncerConfig.
+	MaxUpgrades func() int
 	// Mode chooses the series a run covers; nil covers every series.
 	Mode            func() TVSyncMode
 	GoStormURL      string
@@ -397,6 +406,7 @@ func NewTVGoEngine(cfg TVEngineConfig, db *metadb.DB) *TVGoEngine {
 		tmdbLangs:        TMDBEpisodeLanguages(cfg.Language.PreferredFlags),
 		usenet:           cfg.Usenet,
 		releaseFiles:     cfg.ReleaseFiles,
+		maxUpgrades:      cfg.MaxUpgrades,
 	}
 
 	e.registry = map[string]TVEpisodeEntry{} // read from the database at each run
@@ -1862,7 +1872,15 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB, ta
 		if e.servedElsewhere(key, epPath, streamURL) {
 			continue
 		}
-		if e.createMKV(epPath, streamURL, vf.Length, magnet) {
+		// Replacing a row costs the day's budget, and an upgrade the run's cap (P13b).
+		kind, ok := e.claimChange(key)
+		if !ok {
+			e.processedThisRun[key] = true
+			continue
+		}
+		if !e.createMKV(epPath, streamURL, vf.Length, magnet) {
+			e.releaseChange(kind)
+		} else {
 			// The new row replaces the old one first, or the old row would still claim
 			// the replaced torrent and the release would keep it.
 			existing, ok := e.registry[key]
@@ -1920,6 +1938,20 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 		}
 	}
 
+	// Replacing a row costs the day's budget, and an upgrade the run's cap (P13b): decided
+	// before the release is fetched, so a refused one costs no NZB grab.
+	kind, claimed := e.claimChange(key)
+	if !claimed {
+		e.processedThisRun[key] = true
+		return 0, false
+	}
+	filed := false
+	defer func() {
+		if !filed {
+			e.releaseChange(kind)
+		}
+	}()
+
 	magnet, ok := e.pickedMagnet(ctx, stream, title)
 	if !ok {
 		return 0, true
@@ -1967,6 +1999,7 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 		return 0, true
 	}
 	if e.createMKV(epPath, streamURL, bestFile.Length, magnet) {
+		filed = true
 		existing, ok := e.registry[key]
 		e.registerEpisode(key, stream.QualityScore, hash, epPath, "single", showIMDB)
 		if ok && existing.FilePath != "" && existing.FilePath != epPath {

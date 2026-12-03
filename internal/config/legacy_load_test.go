@@ -63,8 +63,11 @@ func legacyLoadConfig() Config {
 			Health:        DailyJobConfig{Enabled: true, DaysOfWeek: []int{0, 1, 2, 3, 4, 5, 6}, Hour: 9}, // fork (P13b)
 		},
 
-		Usenet: UsenetConfig{Movies: true, TV: true, Anime: true}, // fork (P12)
-		Health: HealthConfig{DryRun: true, LowReadsPerRun: 60},    // fork (P13b)
+		Usenet:       UsenetConfig{Movies: true, TV: true, Anime: true},                                        // fork (P12)
+		Health:       HealthConfig{DryRun: true, LowReadsPerRun: 60},                                           // fork (P13b)
+		ChangeBudget: ChangeBudgetConfig{Episodes: 2000, Films: 200, UpgradeEpisodes: 2000, UpgradeFilms: 200}, // fork (P13b)
+		TV:           SyncUpgradeConfig{MaxUpgradesPerRun: 500},                                                // fork (P13b)
+		Movies:       SyncUpgradeConfig{MaxUpgradesPerRun: 50},                                                 // fork (P13b)
 
 		MusicDiscovery: DefaultMusicDiscovery(),
 

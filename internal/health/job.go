@@ -32,6 +32,8 @@ type Config struct {
 	LowReadsPerRun int
 	// BadHashesFile lists releases (one hash a line) never replaced or filed; "" for none.
 	BadHashesFile string
+	// Caps are the daily caps of change_budget, shared with the syncs.
+	Caps metadb.BudgetCaps
 }
 
 // UsenetReleases is the Usenet store as the job reads it (*usenetstore.Store).

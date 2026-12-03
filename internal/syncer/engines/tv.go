@@ -72,6 +72,9 @@ type TVSyncerConfig struct {
 	// ReleaseFiles reads a filed release's own file names without hydrating it, for the
 	// numbering guard (which number an incumbent's file carries).
 	ReleaseFiles ReleaseFilesFunc
+	// MaxUpgrades caps a run's upgrades of live episodes (tv.max_upgrades_per_run), read at
+	// each upgrade; nil is no cap of the run's own. 0 or less allows none.
+	MaxUpgrades func() int
 }
 
 // NewTVSyncer creates a new Go-based TV syncer.
@@ -123,6 +126,7 @@ func NewTVSyncer(cfg TVSyncerConfig) *TVSyncer {
 		Release:         cfg.Release,
 		Usenet:          cfg.Usenet,
 		ReleaseFiles:    cfg.ReleaseFiles,
+		MaxUpgrades:     cfg.MaxUpgrades,
 	}
 
 	engine := NewTVGoEngine(engineCfg, cfg.DB)

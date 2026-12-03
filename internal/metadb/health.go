@@ -18,6 +18,10 @@ func (d *DB) execHealthSchema() error {
 		return err
 	}
 	_, _ = d.db.Exec(`INSERT OR IGNORE INTO schema_version (version, description) VALUES (1002, 'add release_health')`)
+	if _, err := d.db.Exec(changeBudgetSchema); err != nil {
+		return err
+	}
+	_, _ = d.db.Exec(`INSERT OR IGNORE INTO schema_version (version, description) VALUES (1003, 'add change_budget, health_owned')`)
 	return nil
 }
 
@@ -166,4 +170,124 @@ func (d *DB) HealthHistories() (map[string]*HealthHistory, error) {
 		}
 	}
 	return out, rows.Err()
+}
+
+// change_budget holds per-day counters of what the health job and the syncs changed in the
+// library (P13b section 6): replacements and drops of episodes and films, and upgrades of
+// each. health_owned lists the releases the health job took on a day: that day's sync reaper
+// leaves them alone. Days are local dates (2006-01-02).
+const changeBudgetSchema = `
+CREATE TABLE IF NOT EXISTS change_budget (
+    day  TEXT    NOT NULL,
+    kind TEXT    NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, kind)
+);
+CREATE TABLE IF NOT EXISTS health_owned (
+    hash TEXT NOT NULL,
+    day  TEXT NOT NULL,
+    PRIMARY KEY (hash, day)
+);`
+
+// The change_budget kinds.
+const (
+	BudgetEpisodes        = "episodes"
+	BudgetFilms           = "films"
+	BudgetUpgradeEpisodes = "upgrade_episodes"
+	BudgetUpgradeFilms    = "upgrade_films"
+)
+
+// BudgetCaps are the daily caps of change_budget.
+type BudgetCaps struct {
+	Episodes        int `json:"episodes"`
+	Films           int `json:"films"`
+	UpgradeEpisodes int `json:"upgrade_episodes"`
+	UpgradeFilms    int `json:"upgrade_films"`
+}
+
+// Cap is the cap of a kind; 0 for an unknown kind.
+func (c BudgetCaps) Cap(kind string) int {
+	switch kind {
+	case BudgetEpisodes:
+		return c.Episodes
+	case BudgetFilms:
+		return c.Films
+	case BudgetUpgradeEpisodes:
+		return c.UpgradeEpisodes
+	case BudgetUpgradeFilms:
+		return c.UpgradeFilms
+	}
+	return 0
+}
+
+// ReserveChange takes n of a kind's daily budget when that keeps it within limit; false, and
+// nothing taken, when it does not. One statement, so two callers never both take the last one.
+func (d *DB) ReserveChange(day, kind string, n, limit int) (bool, error) {
+	if n <= 0 {
+		return true, nil
+	}
+	if _, err := d.db.Exec(`INSERT OR IGNORE INTO change_budget (day, kind, used) VALUES (?, ?, 0)`, day, kind); err != nil {
+		return false, err
+	}
+	res, err := d.db.Exec(`UPDATE change_budget SET used = used + ? WHERE day = ? AND kind = ? AND used + ? <= ?`,
+		n, day, kind, n, limit)
+	if err != nil {
+		return false, err
+	}
+	got, err := res.RowsAffected()
+	return got == 1, err
+}
+
+// RefundChange gives back n of a kind's budget a change that did not happen had taken.
+func (d *DB) RefundChange(day, kind string, n int) error {
+	_, err := d.db.Exec(`UPDATE change_budget SET used = max(used - ?, 0) WHERE day = ? AND kind = ?`, n, day, kind)
+	return err
+}
+
+// ChangesUsed returns the budget a day used, by kind.
+func (d *DB) ChangesUsed(day string) (map[string]int, error) {
+	rows, err := d.reader().Query(`SELECT kind, used FROM change_budget WHERE day = ?`, day)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var k string
+		var n int
+		if err := rows.Scan(&k, &n); err != nil {
+			return nil, err
+		}
+		out[k] = n
+	}
+	return out, rows.Err()
+}
+
+// OwnReleases records that the health job took these releases on day, and forgets the days
+// before it (with their budget counters, kept a week).
+func (d *DB) OwnReleases(day string, hashes []string) error {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM health_owned WHERE day < ?`, day); err != nil {
+		return err
+	}
+	for _, h := range hashes {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO health_owned (hash, day) VALUES (?, ?)`, strings.ToLower(h), day); err != nil {
+			return err
+		}
+	}
+	if t, err := time.Parse("2006-01-02", day); err == nil {
+		_, _ = tx.Exec(`DELETE FROM change_budget WHERE day < ?`, t.AddDate(0, 0, -7).Format("2006-01-02"))
+	}
+	return tx.Commit()
+}
+
+// OwnedOn reports whether the health job took a release on day.
+func (d *DB) OwnedOn(day, hash string) bool {
+	var n int
+	err := d.reader().QueryRow(`SELECT COUNT(*) FROM health_owned WHERE hash = ? AND day = ?`, strings.ToLower(hash), day).Scan(&n)
+	return err == nil && n > 0
 }

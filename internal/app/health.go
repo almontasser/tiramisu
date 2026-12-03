@@ -12,6 +12,7 @@ import (
 	"tiramisu/internal/config"
 	"tiramisu/internal/health"
 	"tiramisu/internal/library"
+	"tiramisu/internal/metadb"
 	"tiramisu/internal/syncer/engines"
 )
 
@@ -33,7 +34,7 @@ func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager]) *health.
 	}
 	j := health.New(health.Deps{
 		DB:     stateDB,
-		Config: func() health.Config { return healthConfig(gc().Health) },
+		Config: func() health.Config { return healthConfig(gc().Health, gc().ChangeBudget) },
 		Library: func(kind string) ([]library.Item, error) {
 			m := lib.Load()
 			if m == nil {
@@ -48,14 +49,16 @@ func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager]) *health.
 		Out:       out,
 	})
 	engines.SetHealthSource(j.Source())
+	engines.SetChangeBudget(j.Budget())
 	usenetStore.SetHealth(j)
 	return j
 }
 
-func healthConfig(c config.HealthConfig) health.Config {
+func healthConfig(c config.HealthConfig, b config.ChangeBudgetConfig) health.Config {
 	return health.Config{
 		DryRun:         c.DryRun,
 		LowReadsPerRun: c.LowReadsPerRun,
 		BadHashesFile:  c.BadHashesFile,
+		Caps:           metadb.BudgetCaps(b),
 	}
 }
