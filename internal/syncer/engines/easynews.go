@@ -74,30 +74,13 @@ func (e *MovieGoEngine) easynewsMovies(ctx context.Context, title string, year i
 	if !easynews.Active.CanSearch() || title == "" {
 		return
 	}
-	query := title
-	if year > 0 {
-		query += " " + strconv.Itoa(year)
-	}
-	items, err := easynews.Active.Search(ctx, query)
+	streams, answered, err := e.easynewsMovieStreams(ctx, title, year)
 	if err != nil {
-		e.logger.Printf("[Search] Easynews search failed for %q: %v", query, err)
+		e.logger.Printf("[Search] %v", err)
 		out.Complete = false
+	}
+	if !answered {
 		return
-	}
-	if easynews.Active.CanSearchSets() {
-		sets, err := easynews.Active.SearchSets(ctx, query+setQuerySuffix)
-		if err != nil {
-			e.logger.Printf("[Search] Easynews set search failed for %q: %v", query, err)
-			out.Complete = false
-		}
-		items = append(items, sets...)
-	}
-	var streams []prowlarr.Stream
-	for _, it := range items {
-		if !library.NamesMovie(it.Filename+it.Ext, title, year) {
-			continue
-		}
-		streams = append(streams, easynewsStream(it, e.weights.SeederCap))
 	}
 	if out.RawBy == nil {
 		out.RawBy = map[string]int{}
@@ -111,6 +94,34 @@ func (e *MovieGoEngine) easynewsMovies(ctx context.Context, title string, year i
 			SizeGB: m.SizeGB, Seeders: m.Seeders, Is4K: m.Is4K, Score: m.QualityScore, QualityScore: m.QualityScore,
 		})
 	}
+}
+
+// easynewsMovieStreams returns the Easynews posts, and with NNTP servers the RAR sets, that
+// name the film. answered is false when the post search failed, and nothing came back; a
+// failed set search keeps the posts and returns its error.
+func (e *MovieGoEngine) easynewsMovieStreams(ctx context.Context, title string, year int) (streams []prowlarr.Stream, answered bool, err error) {
+	query := title
+	if year > 0 {
+		query += " " + strconv.Itoa(year)
+	}
+	items, err := easynews.Active.Search(ctx, query)
+	if err != nil {
+		return nil, false, fmt.Errorf("Easynews search failed for %q: %w", query, err)
+	}
+	if easynews.Active.CanSearchSets() {
+		sets, serr := easynews.Active.SearchSets(ctx, query+setQuerySuffix)
+		if serr != nil {
+			err = fmt.Errorf("Easynews set search failed for %q: %w", query, serr)
+		}
+		items = append(items, sets...)
+	}
+	for _, it := range items {
+		if !library.NamesMovie(it.Filename+it.Ext, title, year) {
+			continue
+		}
+		streams = append(streams, easynewsStream(it, e.weights.SeederCap))
+	}
+	return streams, true, err
 }
 
 // easynewsSeederTier is what an Easynews post counts as on the TV profile's seeder tiers:
@@ -250,16 +261,27 @@ func (e *TVGoEngine) easynewsEpisodes(ctx context.Context, tmdbID int, name stri
 	return all
 }
 
-// easynewsFocus adds the Easynews posts and the indexer's releases of the seasons a focus run
-// searches (Find missing episodes, Replace release) to its streams, for the episodes not on
-// disk or whose release died. Only those: a post counts as fully seeded, so it would outscore
-// and replace the working torrents of a season. Only focus runs ask Easynews and the indexer:
-// the scheduled syncs file torrents. A failed season search only logs: the torrent side says
-// whether it was searched.
+// easynewsFocus adds the Easynews posts and the indexer's releases of the seasons a run
+// searches (the scheduled syncs, Find missing episodes, Replace release) to its streams, for the
+// episodes not on disk or whose release died. Only those: a post counts as fully seeded, so it
+// would outscore and replace the working torrents of a season. A season with no such aired
+// episode is not searched at all, as Sonarr's missing search asks only for missing episodes
+// (IndexerSearch/EpisodeSearchService.cs#L121-L174). A failed season search only logs: the
+// torrent side says whether it was searched.
 func (e *TVGoEngine) easynewsFocus(ctx context.Context, tmdbID int, showName string, details *tmdb.TVDetail, seasons []int, rawSeen map[int]bool) []prowlarr.Stream {
 	if !e.easynewsOn || !(easynews.Active.CanSearch() || easynews.Active.CanSearchIndexer()) {
 		return nil
 	}
+	var wanted []int
+	for _, season := range seasons {
+		if len(e.airedMissing(showName, details, season)) > 0 {
+			wanted = append(wanted, season)
+		}
+	}
+	if len(wanted) == 0 {
+		return nil
+	}
+	seasons = wanted
 	known := e.showKnownTitles(ctx, tmdbID, details)
 	all := e.indexerFocus(ctx, tmdbID, showName, known, details, seasons, rawSeen)
 	if !easynews.Active.CanSearch() {

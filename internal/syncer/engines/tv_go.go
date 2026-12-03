@@ -60,6 +60,8 @@ type TVGoEngine struct {
 	// runs cover (see TVSyncMode). Nil mode covers every series.
 	name string
 	mode func() TVSyncMode
+	// usenet says, at the start of a run, whether it searches Easynews and NZBGeek; nil is no.
+	usenet func() bool
 	// deadEpisodeKeys holds the episodes whose torrent stopped resolving its metadata.
 	// They stay in the registry - deregistering would have cleanupOrphanedFiles delete
 	// their stubs at the end of the run - but every quality comparison must treat them
@@ -85,7 +87,7 @@ type TVGoEngine struct {
 	runMu      sync.Mutex
 	focusMu    sync.Mutex
 	focusQueue []FocusRequest
-	easynewsOn bool                                // a focus run (Find missing episodes) is searching Easynews too
+	easynewsOn bool                                // the run searches Easynews and the indexer too: focus runs, and scheduled runs while usenet_tv_sync is on
 	tvdbIDs    sync.Map                            // TMDB id → TVDB id, for the indexer's TV search
 	focusHook  func(context.Context, FocusRequest) // tests only
 	// showMinutes is the episode runtime of the show processShow is on, 0 when unknown.
@@ -487,6 +489,10 @@ func (e *TVGoEngine) Run(ctx context.Context) error {
 		}
 	}
 	defer seriesMu.Unlock() // before the drain above, which takes it per request
+	// Usenet for the missing episodes, as a focus run does, when usenet_tv_sync is on. Reset
+	// before the drain, whose focus runs set it for themselves.
+	e.easynewsOn = e.usenet != nil && e.usenet()
+	defer func() { e.easynewsOn = false }()
 	e.logger.Printf("Starting TV sync...")
 	// Re-read every run: entries added since the start (unlink, Library API) count.
 	e.reloadBlacklist()

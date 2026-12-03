@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 
 	"tiramisu/internal/bridge"
@@ -51,6 +52,7 @@ type easynewsHit struct {
 	Name    string `json:"name"`
 	Size    int64  `json:"size"`
 	Volumes int    `json:"volumes,omitempty"`
+	ByID    bool   `json:"by_id,omitempty"` // an indexer hit its id search found: the title's, whatever its name
 }
 
 // easynewsSearch answers GET /api/easynews/search?q=: the Easynews posts matching q, with NNTP
@@ -58,6 +60,10 @@ type easynewsHit struct {
 // remembered, so /api/library/add files it by its id. The caller picks: the Seerr bridge applies
 // its private rules, which take the SD and 720p releases the profile refuses. A failed NZBGeek
 // search only logs: the Easynews hits stand without it.
+//
+// With imdb= (a film), or tvdb= and season= (a TV season), NZBGeek is searched by that id first
+// and by q only when the id finds nothing, as the syncs search it (Sonarr's and Radarr's order);
+// the id's hits carry by_id.
 func easynewsSearch(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	if r.Method != http.MethodGet || q == "" {
@@ -91,14 +97,35 @@ func easynewsSearch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if sv.CanSearchIndexer() {
-		items, _, err := sv.SearchIndexer(r.Context(), newznab.Query{Type: "search", Cats: append(slices.Clone(newznab.MovieCategories), newznab.TVCategories...), Q: q})
+		items, byID, err := indexerHits(r, sv, q)
 		if err != nil {
 			logger.Printf("[Easynews] NZBGeek search for %q: %v", q, err)
 		}
 		for _, it := range items {
-			hits = append(hits, easynewsHit{ID: it.ID(), Kind: "nzb", Name: it.Filename, Size: it.Size})
+			hits = append(hits, easynewsHit{ID: it.ID(), Kind: "nzb", Name: it.Filename, Size: it.Size, ByID: byID})
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"hits": hits})
+}
+
+// indexerHits searches NZBGeek for a request: by the imdb, or tvdb and season, it names, then by
+// q when the id found nothing or there is none. byID says the items came from the id.
+func indexerHits(r *http.Request, sv *easynews.Service, q string) (items []easynews.Item, byID bool, err error) {
+	v := r.URL.Query()
+	var id *newznab.Query
+	if imdb := strings.TrimSpace(v.Get("imdb")); imdb != "" {
+		id = &newznab.Query{Type: "movie", Cats: newznab.MovieCategories, IMDb: imdb}
+	} else if tvdb, _ := strconv.Atoi(v.Get("tvdb")); tvdb > 0 {
+		season, _ := strconv.Atoi(v.Get("season"))
+		id = &newznab.Query{Type: "tvsearch", Cats: newznab.TVCategories, TVDB: tvdb, Season: season}
+	}
+	if id != nil {
+		items, _, err = sv.SearchIndexer(r.Context(), *id)
+		if err != nil || len(items) > 0 {
+			return items, err == nil, err
+		}
+	}
+	items, _, err = sv.SearchIndexer(r.Context(), newznab.Query{Type: "search", Cats: append(slices.Clone(newznab.MovieCategories), newznab.TVCategories...), Q: q})
+	return items, false, err
 }

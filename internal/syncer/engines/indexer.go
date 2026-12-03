@@ -26,6 +26,30 @@ func (e *MovieGoEngine) indexerMovies(ctx context.Context, imdb, title string, y
 	if !easynews.Active.CanSearchIndexer() || (imdb == "" && title == "") {
 		return
 	}
+	streams, err := e.indexerMovieStreams(ctx, imdb, title, year)
+	if err != nil {
+		e.logger.Printf("[Search] NZBGeek search failed for %s %q: %v", imdb, title, err)
+		out.Complete = false
+		return
+	}
+	if out.RawBy == nil {
+		out.RawBy = map[string]int{}
+	}
+	out.RawBy["nzbgeek"] = len(streams)
+	out.Raw += len(streams)
+	out.HadRaw = out.HadRaw || len(streams) > 0
+	for _, m := range e.filterMovieStreams(streams) {
+		out.Candidates = append(out.Candidates, Candidate{
+			Hash: m.Hash, Name: firstLine(m.Title), ReleaseTitle: m.Title, Source: easynewsSource(m.Hash),
+			SizeGB: m.SizeGB, Seeders: m.Seeders, Is4K: m.Is4K, Score: m.QualityScore, QualityScore: m.QualityScore,
+		})
+	}
+}
+
+// indexerMovieStreams returns the indexer's releases of a film as streams: by IMDb id, then by
+// "title year" when the id found nothing. The id's releases are the film's whatever their names
+// say (a translated title); a name search's must name it.
+func (e *MovieGoEngine) indexerMovieStreams(ctx context.Context, imdb, title string, year int) ([]prowlarr.Stream, error) {
 	var items []easynews.Item
 	var err error
 	if imdb != "" {
@@ -40,31 +64,16 @@ func (e *MovieGoEngine) indexerMovies(ctx context.Context, imdb, title string, y
 		items, _, err = easynews.Active.SearchIndexer(ctx, newznab.Query{Type: "search", Cats: newznab.MovieCategories, Q: q})
 	}
 	if err != nil {
-		e.logger.Printf("[Search] NZBGeek search failed for %s %q: %v", imdb, title, err)
-		out.Complete = false
-		return
+		return nil, err
 	}
 	var streams []prowlarr.Stream
 	for _, it := range items {
-		// The id's releases are the film's whatever their names say (a translated title); a
-		// name search's must name it.
 		if byName && !library.NamesMovie(it.Filename+it.Ext, title, year) {
 			continue
 		}
 		streams = append(streams, easynewsStream(it, e.weights.SeederCap))
 	}
-	if out.RawBy == nil {
-		out.RawBy = map[string]int{}
-	}
-	out.RawBy["nzbgeek"] = len(streams)
-	out.Raw += len(streams)
-	out.HadRaw = out.HadRaw || len(streams) > 0
-	for _, m := range e.filterMovieStreams(streams) {
-		out.Candidates = append(out.Candidates, Candidate{
-			Hash: m.Hash, Name: firstLine(m.Title), ReleaseTitle: m.Title, Source: easynewsSource(m.Hash),
-			SizeGB: m.SizeGB, Seeders: m.Seeders, Is4K: m.Is4K, Score: m.QualityScore, QualityScore: m.QualityScore,
-		})
-	}
+	return streams, nil
 }
 
 // tvdbID is the show's TVDB id, which the indexer's TV search takes; 0 when TMDB has none.

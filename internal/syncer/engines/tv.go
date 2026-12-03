@@ -40,7 +40,10 @@ type TVSyncerConfig struct {
 	// Mode is read at the start of every run, so enabling the anime job in the
 	// control panel takes anime out of the TV job without a restart. Nil means
 	// TVModeAll.
-	Mode            func() TVSyncMode
+	Mode func() TVSyncMode
+	// Usenet is read at the start of every run: true lets the run search Easynews and NZBGeek
+	// for the aired episodes missing from disk. Nil means never.
+	Usenet          func() bool
 	GoStormURL      string
 	Torrents        Backend // the engine (stub URLs still use GoStormURL)
 	TMDBAPIKey      string
@@ -120,6 +123,7 @@ func NewTVSyncer(cfg TVSyncerConfig) *TVSyncer {
 	engine := NewTVGoEngine(engineCfg, cfg.DB)
 	engine.name = name
 	engine.mode = cfg.Mode
+	engine.usenet = cfg.Usenet
 	return &TVSyncer{engine: engine, name: name}
 }
 

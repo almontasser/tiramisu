@@ -411,6 +411,13 @@ type Config struct {
 	// value to cap it where sync duration matters more than completeness.
 	TVMaxSeasons int `json:"tv_max_seasons"`
 
+	// UsenetTVSync lets the scheduled TV and anime syncs search Easynews and NZBGeek for the
+	// aired episodes missing from disk, as Find missing episodes does. The movie sync searches
+	// them whenever they are set up. Off by default: with every season in the window, six daily
+	// soaps alone listed about 44,000 missing episodes on 3 December 2026, each season a search
+	// every run and each episode found a filing. Read at the start of every run.
+	UsenetTVSync bool `json:"usenet_tv_sync"`
+
 	// --- Anime ---
 	// Anime series are filed into their own tree, anime/, beside movies/ and
 	// tv/, so a media server can carry them as a separate library with its own

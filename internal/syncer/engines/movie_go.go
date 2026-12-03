@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -22,8 +23,10 @@ import (
 	"tiramisu/internal/catalog/tmdb"
 	"tiramisu/internal/catalog/torrentio"
 	"tiramisu/internal/config"
+	"tiramisu/internal/easynews"
 	"tiramisu/internal/library"
 	"tiramisu/internal/metadb"
+	"tiramisu/internal/newznab"
 	"tiramisu/internal/prowlarr"
 )
 
@@ -399,9 +402,9 @@ func (e *MovieGoEngine) Run(ctx context.Context) error {
 		e.blacklist = bl
 	}
 
-	if !e.torrentIndexerOn() {
+	if !e.torrentIndexerOn() && !usenetOn() {
 		// Nothing could be searched: no title is looked at, so none is cached or reaped.
-		e.logger.Printf("[MovieSync] %v: discovery and the dead-title reaper skipped", errNoTorrentIndexer)
+		e.logger.Printf("[MovieSync] %v, and neither Easynews nor NZBGeek is set up: discovery and the dead-title reaper skipped", errNoTorrentIndexer)
 	} else if err := e.searchDiscovered(ctx); err != nil {
 		return err
 	}
@@ -657,9 +660,19 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 		}
 	}
 
+	// Usenet is searched only for a film the library lacks or holds as a dead stub: a release
+	// there counts as fully seeded, so it would outscore and replace working torrents.
+	usenet := usenetOn() && (existing.path == "" || e.deadTitles[imdbID])
+	if !e.torrentIndexerOn() && !usenet {
+		return false // nothing to search it on: no log line for every film already here
+	}
+
 	// Get streams
 	e.logger.Printf("[MovieSync] Processing: %s (%s)", title, imdbID)
 	candidates, search, err := e.getMovieStreams(ctx, imdbID, title, year)
+	if usenet {
+		candidates, search, err = e.withUsenet(ctx, imdbID, title, year, candidates, search, err)
+	}
 	if err != nil {
 		// A search that never completed says nothing about the title. Caching it would
 		// hide the film for a day over a transient indexer timeout.
@@ -688,6 +701,7 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 	// about us, not about the swarm, so the title must not be condemned for it.
 	addFailed := false
 	tried := make(map[string]bool, len(candidates))
+	usenetDown := false
 	// unresolved counts links that gave no hash, resolved the candidates that had one,
 	// whatever the gates then decided. As with the old up-front resolution, failed links
 	// make the search inconclusive only when no candidate had a hash: an indexer that
@@ -707,6 +721,14 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 				e.setCache(e.recheckCache, imdbID, CacheEntry{Title: title, Reason: "no_better_stream", TS: time.Now().Unix()})
 				return false
 			}
+		}
+
+		// Sonarr's grab loop (ProcessDownloadDecisions.cs, 03f822c782, lines 51-114 and
+		// 196-227): a release that is not available is passed for the next one, with no cap;
+		// once the download client is unavailable, no other release of that protocol is tried.
+		_, isUsenet := easynews.Active.Item(c.Hash)
+		if isUsenet && usenetDown {
+			continue
 		}
 
 		// Cheap hash gates first when the hash is known, so a skipped release costs no
@@ -732,6 +754,17 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 
 		magnet := releaseMagnetFrom(ctx, e.gostorm, hash, title, src, e.logger.Printf)
 		hash, confirmed, err := e.gostorm.AddTorrentConfirmed(ctx, magnet, title)
+		if isUsenet && err != nil && usenetRefused(err) {
+			// Taken down, encrypted, compressed, a pack: this release, not the search, failed.
+			e.logger.Printf("[MovieSync] %s: Usenet release %s refused: %v", title, c.Hash[:8], err)
+			e.setCache(e.noMKVCache, c.Hash, CacheEntry{Reason: "usenet_refused", TS: time.Now().Unix()})
+			continue
+		}
+		if isUsenet && err != nil {
+			// A resting indexer or the network: every other Usenet release would fail the same way.
+			e.logger.Printf("[MovieSync] %s: Usenet unavailable, no other Usenet release tried: %v", title, err)
+			usenetDown = true
+		}
 		if err != nil || hash == "" || !confirmed {
 			// The engine refused the release, or answered without acknowledging it:
 			// either way nothing was learned about the swarm.
@@ -836,6 +869,73 @@ type streamSearch struct {
 	Raw      int            // distinct releases the indexers returned, before the gates
 	RawBy    map[string]int // releases each source returned (before dedup); absent when it failed
 	Complete bool
+}
+
+// withUsenet adds the Easynews posts and sets and the indexer's releases of a film to a torrent
+// search's result. Complete stays the torrent search's: a Usenet search never condemns a title,
+// its coverage being partial. With nothing found, a Usenet search that failed makes the result
+// an error, as a failed torrent search does, so nothing is cached for a day on half an answer.
+func (e *MovieGoEngine) withUsenet(ctx context.Context, imdbID, title string, year int, cands []MovieStream, search streamSearch, torrentErr error) ([]MovieStream, streamSearch, error) {
+	var streams []prowlarr.Stream
+	rawBy := map[string]int{}
+	var failed []error
+	if easynews.Active.CanSearch() && title != "" {
+		s, answered, err := e.easynewsMovieStreams(ctx, title, year)
+		if err != nil {
+			e.logger.Printf("[MovieSync] %v", err)
+			failed = append(failed, err)
+		}
+		if answered {
+			rawBy["easynews"] = len(s)
+		}
+		streams = append(streams, s...)
+	}
+	if easynews.Active.CanSearchIndexer() {
+		s, err := e.indexerMovieStreams(ctx, imdbID, title, year)
+		if err != nil {
+			e.logger.Printf("[MovieSync] NZBGeek search failed for %s: %v", imdbID, err)
+			failed = append(failed, fmt.Errorf("NZBGeek: %w", err))
+		} else {
+			rawBy["nzbgeek"] = len(s)
+		}
+		streams = append(streams, s...)
+	}
+	if torrentErr != nil {
+		search = streamSearch{} // no torrent search completed
+	}
+	if search.RawBy == nil {
+		search.RawBy = map[string]int{}
+	}
+	for k, n := range rawBy {
+		search.RawBy[k] = n
+	}
+	search.Raw += len(streams)
+	search.HadRaw = search.HadRaw || len(streams) > 0
+	cands = append(cands, e.filterMovieStreams(streams)...)
+	sort.SliceStable(cands, func(i, j int) bool { // filterMovieStreams' order
+		if cands[i].QualityScore != cands[j].QualityScore {
+			return cands[i].QualityScore > cands[j].QualityScore
+		}
+		return cands[i].Is4K && !cands[j].Is4K
+	})
+	// No torrent indexer configured is no failure: Easynews and NZBGeek answering with nothing
+	// is then the whole answer, cached like an empty torrent search so the title rests a day.
+	if torrentErr != nil && !errors.Is(torrentErr, errNoTorrentIndexer) {
+		failed = append([]error{torrentErr}, failed...)
+	}
+	if len(cands) == 0 && len(failed) > 0 {
+		return nil, search, errors.Join(failed...)
+	}
+	return cands, search, nil
+}
+
+// usenetRefused reports a Usenet release that cannot be filed whatever the moment: gone,
+// encrypted, compressed or laid out as nothing playable. A resting indexer, a cancelled run or
+// a network failure is about the moment, and leaves the release to be tried again.
+func usenetRefused(err error) bool {
+	var ne net.Error
+	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) &&
+		!errors.Is(err, newznab.ErrDisabled) && !errors.As(err, &ne)
 }
 
 // errNoTorrentIndexer is the search error when Prowlarr is off and torrentio_url is empty.

@@ -769,6 +769,7 @@ func Run(version string) {
 				Language:        gc().Language,
 				QualityScoring:  gc().QualityScoringConfig,
 				MaxSeasons:      gc().TVMaxSeasons,
+				Usenet:          func() bool { return gc().UsenetTVSync },
 				DB:              stateDB,
 				AudioRegistry:   audioOwnershipRegistry(),
 				Release:         releaseTorrent,

@@ -4,6 +4,7 @@
 package easynews
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -21,7 +22,15 @@ import (
 	"time"
 )
 
-const membersURL = "https://members.easynews.com"
+// membersURL is a variable so tests can point the searches at a local server.
+var membersURL = "https://members.easynews.com"
+
+// SetMembersURLForTest points the searches and reads at another host and returns the previous one.
+func SetMembersURLForTest(u string) string {
+	old := membersURL
+	membersURL = u
+	return old
+}
 
 // Item is one posted video file and where to download it, or (Kind "set") a RAR set read
 // over NNTP: Hash is then its first volume's, Filename the release name until it is filed and
@@ -81,6 +90,9 @@ type Client struct {
 	user, pass string
 	hc         *http.Client
 	links      sync.Map // Item.Hash -> the download server's link the members URL redirected to
+
+	slotsOnce sync.Once
+	slots     chan struct{} // searches in flight, at most searchSlots
 }
 
 // ClientFromEnv reads EASYNEWS_USERNAME and EASYNEWS_PASSWORD; nil when either is unset.
@@ -100,6 +112,28 @@ var reSample = regexp.MustCompile(`(?i)(^|[.\-_ ])sample$`)
 
 // searchTimeout bounds one search; reads are bounded by their caller's context.
 const searchTimeout = 20 * time.Second
+
+// Easynews publishes no search limit. searchSlots is the cap other clients of its 2.0 search
+// hold an account to, searches in flight: AIOStreams (3bc4e87a77,
+// packages/core/src/builtins/easynews-search/api.ts:27-35), debrid-media-manager (7f501ffc02,
+// src/services/easynews.ts:16) and streamnzb (a8c6e326d4, pkg/indexer/easynews/client.go:45).
+// Past it Easynews answers with an empty body, which AIOStreams asks again once,
+// emptyRetryAfter later (api.ts:222-226).
+const (
+	searchSlots     = 2
+	emptyRetryAfter = 500 * time.Millisecond
+)
+
+// searchSlot waits for one of the account's search slots; release frees it.
+func (c *Client) searchSlot(ctx context.Context) (release func(), err error) {
+	c.slotsOnce.Do(func() { c.slots = make(chan struct{}, searchSlots) })
+	select {
+	case c.slots <- struct{}{}:
+		return func() { <-c.slots }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
 
 // Search returns the playable video posts matching query: .mkv and .mp4 only, nothing
 // passworded or flagged as a virus.
@@ -134,8 +168,32 @@ type searchPage struct {
 var solrSyntax = strings.NewReplacer(":", " ", `"`, " ", "(", " ", ")", " ", "[", " ", "]", " ", "{", " ", "}", " ",
 	"^", " ", "~", " ", "*", " ", "?", " ", `\`, " ", "!", " ", "+", " ", "&", " ", "|", " ", "/", " ")
 
-// solr runs one search page with the parameters every search shares, plus extra.
+// solr runs one search page with the parameters every search shares, plus extra, in one of
+// the account's search slots. An empty answer is asked again once.
 func (c *Client) solr(ctx context.Context, query string, extra url.Values) (*searchPage, error) {
+	release, err := c.searchSlot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	for attempt := 0; ; attempt++ {
+		body, err := c.solrOnce(ctx, query, extra)
+		if err != nil {
+			return nil, err
+		}
+		if len(bytes.TrimSpace(body)) > 0 || attempt == 1 {
+			return decodePage(bytes.NewReader(body))
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(emptyRetryAfter):
+		}
+	}
+}
+
+// solrOnce sends one search and returns its body.
+func (c *Client) solrOnce(ctx context.Context, query string, extra url.Values) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, searchTimeout)
 	defer cancel()
 	query = strings.Join(strings.Fields(solrSyntax.Replace(query)), " ")
@@ -159,7 +217,11 @@ func (c *Client) solr(ctx context.Context, query string, extra url.Values) (*sea
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("easynews search: %s", resp.Status)
 	}
-	return decodePage(resp.Body)
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("easynews search: %w", err)
+	}
+	return body, nil
 }
 
 func decodePage(r io.Reader) (*searchPage, error) {
