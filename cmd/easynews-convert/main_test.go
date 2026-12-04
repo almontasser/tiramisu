@@ -574,6 +574,9 @@ func TestUnauthorizedStops(t *testing.T) {
 
 // The --pace floor holds.
 func TestPaceFloor(t *testing.T) {
+	if _, err := parseFlags([]string{"--pace", "3s", "/x/STATE"}); err == nil {
+		t.Error("--pace 3s accepted")
+	}
 	if _, err := parseFlags([]string{"--search-pace", "1s", "/x/STATE"}); err == nil {
 		t.Error("--search-pace 1s accepted")
 	}
@@ -1128,5 +1131,63 @@ func TestGroupSearchInconclusiveAndEmptyNZB(t *testing.T) {
 	st := rep.Runs[0].Searches
 	if st.GroupSearches != 2 || st.GroupFailed != 1 || st.Fallbacks != 2 || st.GroupHits != 2 || st.Researched != 1 {
 		t.Errorf("search stats %+v", st)
+	}
+}
+
+// Every request of either kind waits on the shared pacer too.
+func TestSharedPaceSpacesBothKinds(t *testing.T) {
+	f := newFake(t)
+	posts := manyPosts(6, f)
+	state := writeState(t, posts)
+	o := testOptions(t, f, state)
+	o.searchPace, o.nzbPace, o.pace = 0, 0, 40*time.Millisecond
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	rep := loadTestReport(t, o.report)
+	all := rep.Runs[0].Pacing["all"]
+	if all.Requests != 12 || all.MinGap < 0.04 || rep.Totals[outConverted] != 6 {
+		t.Errorf("all %+v, totals %v", all, rep.Totals)
+	}
+	for i := 1; i < len(f.times); i++ {
+		if d := f.times[i].Sub(f.times[i-1]); d < 30*time.Millisecond { // paced 40 ms when sent
+			t.Errorf("requests %d and %d %s apart", i-1, i, d)
+		}
+	}
+}
+
+// 429s count over the run, not per request: an alternating 200/429 pattern waits longer each
+// time and stops the run past --max-429.
+func TestAlternating429sStopTheRun(t *testing.T) {
+	f := newFake(t)
+	posts := manyPosts(10, f)
+	state := writeState(t, posts)
+	for i := 0; i < 20; i++ {
+		f.answers = append(f.answers, http.StatusOK, http.StatusTooManyRequests)
+	}
+	o := testOptions(t, f, state)
+	o.searchPace, o.nzbPace, o.pace = 0, 0, 0
+	o.backoffs = []time.Duration{5 * time.Millisecond, 30 * time.Millisecond, 60 * time.Millisecond}
+	o.max429 = 3
+	var logs bytes.Buffer
+	o.logger = log.New(&logs, "", 0)
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	rep := loadTestReport(t, o.report)
+	r := rep.Runs[0]
+	if !strings.Contains(r.Stopped, "4 answers 429 this run") || r.Pacing["all"].Got429 != 4 {
+		t.Errorf("run %+v", r)
+	}
+	waits := regexp.MustCompile(`429, waiting (\S+) before`).FindAllStringSubmatch(logs.String(), -1)
+	var got []string
+	for _, w := range waits {
+		got = append(got, w[1])
+	}
+	if strings.Join(got, " ") != "5ms 30ms 60ms" {
+		t.Errorf("waits %v", got)
+	}
+	if err := checkStoreFiles(state, posts); err != nil {
+		t.Error(err)
 	}
 }

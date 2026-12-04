@@ -63,21 +63,35 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 
 // wait returns when the next request may go: every after the last one went.
 func (p *pacer) wait(ctx context.Context) error {
+	if err := p.acquire(ctx); err != nil {
+		return err
+	}
+	p.release(p.now())
+	return nil
+}
+
+// acquire waits until every after the last request; on success the caller holds the pacer
+// until release, which notes when the request went.
+func (p *pacer) acquire(ctx context.Context) error {
 	p.slot.Lock()
-	defer p.slot.Unlock()
 	p.mu.Lock()
 	every := p.every
 	p.mu.Unlock()
 	if !p.last.IsZero() {
 		if err := p.sleep(ctx, p.last.Add(every).Sub(p.now())); err != nil {
+			p.slot.Unlock()
 			return err
 		}
 	}
-	p.last = p.now()
-	p.mu.Lock()
-	p.sent = append(p.sent, p.last)
-	p.mu.Unlock()
 	return nil
+}
+
+func (p *pacer) release(sent time.Time) {
+	p.last = sent
+	p.mu.Lock()
+	p.sent = append(p.sent, sent)
+	p.mu.Unlock()
+	p.slot.Unlock()
 }
 
 // got429 counts a 429 answer to the last request.
@@ -152,12 +166,17 @@ type easynews struct {
 	hc         *http.Client
 	searchPace *pacer
 	nzbPace    *pacer
+	// shared spaces every request of either kind: Easynews limits them together.
+	shared *pacer
 	// safe is the one spacing known to draw no 429 (4 s, measured on searches on 2026-12-03):
 	// a 429 on either kind sets that kind's pacer back to it for the rest of the run.
 	safe     time.Duration
-	backoffs []time.Duration // the nth 429 in a row without Retry-After waits backoffs[n-1] (the last one past the end)
-	max429   int             // 429s in a row on one request that stop the run
+	backoffs []time.Duration // the run's nth 429 waits backoffs[n-1] (the last one past the end), or Retry-After when longer
+	max429   int             // 429s in a run that stop it
 	logf     func(format string, args ...any)
+
+	mu     sync.Mutex
+	run429 int // 429s this run, of either kind
 }
 
 // requestTimeout bounds one Easynews request: the sample's searches took up to 8.6 s and its
@@ -171,16 +190,24 @@ const requestTimeout = 60 * time.Second
 var sonarrBackoffs = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute,
 	time.Hour, 3 * time.Hour, 6 * time.Hour, 12 * time.Hour, 24 * time.Hour}
 
-// do sends one request built by build, on pace, and returns the body of a 200. A 429 waits
-// for Retry-After (or the escalating e.backoffs), sets pace back to e.safe for the rest of the
-// run and asks again, up to e.max429 times in a row; a timeout or a network error is asked
-// once more. 401 and 403 stop the run.
+// do sends one request built by build, on pace and on the shared pacer, and returns the body
+// of a 200. A 429 waits the escalating e.backoffs step of the run's 429 count (or Retry-After
+// when that is longer), sets pace back to e.safe for the rest of the run and asks again; the
+// run stops once it has drawn more than e.max429. A timeout or a network error is asked once
+// more. 401 and 403 stop the run.
 func (e *easynews) do(ctx context.Context, what string, pace *pacer, build func(ctx context.Context) (*http.Request, error)) ([]byte, error) {
-	n429, netErrs := 0, 0
+	netErrs := 0
 	for {
-		if err := pace.wait(ctx); err != nil {
+		if err := pace.acquire(ctx); err != nil {
 			return nil, err
 		}
+		if e.shared != nil {
+			if err := e.shared.wait(ctx); err != nil {
+				pace.slot.Unlock()
+				return nil, err
+			}
+		}
+		pace.release(pace.now())
 		body, status, retryAfter, err := e.once(ctx, build)
 		switch {
 		case err != nil && ctx.Err() != nil:
@@ -194,13 +221,17 @@ func (e *easynews) do(ctx context.Context, what string, pace *pacer, build func(
 			return body, nil
 		case status == http.StatusTooManyRequests:
 			pace.got429()
-			if n429++; n429 > e.max429 {
-				return nil, fmt.Errorf("easynews %s: %d answers 429 in a row: %w", what, n429, errAbort)
+			if e.shared != nil {
+				e.shared.got429()
 			}
-			wait := e.backoffs[min(n429, len(e.backoffs))-1]
-			if retryAfter > 0 {
-				wait = retryAfter
+			e.mu.Lock()
+			e.run429++
+			n429 := e.run429
+			e.mu.Unlock()
+			if n429 > e.max429 {
+				return nil, fmt.Errorf("easynews %s: %d answers 429 this run: %w", what, n429, errAbort)
 			}
+			wait := max(e.backoffs[min(n429, len(e.backoffs))-1], retryAfter)
 			e.logf("[easynews] %s: 429, waiting %s before asking again", what, wait)
 			if err := sleepCtx(ctx, wait); err != nil {
 				return nil, err

@@ -11,8 +11,9 @@
 // of its articles is on the servers, then file it with usenetstore (layout, usenet.json, and
 // last its removal from easynews.json). A post Easynews no longer lists, or whose NZB fails,
 // is searched for on Prowlarr's tagged Usenet indexers by name. Searches and dl-nzb each have
-// their own pacer (--search-pace, --nzb-pace); the NNTP work of a few posts (--workers) runs
-// while the next posts' Easynews requests go out.
+// their own pacer (--search-pace, --nzb-pace), and all of them share one more (--pace, 4 s):
+// Easynews limits them together. The NNTP work of a few posts (--workers) runs while the next
+// posts' Easynews requests go out.
 //
 // Run it against a copy of STATE, inside the VPN's network namespace:
 //
@@ -45,7 +46,9 @@ import (
 )
 
 // Easynews request spacing, measured on this account through jf-vpn on 2026-12-04 with real
-// conversion requests (posts of the STATE copy converted for good), one kind at a time:
+// conversion requests (posts of the STATE copy converted for good).
+//
+// One kind at a time, in short bursts, nothing was refused:
 //
 //   - search: 21 requests 2 s apart (20 show-season searches, 1 alone) in 40 s, no 429.
 //     Before that, on 2026-12-03, 64 unpaced searches got 429s and the same searches 4 s
@@ -54,10 +57,16 @@ import (
 //     at least, 0.58 s median), no 429; 20 with no spacing, one at a time, in 11.1 s (gaps
 //     0.25 s at least, 0.60 s median), no 429.
 //
-// A 429 on either kind sets that kind back to safePace, the one spacing known to work before
-// (4 s), for the rest of the run, after the back-off.
+// Together, at those spacings, Easynews refused them: the full run's first 429s came about
+// 60 s in, after 52 dl-nzb and 28 searches (about 80 requests a minute), and with each kind
+// then set back to 4 s (about 30 a minute together) about every second dl-nzb was still
+// refused, Retry-After 1 to 60 s. Easynews limits both kinds together, over a window longer
+// than a minute. So every request also waits on one shared pacer, sharedPace: one request
+// of either kind every 4 s, the spacing the trial of 2026-12-04 held for 40 requests with no
+// 429 (one pacer for both kinds). No faster sustained rate is known.
 const (
 	safePace          = 4 * time.Second
+	sharedPace        = 4 * time.Second
 	defaultSearchPace = 2 * time.Second
 	defaultNZBPace    = 0
 	minSearchPace     = 2 * time.Second
@@ -76,6 +85,7 @@ type options struct {
 	retryFailed  bool
 	searchPace   time.Duration
 	nzbPace      time.Duration
+	pace         time.Duration // every Easynews request, of either kind
 	safePace     time.Duration // the spacing a 429 sets a kind back to, and Prowlarr's
 	max429       int
 	backoffs     []time.Duration // sonarrBackoffs; tests shorten them
@@ -155,10 +165,11 @@ func parseFlags(args []string) (*options, error) {
 	o.safePace = safePace
 	fs.DurationVar(&o.searchPace, "search-pace", defaultSearchPace, "at most one Easynews search per this interval")
 	fs.DurationVar(&o.nzbPace, "nzb-pace", defaultNZBPace, "at most one Easynews dl-nzb per this interval")
-	// A 429 without Retry-After waits Sonarr's escalating back-off (sonarrBackoffs); the run
-	// stops only once the last step, 24 h, was answered 429 too.
+	fs.DurationVar(&o.pace, "pace", sharedPace, "at most one Easynews request of either kind per this interval; never lower it")
+	// The run's nth 429 waits Sonarr's escalating back-off (sonarrBackoffs), or Retry-After
+	// when that is longer; the run stops once the last step, 24 h, was answered 429 too.
 	o.backoffs = sonarrBackoffs
-	fs.IntVar(&o.max429, "max-429", len(sonarrBackoffs), "429 answers in a row to one request that stop the run")
+	fs.IntVar(&o.max429, "max-429", len(sonarrBackoffs), "429 answers in a run that stop it")
 	// The trial of 2026-12-04 spent about 3.5 s a post on NNTP with 4 connections a server; the
 	// measurement runs held 20 posts in 27 to 57 s with 6 workers on those connections.
 	fs.IntVar(&o.workers, "workers", 6, "posts laid out and checked over NNTP at once")
@@ -195,6 +206,9 @@ func parseFlags(args []string) (*options, error) {
 	}
 	if o.report == "" {
 		o.report = filepath.Join(filepath.Dir(filepath.Clean(o.state)), "easynews-convert-report.json")
+	}
+	if o.pace < sharedPace {
+		return nil, fmt.Errorf("--pace %s: Easynews refused both kinds together well under %s", o.pace, sharedPace)
 	}
 	if o.searchPace < minSearchPace {
 		return nil, fmt.Errorf("--search-pace %s: unpaced searches drew 429s, and nothing under %s was measured", o.searchPace, minSearchPace)
@@ -254,7 +268,7 @@ func runMain(ctx context.Context, o *options) error {
 	var en *easynews
 	finish := func(stopped string) error {
 		if en != nil {
-			r.Pacing = map[string]pacing{"search": en.searchPace.stats(), "dl-nzb": en.nzbPace.stats()}
+			r.Pacing = map[string]pacing{"search": en.searchPace.stats(), "dl-nzb": en.nzbPace.stats(), "all": en.shared.stats()}
 		}
 		r.Ended = time.Now().UTC()
 		r.Seconds = r.Ended.Sub(r.Started).Seconds()
@@ -304,7 +318,7 @@ func runMain(ctx context.Context, o *options) error {
 	}
 
 	en = &easynews{base: strings.TrimRight(o.easynewsURL, "/"), user: o.envUser, pass: o.envPass, hc: o.httpClient,
-		searchPace: newPacer("search", o.searchPace), nzbPace: newPacer("dl-nzb", o.nzbPace), safe: o.safePace,
+		searchPace: newPacer("search", o.searchPace), nzbPace: newPacer("dl-nzb", o.nzbPace), shared: newPacer("all", o.pace), safe: o.safePace,
 		backoffs: o.backoffs, max429: o.max429, logf: logf}
 	c := &converter{store: store, layout: o.layout, check: o.check, tries: o.checkTries, retryWait: o.checkWait,
 		maxGrabs: o.maxGrabs, dateBy: o.dateGroup, dryRun: o.dryRun, now: time.Now, logf: logf, en: en}
