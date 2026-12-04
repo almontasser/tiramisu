@@ -124,6 +124,9 @@ type TVGoEngine struct {
 	maxUpgrades func() int
 	// hp is the health job's pass in progress (health_entry.go); nil for the syncs.
 	hp *tvHealthPass
+	// personStarted: a search a person asked for (Find missing, replace_show_releases), whose
+	// changes do not spend the day's change budget (P13b section 6).
+	personStarted bool
 	// usenetRefused keeps the Usenet releases an add refused out for usenetRefusedTTL;
 	// usenetDown stops the show's Usenet tries once Usenet was unavailable (reset per show).
 	usenetRefused map[string]time.Time

@@ -54,7 +54,7 @@ func (e *TVGoEngine) rowLocked(key string) string {
 
 // claimChange decides what filing over key costs and reserves it: nothing for an absent
 // episode; one replacement of the day's budget for a dead one; one upgrade of the run's cap
-// and of the day's budget for a live one. A row the numbering rule locks is never replaced.
+// and of the day's budget for a live one. A search a person started reserves no budget. A row the numbering rule locks is never replaced.
 // false: leave the episode as it is (logged).
 func (e *TVGoEngine) claimChange(key string) (kind string, ok bool) {
 	if _, has := e.registry[key]; !has {
@@ -80,6 +80,9 @@ func (e *TVGoEngine) claimChange(key string) (kind string, ok bool) {
 	}
 	if e.hp != nil && e.hp.dryRun {
 		return "", true // a dry run reserves nothing: it changes nothing
+	}
+	if e.personStarted {
+		return "", true // a person's search: no budget (P13b section 6)
 	}
 	if !reserveChange(kind) {
 		if kind == metadb.BudgetUpgradeEpisodes {

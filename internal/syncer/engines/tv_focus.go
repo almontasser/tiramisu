@@ -140,8 +140,11 @@ func (e *TVGoEngine) focusRun(ctx context.Context, req FocusRequest) {
 	e.runFocus(ctx, req)
 }
 
-// runFocus searches one show; the caller holds runMu.
+// runFocus searches one show; the caller holds runMu. Every focus request is a person's (the
+// Library page, MCP): its changes spend none of the day's change budget.
 func (e *TVGoEngine) runFocus(ctx context.Context, req FocusRequest) {
+	e.personStarted = true
+	defer func() { e.personStarted = false }()
 	t0 := time.Now()
 	e.processedThisRun = make(map[string]bool)
 	e.stats = TVSyncStats{}

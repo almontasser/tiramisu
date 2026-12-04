@@ -265,3 +265,23 @@ func TestHealthBeginAndDrop(t *testing.T) {
 		t.Errorf("the stub is still there: %v", err)
 	}
 }
+
+// A replace a person starts (Find missing's replace mode, replace_show_releases) files as the
+// sync does but spends none of the day's change budget (P13b section 6).
+func TestPersonStartedReplaceSpendsNoBudget(t *testing.T) {
+	h, store, key, old, _ := healthTVFixture(t, []map[string]any{usenetItem("good", "Show.S01E01.1080p.WEB.h264-GOOD", 2)})
+	db := stateDB(t)
+	withBudget(t, &dbBudget{db: db, caps: metadb.BudgetCaps{Episodes: 5, UpgradeEpisodes: 5}})
+	e := h.e
+	e.runFocus(context.Background(), FocusRequest{Key: "Show (2020)", Name: "Show", Replace: true, Seasons: []int{1},
+		Entries: []metadb.EpisodeEntry{{EpisodeKey: key, FilePath: old, Hash: usenetID("inc"), ShowIMDB: "tt1"}}})
+	if got := strings.ToLower(e.registry[key].Hash); got != usenetID("good") {
+		t.Fatalf("not replaced: %s (tries %v)", got, store.tries)
+	}
+	if used, _ := db.ChangesUsed(budgetDay); len(used) != 0 && (used[metadb.BudgetEpisodes] != 0 || used[metadb.BudgetUpgradeEpisodes] != 0) {
+		t.Errorf("a person's replace spent the budget: %v", used)
+	}
+	if e.personStarted {
+		t.Error("the flag outlived the request")
+	}
+}
