@@ -554,39 +554,10 @@ func (e *TVGoEngine) recordDaily(tmdbID int, st *dailyState, gate usenetGate, se
 	}
 }
 
-// keepUsenetNamed drops the Usenet releases found by text that do not carry one of the show's
-// titles exactly, years aside (fork af3585a): a text search turns the torrent check's looser
-// rule into spin-offs, "All American Homecoming" passing as All American. A release an id
-// search ({TvdbId}) returned is the show's whatever its name says.
-func keepUsenetNamed(streams []TVStream, known []string) []TVStream {
-	out := streams[:0:0]
-	for _, s := range streams {
-		if s.Source == "usenet" && !s.ByID && !namesShowExactly(firstLine(s.Title), known) {
-			continue
-		}
-		out = append(out, s)
-	}
-	return out
-}
-
-// namesShowExactly reports whether a release's name is one of the show's titles, years aside.
-// The torrent check also takes a title extended with more words ("lucky 2026 extended").
-func namesShowExactly(name string, known []string) bool {
-	if m := reTVAirDate.FindStringSubmatchIndex(name); m != nil {
-		name = name[:m[2]] // a daily show's name ends where its air date starts
-	}
-	prefix := showPrefixFromFilename(name)
-	if prefix == "" {
-		return false
-	}
-	for _, k := range known {
-		n := normalizeShowTitle(reShowYear.ReplaceAllString(k, " "))
-		if n != "" && (prefix == n || squashSpaces(prefix) == squashSpaces(n)) {
-			return true
-		}
-	}
-	return false
-}
+// namesShowExactly reports whether a release's name is one of the show's titles, years aside
+// (fork af3585a, widened to every release: showTitleEnd). The torrent contents check
+// (filesMatchShow) also takes a title extended with more words ("lucky 2026 extended").
+func namesShowExactly(name string, known []string) bool { return showTitleEnd(name, known) >= 0 }
 
 // usenetAddFailed is Sonarr's grab loop for a Usenet release the add could not file
 // (ProcessDownloadDecisions.cs, 03f822c782, lines 51-114 and 196-227; fork 3e13757): Usenet

@@ -498,7 +498,7 @@ func (h *HealthTV) ScoreRow(path string) RowScore {
 	rs.Readable = ok
 	for _, name := range names {
 		if resolutionStated(name) {
-			rs.Score, _ = e.tvQuality(name)
+			rs.Score = e.storedNameScore(name)
 			rs.Resolved = true
 			break
 		}
@@ -506,12 +506,21 @@ func (h *HealthTV) ScoreRow(path string) RowScore {
 	return rs
 }
 
+// storedNameScore is the quality of a filed release from its name: 0 for a CAM, telesync,
+// screener or workprint, read after the show's name as the sync reads it (gap G9).
+func (e *TVGoEngine) storedNameScore(name string) int {
+	if reMGarbage.MatchString(showTail(name)) {
+		return 0
+	}
+	score, _ := e.tvQuality(name)
+	return score
+}
+
 // ScoreAt scores a row whose names state no resolution as a release of res ("1080p", "480p"),
 // read from elsewhere (Jellyfin's video height); the names give the rest.
 func (h *HealthTV) ScoreAt(path, res string) int {
 	names, _ := h.e.stubNames(path)
-	score, _ := h.e.tvQuality(strings.Join(append(names, res), " "))
-	return score
+	return h.e.storedNameScore(strings.Join(append(names, res), " "))
 }
 
 // UpgradeBar is the highest stored score an upgrade can still beat: the best quality the TV

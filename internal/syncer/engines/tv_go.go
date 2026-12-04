@@ -1051,7 +1051,6 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 	e.logger.Printf("  getStreams: %v (%d streams)", time.Since(t1).Round(time.Millisecond), len(streams))
 	e.recordDaily(show.ID, daily, gate, searched)
 	knownTitles := e.showKnownTitles(ctx, show.ID, details)
-	streams = keepUsenetNamed(streams, knownTitles)
 	if len(streams) == 0 {
 		return searched
 	}
@@ -1255,6 +1254,9 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdb
 
 	var allStreams []prowlarr.Stream
 	seenHashes := make(map[string]bool)
+	// Only the show's releases count, as candidates and as evidence of what the indexers hold
+	// (coverage, RawSeen): showRef.owns.
+	ref := showRef{tvdb: tvdbID, imdb: imdbNumber(imdbID), tmdb: tmdbID, titles: e.showKnownTitles(ctx, tmdbID, details)}
 
 	// Build TMDB episode cap per season — used to reject streams beyond the canonical count
 	tmdbSeasonEps := make(map[int]int)
@@ -1312,6 +1314,7 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdb
 				allStreams = append(allStreams, s)
 			}
 		}
+		allStreams = e.keepShowReleases(allStreams, ref, showName)
 		e.logger.Printf("    Prowlarr: %d streams in %v", len(allStreams), time.Since(tp).Round(time.Millisecond))
 	}
 
@@ -1428,21 +1431,22 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdb
 					continue
 				}
 				epsFetched++
-				if len(tioStreams) > 0 {
+				var mine []prowlarr.Stream
+				for _, ts := range tioStreams {
+					mine = append(mine, prowlarr.Stream{Name: ts.Name, Title: ts.Title, InfoHash: ts.InfoHash})
+				}
+				mine = e.keepShowReleases(mine, ref, showName)
+				if len(mine) > 0 {
 					// Same meaning as the Prowlarr side: releases came back for this
 					// season, whatever the gates will make of them.
 					rawSeen[season] = true
 				}
-				for _, s := range tioStreams {
+				for _, s := range mine {
 					// Prowlarr's hashes are stored lowercase; normalize so the merge dedups.
 					h := strings.ToLower(s.InfoHash)
 					if h != "" && !seenHashes[h] {
 						seenHashes[h] = true
-						allStreams = append(allStreams, prowlarr.Stream{
-							Name:     s.Name,
-							Title:    s.Title,
-							InfoHash: s.InfoHash,
-						})
+						allStreams = append(allStreams, s)
 					}
 				}
 				e.limiter.Wait(ctx)
@@ -1562,8 +1566,10 @@ func (e *TVGoEngine) classifyStream(s prowlarr.Stream) *TVStream {
 	}
 
 	// CAM, telesync, screener and workprint, as the movie filter (gap G9): Torrentio's
-	// qualityfilter kept them out before.
-	if reMGarbage.MatchString(fullText) {
+	// qualityfilter kept them out before. They, and an excluded language, are read after the
+	// show's name (showTail), as the film filter reads them after the title.
+	tagText := releaseText(s, showTail)
+	if reMGarbage.MatchString(tagText) {
 		return nil
 	}
 
@@ -1591,7 +1597,7 @@ func (e *TVGoEngine) classifyStream(s prowlarr.Stream) *TVStream {
 		return nil
 	}
 
-	if e.reExclLang.MatchString(title) {
+	if e.reExclLang.MatchString(tagText) {
 		return nil
 	}
 
@@ -2468,15 +2474,24 @@ func (e *TVGoEngine) showKnownTitles(ctx context.Context, tmdbID int, details *t
 	if details != nil {
 		titles = append(titles, details.Name, details.OriginalName)
 	}
+	if e.tmdb == nil {
+		return titles
+	}
+	// Every release is matched against these titles (showRef.owns): a list without the
+	// alternative titles is not kept, so the next search asks TMDB again.
+	keep := true
 	if alts, err := e.tmdb.TVAlternativeTitles(ctx, tmdbID); err == nil {
 		titles = append(titles, alts...)
 	} else {
+		keep = false
 		e.logger.Printf("    [ShowMatch] alternative titles unavailable for tmdb=%d: %v", tmdbID, err)
 	}
 	// alternative_titles is incomplete — it carries no Italian entry for Lioness, whose
 	// releases are all named "Operazione Speciale Lioness". The localized show name does.
 	titles = append(titles, e.tmdb.TVLocalizedNames(ctx, tmdbID, e.tmdbLangs)...)
-	e.knownTitles[tmdbID] = titles
+	if keep {
+		e.knownTitles[tmdbID] = titles
+	}
 	return titles
 }
 

@@ -965,13 +965,16 @@ func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title strin
 	var streams []prowlarr.Stream
 	prowlarrOK, torrentioOK, prowlarrStrict := false, false, false
 	rawBy := map[string]int{}
+	// Only the film's releases count, as candidates and as evidence of what the indexers hold
+	// (HadRaw): filmRef.owns, in classifyFilmStream.
+	ref := e.filmRef(ctx, imdbID, title, year)
 
 	if e.prowlarr != nil {
 		// Releases listed without a hash keep it empty: only the one the loop picks is
 		// resolved, and its hash gates (blacklist, caches, disk) run then. The gate
 		// keeps HadRaw meaning what it did when every hash was resolved up front.
 		keep := func(s prowlarr.Stream) bool {
-			ms, _ := e.classifyMovieStream(s)
+			ms, _ := e.classifyFilmStream(s, ref)
 			return ms != nil
 		}
 		ps, status, err := e.prowlarr.FetchQuery(ctx, prowlarr.Query{Type: "movie", IMDb: imdbID, Title: title, Year: year,
@@ -988,7 +991,7 @@ func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title strin
 			}
 			prowlarrOK = complete
 			rawBy["prowlarr"] = len(ps)
-			streams = append(streams, leadingTitle(ps, title, year)...)
+			streams = append(streams, ps...)
 		}
 	} else {
 		prowlarrOK = true // not configured: nothing to fail
@@ -1002,12 +1005,15 @@ func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title strin
 		torrentioOK = true
 		rawBy["torrentio"] = len(tioStreams)
 		for _, s := range tioStreams {
-			streams = append(streams, prowlarr.Stream{
+			st := prowlarr.Stream{
 				Name:     s.Name,
 				Title:    s.Title,
 				InfoHash: s.InfoHash,
 				SizeGB:   float64(s.Size) / (1024 * 1024 * 1024),
-			})
+			}
+			if mine, _ := ref.owns(st); mine {
+				streams = append(streams, st)
+			}
 		}
 	}
 
@@ -1023,7 +1029,7 @@ func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title strin
 			torrents++
 		}
 	}
-	return e.filterMovieStreams(streams), streamSearch{
+	return e.filterMovieStreams(streams, ref), streamSearch{
 		HadRaw:   torrents > 0,
 		Raw:      len(streams),
 		RawBy:    rawBy,
@@ -1072,12 +1078,12 @@ func dedupStreamsByHash(in []prowlarr.Stream) []prowlarr.Stream {
 	return out
 }
 
-func (e *MovieGoEngine) filterMovieStreams(streams []prowlarr.Stream) []MovieStream {
+func (e *MovieGoEngine) filterMovieStreams(streams []prowlarr.Stream, ref *filmRef) []MovieStream {
 	rejectCounts := map[string]int{}
 	var passed []MovieStream
 	n4K := 0
 	for _, s := range streams {
-		c, reason := e.classifyMovieStream(s)
+		c, reason := e.classifyFilmStream(s, ref)
 		if c == nil {
 			rejectCounts[reason]++
 			continue
@@ -1103,22 +1109,6 @@ func (e *MovieGoEngine) filterMovieStreams(streams []prowlarr.Stream) []MovieStr
 	return passed
 }
 
-// leadingTitle drops the Usenet releases found by text whose name is not the film's title then
-// its year (library.MovieLeads, Radarr's rule). They are filed unseen, and a looser match
-// (every title word anywhere) took a Wacken concert, "perform behemoths", for the film Behemoth
-// on 3 December 2026 (fork 2e21489). A release an id search returned is the film's whatever its
-// name says.
-func leadingTitle(streams []prowlarr.Stream, title string, year int) []prowlarr.Stream {
-	out := streams[:0:0]
-	for _, st := range streams {
-		if st.IsUsenet() && !st.ByID && !library.MovieLeads(firstLine(st.Title), title, year) {
-			continue
-		}
-		out = append(out, st)
-	}
-	return out
-}
-
 // incumbentScore is the quality the film's current release is compared at: its own release
 // name scored as a candidate is, with no seeders, when it is known (every stub that is not
 // 2160p is named _1080p, whatever the release was), else the stub name's. A CAM, telesync or
@@ -1132,21 +1122,40 @@ func (e *MovieGoEngine) incumbentScore(f movieFile) int {
 		return f.score
 	}
 	// A CAM, telesync or screener, and an SD release (480p, 576p, DVDRip, SDTV), score 0: any
-	// 1080p release upgrades them (release-selection.md, upgrades from the release name).
-	if reMGarbage.MatchString(name) || (reSDRes.MatchString(name) && !resolutionStatedHD(name)) {
+	// 1080p release upgrades them (release-selection.md, upgrades from the release name). The
+	// source is read after the title and year, so the film Cam is no CAM.
+	title, year := titleFromStubName(filepath.Base(f.path))
+	if reMGarbage.MatchString(library.FilmTail(name, []string{title}, year)) || (reSDRes.MatchString(name) && !resolutionStatedHD(name)) {
 		return 0
 	}
 	return e.movieQuality(name, 0, is4KName(name))
 }
 
+// classifyMovieStream is classifyFilmStream for no film in particular: the name is not checked,
+// and its tags are read from its first year on.
 func (e *MovieGoEngine) classifyMovieStream(s prowlarr.Stream) (*MovieStream, string) {
+	return e.classifyFilmStream(s, nil)
+}
+
+// classifyFilmStream gates and scores a release for the film ref (nil: no film). A release of
+// another film is refused first (filmRef.owns). CAM and the other low-quality sources, and an
+// excluded language, are read after the title and year (filmRef.tail): Radarr reads the
+// languages of a name with the title replaced (Parser.cs, ParseMovieTitle: simpleReleaseTitle,
+// "A Movie"), and the film Cam is no CAM.
+func (e *MovieGoEngine) classifyFilmStream(s prowlarr.Stream, ref *filmRef) (*MovieStream, string) {
 	title := s.Title
 	fullText := title + " " + s.Name
+	if ref != nil {
+		if mine, _ := ref.owns(s); !mine {
+			return nil, "wrong_title"
+		}
+	}
+	tagText := releaseText(s, ref.tail)
 
-	if reMGarbage.MatchString(fullText) {
+	if reMGarbage.MatchString(tagText) {
 		return nil, "garbage"
 	}
-	if e.reExclLang.MatchString(title) {
+	if e.reExclLang.MatchString(tagText) {
 		return nil, "excl_lang"
 	}
 	if e.isBlacklisted(title) {

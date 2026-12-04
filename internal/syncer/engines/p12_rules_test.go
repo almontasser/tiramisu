@@ -236,21 +236,40 @@ func TestIncumbentScoredFromItsReleaseName(t *testing.T) {
 	}
 }
 
-// Fork 2e21489: a Usenet film found by text must be the title then the year; one an id search
-// returned stands whatever its name.
-func TestUsenetFilmsFoundByTextMustLeadWithTheTitle(t *testing.T) {
+// Fork 2e21489, widened to every release: a film is the title then the year, or carries the
+// film's id. An id search returning it proves nothing (anime indexers ignore the id).
+func TestFilmsMustLeadWithTheTitleOrCarryItsID(t *testing.T) {
+	ref := &filmRef{imdb: 1234567, tmdb: 99, year: 2026, titles: []string{"Behemoth"}}
 	concert := usenetStream("misthytmin_x_nergal_(perform_behemoths_sventevith)-live_at_wacken_open_air_(2026)-ddc-1080p-h264-2026-srp", 6, false)
 	film := usenetStream("Behemoth.2026.1080p.WEB-DL.DDP5.1.H.264-GRP", 6, false)
-	translated := usenetStream("Bestia.2026.1080p.WEB-DL.H.264-GRP", 6, true)
+	translatedByIDSearch := usenetStream("Bestia.2026.1080p.WEB-DL.H.264-GRP", 6, true)
+	translatedWithID := usenetStream("Bestia.2026.1080p.WEB-DL.H.264-GRP", 6, false)
+	translatedWithID.ImdbID = 1234567
+	otherWithID := usenetStream("Behemoth.2026.1080p.WEB-DL.H.264-GRP", 6, false)
+	otherWithID.ImdbID = 7654321
+	byTMDB := torrentStream("Bestia.2026.1080p.WEB-DL.H.264-GRP", "1080p", 50, 6)
+	byTMDB.TmdbID = 99
 	torrent := torrentStream("Bestia.2026.1080p.WEB-DL.H.264-GRP", "1080p", 50, 6)
-	got := leadingTitle([]prowlarr.Stream{concert, film, translated, torrent}, "Behemoth", 2026)
-	if len(got) != 3 || got[0].Title != film.Title || got[1].Title != translated.Title || got[2].Title != torrent.Title {
-		t.Errorf("kept %v", got)
+	for _, tc := range []struct {
+		s    prowlarr.Stream
+		want bool
+	}{
+		{concert, false}, {film, true}, {translatedByIDSearch, false}, {translatedWithID, true},
+		{otherWithID, false}, {byTMDB, true}, {torrent, false},
+	} {
+		if got, by := ref.owns(tc.s); got != tc.want {
+			t.Errorf("%s (by %s): %v, want %v", firstLine(tc.s.Title), by, got, tc.want)
+		}
+	}
+	ref.titles = append(ref.titles, "Bestia")
+	if ok, _ := ref.owns(torrent); !ok {
+		t.Error("a title TMDB lists is not the film's")
 	}
 }
 
-// Fork af3585a: a Usenet episode found by text must carry one of the show's titles exactly,
-// years aside; TMDB's alternative titles count ("Pocket Monsters 2023" for Pokémon Horizons).
+// Fork af3585a, widened to every release: an episode carries one of the show's titles exactly,
+// years aside, or the show's id; TMDB's alternative titles count ("Pocket Monsters 2023" for
+// Pokémon Horizons).
 func TestUsenetEpisodesFoundByTextNameTheShowExactly(t *testing.T) {
 	known := []string{"All American", "Shetland (2013)"}
 	for name, want := range map[string]bool{
@@ -268,15 +287,26 @@ func TestUsenetEpisodesFoundByTextNameTheShowExactly(t *testing.T) {
 	if !namesShowExactly("WWE.NXT.2026.11.17.1080p.WEB.h264-HEEL", []string{"WWE NXT"}) {
 		t.Error("a dated release of WWE NXT does not name it")
 	}
-	pokemon := []string{"Pokémon Horizons: The Series", "ポケットモンスター", "Pocket Monsters (2023)"}
-	streams := []TVStream{
-		{Title: "Pocket.Monsters.2023.S01E45.1080p.WEB.h264-GRP", Source: "usenet"},
-		{Title: "Pokemon.S01E45.1080p.WEB.h264-GRP", Source: "usenet"},
-		{Title: "Pokemon.S01E45.1080p.WEB.h264-GRP", Source: "usenet", ByID: true},
-		{Title: "Pokemon.S01E45.1080p.WEB.h264-GRP", Source: "torrent"},
-	}
-	if got := keepUsenetNamed(streams, pokemon); len(got) != 3 || got[0].Title != streams[0].Title || got[1].ByID != true {
-		t.Errorf("kept %+v", got)
+	pokemon := showRef{tvdb: 424242, titles: []string{"Pokémon Horizons: The Series", "ポケットモンスター", "Pocket Monsters (2023)"}}
+	byIDSearch := usenetStream("Pokemon.S01E45.1080p.WEB.h264-GRP", 1, true)
+	tagged := usenetStream("Pokemon.S01E45.1080p.WEB.h264-GRP", 1, false)
+	tagged.TvdbID = 424242
+	otherTagged := usenetStream("Pocket.Monsters.2023.S01E45.1080p.WEB.h264-GRP", 1, false)
+	otherTagged.TvdbID = 1
+	for _, tc := range []struct {
+		s    prowlarr.Stream
+		want bool
+	}{
+		{usenetStream("Pocket.Monsters.2023.S01E45.1080p.WEB.h264-GRP", 1, false), true},
+		{usenetStream("Pokemon.S01E45.1080p.WEB.h264-GRP", 1, false), false},
+		{byIDSearch, false},
+		{tagged, true},
+		{otherTagged, false},
+		{torrentStream("Pokemon.S01E45.1080p.WEB.h264-GRP", "1080p", 50, 1), false},
+	} {
+		if got, by := pokemon.owns(tc.s); got != tc.want {
+			t.Errorf("%s (by %s): %v, want %v", firstLine(tc.s.Title), by, got, tc.want)
+		}
 	}
 }
 

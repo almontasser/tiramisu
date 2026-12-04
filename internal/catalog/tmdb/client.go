@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -944,4 +945,63 @@ func (c *Client) Recommendations(ctx context.Context, kind string, id int) ([]Pe
 		out.Results[i].MediaType = kind
 	}
 	return out.Results, nil
+}
+
+// MovieTitles returns every title a film goes by on TMDB: its title, its original title, its
+// alternative titles and its translated titles. Radarr compares a release found by text with
+// the same list (ParsingService.TryGetMovieBySearchCriteria: CleanTitle, CleanOriginalTitle,
+// AlternativeTitles, Translations). Blanks and duplicates are dropped.
+func (c *Client) MovieTitles(ctx context.Context, tmdbID int) ([]string, error) {
+	if err := c.limiter.Wait(ctx); err != nil {
+		return nil, err
+	}
+	urlStr := fmt.Sprintf("%s/movie/%d?api_key=%s&append_to_response=alternative_titles,translations", baseURL, tmdbID, c.apiKey)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := catalog.Do(ctx, c.http, req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("TMDB answered %d", resp.StatusCode)
+	}
+	var body struct {
+		Title             string `json:"title"`
+		OriginalTitle     string `json:"original_title"`
+		AlternativeTitles struct {
+			Titles []struct {
+				Title string `json:"title"`
+			} `json:"titles"`
+		} `json:"alternative_titles"`
+		Translations struct {
+			Translations []struct {
+				Data struct {
+					Title string `json:"title"`
+				} `json:"data"`
+			} `json:"translations"`
+		} `json:"translations"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&body); err != nil {
+		return nil, err
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(t string) {
+		if t = strings.TrimSpace(t); t != "" && !seen[t] {
+			seen[t] = true
+			out = append(out, t)
+		}
+	}
+	add(body.Title)
+	add(body.OriginalTitle)
+	for _, t := range body.AlternativeTitles.Titles {
+		add(t.Title)
+	}
+	for _, t := range body.Translations.Translations {
+		add(t.Data.Title)
+	}
+	return out, nil
 }

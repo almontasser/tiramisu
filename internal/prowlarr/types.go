@@ -56,9 +56,10 @@ type ProwlarrResult struct {
 	Grabs       flexInt   `json:"grabs"`
 	TvdbID      flexInt   `json:"tvdbId"`
 	ImdbID      flexInt   `json:"imdbId"` // Prowlarr sends the number without "tt"
+	TmdbID      flexInt   `json:"tmdbId"`
 	PublishDate time.Time `json:"publishDate"`
 	// FoundByID is set by the search: a structured id request ({ImdbId}, {TvdbId}) returned
-	// it. A release found by text is matched on its name alone.
+	// it. It does not tie the release to the title: the ids it carries, or its name, do.
 	FoundByID bool `json:"-"`
 	Quality   struct {
 		Quality struct {
@@ -110,8 +111,12 @@ type Stream struct {
 	PublishDate time.Time `json:"publish_date,omitzero"`
 	SizeBytes   int64     `json:"size_bytes,omitempty"`
 	TvdbID      int       `json:"tvdb_id,omitempty"` // the show the indexer says the release is of
-	// ByID: an id search returned it (Query IMDb/TVDB). One found by text only must be checked
-	// by name, since nothing else ties it to the title.
+	// ImdbID (the number, without "tt") and TmdbID are the title the indexer says the release
+	// is of; 0 when it says nothing. An id the release carries decides whose it is.
+	ImdbID int `json:"imdb_id,omitempty"`
+	TmdbID int `json:"tmdb_id,omitempty"`
+	// ByID: an id search returned it (Query IMDb/TVDB). It says nothing of whose the release is:
+	// an indexer that ignores the id answers with its newest uploads. The ids above decide.
 	ByID bool `json:"by_id,omitempty"`
 
 	nzbURL string // a Usenet release's download link through Prowlarr; never logged

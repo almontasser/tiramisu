@@ -205,6 +205,9 @@ func NewMovieSearcher(cfg SearchConfig) *MovieSearcher {
 		exclLanguages: ExcludedLanguageSet(cfg.Language.ExcludedFlags),
 		weights:       cfg.MovieWeights,
 	}
+	if cfg.TMDBAPIKey != "" {
+		e.tmdb = tmdb.NewClient(cfg.TMDBAPIKey) // the film's other titles (filmRef)
+	}
 	e.extraTags = cfg.ExtraTags
 	e.blacklistStore = cfg.Blacklist
 	e.blacklist = loadBlacklist(e.blacklistStore, e.logger)
@@ -284,7 +287,6 @@ func (s *ShowSearcher) Search(ctx context.Context, imdb string, tmdbID int, seas
 	// any day: the syncs' gating and no-backfill rule are theirs alone.
 	s.engine.usenetDatedAfter = time.Unix(0, 0)
 	streams, searched := s.engine.getStreams(ctx, imdb, tvdb, tmdbID, name, details, usenetGate{}, seasons...)
-	streams = keepUsenetNamed(streams, known)
 	sort.SliceStable(streams, func(i, j int) bool { return streams[i].Priority > streams[j].Priority })
 
 	out := SearchResult{

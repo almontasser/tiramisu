@@ -255,6 +255,8 @@ func (e *TVGoEngine) feedFileShow(ctx context.Context, show tmdb.TVShow, streams
 			kept = append(kept, s)
 		}
 	}
+	known := e.showKnownTitles(ctx, show.ID, details)
+	kept = e.keepShowReleases(kept, showRef{tvdb: ids.TVDB, imdb: imdbNumber(ids.IMDb), tmdb: show.ID, titles: known}, name)
 	airedEps := map[int]int{}
 	for _, sd := range details.Seasons {
 		if sd.SeasonNumber > 0 && sd.EpisodeCount > 0 {
@@ -277,8 +279,6 @@ func (e *TVGoEngine) feedFileShow(ctx context.Context, show tmdb.TVShow, streams
 	nb := tvNumbering{details: details, showKey: library.ShowKey(name, show.FirstAirDate),
 		numbering: func(season int) *seasonNumbers { return e.seasonNumbering(ctx, show.ID, season) }}
 	cands := e.classifyAndFilter(kept, 1, numSeasons, airedEps, nb)
-	known := e.showKnownTitles(ctx, show.ID, details)
-	cands = keepUsenetNamed(cands, known)
 	sort.SliceStable(cands, func(i, j int) bool { return cands[i].Priority > cands[j].Priority })
 
 	e.lockedSeasons, e.absoluteOnly = map[int]bool{}, map[int]int{}

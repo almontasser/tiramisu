@@ -559,6 +559,8 @@ func (c *Client) toStream(res ProwlarrResult) Stream {
 		PublishDate:   res.PublishDate,
 		SizeBytes:     res.Size,
 		TvdbID:        int(res.TvdbID),
+		ImdbID:        int(res.ImdbID),
+		TmdbID:        int(res.TmdbID),
 		ByID:          res.FoundByID,
 	}
 	seeders, leechers := res.Seeders, res.Leechers

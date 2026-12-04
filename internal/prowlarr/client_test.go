@@ -653,3 +653,16 @@ func TestFetchNZBAndNoSecretsLogged(t *testing.T) {
 		t.Errorf("a key reached the log: %s", s)
 	}
 }
+
+// The ids a result carries reach the stream: they decide whose release it is (engines
+// filmRef.owns, showRef.owns). An absent id is 0.
+func TestStreamCarriesTheReleaseIDs(t *testing.T) {
+	var r ProwlarrResult
+	if err := json.Unmarshal([]byte(`{"title":"Film.2026.1080p","imdbId":1234567,"tmdbId":"99","tvdbId":null,"protocol":"torrent"}`), &r); err != nil {
+		t.Fatal(err)
+	}
+	s := (&Client{}).toStream(r)
+	if s.ImdbID != 1234567 || s.TmdbID != 99 || s.TvdbID != 0 {
+		t.Errorf("ids %d %d %d", s.ImdbID, s.TmdbID, s.TvdbID)
+	}
+}
