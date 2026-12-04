@@ -44,12 +44,22 @@ import (
 	"tiramisu/internal/usenetstore"
 )
 
-// Easynews request spacing. Only 4 s was known to work before this tool's own measurement
-// (64 unpaced searches got HTTP 429 on 2026-12-03, the same searches 4 s apart none).
+// Easynews request spacing, measured on this account through jf-vpn on 2026-12-04 with real
+// conversion requests (posts of the STATE copy converted for good), one kind at a time:
+//
+//   - search: 21 requests 2 s apart (20 show-season searches, 1 alone) in 40 s, no 429.
+//     Before that, on 2026-12-03, 64 unpaced searches got 429s and the same searches 4 s
+//     apart none. Nothing between 0 and 2 s was tried, so 2 s is also the floor.
+//   - dl-nzb: 20 requests 1 s apart in 19.2 s, no 429; 20 at 0.5 s in 11.1 s (gaps 0.50 s
+//     at least, 0.58 s median), no 429; 20 with no spacing, one at a time, in 11.1 s (gaps
+//     0.25 s at least, 0.60 s median), no 429.
+//
+// A 429 on either kind sets that kind back to safePace, the one spacing known to work before
+// (4 s), for the rest of the run, after the back-off.
 const (
 	safePace          = 4 * time.Second
-	defaultSearchPace = 4 * time.Second
-	defaultNZBPace    = 4 * time.Second
+	defaultSearchPace = 2 * time.Second
+	defaultNZBPace    = 0
 	minSearchPace     = 2 * time.Second
 )
 
@@ -149,8 +159,11 @@ func parseFlags(args []string) (*options, error) {
 	// stops only once the last step, 24 h, was answered 429 too.
 	o.backoffs = sonarrBackoffs
 	fs.IntVar(&o.max429, "max-429", len(sonarrBackoffs), "429 answers in a row to one request that stop the run")
-	// The trial of 2026-12-04 spent about 3.5 s a post on NNTP with 4 connections a server.
-	fs.IntVar(&o.workers, "workers", 4, "posts laid out and checked over NNTP at once")
+	// The trial of 2026-12-04 spent about 3.5 s a post on NNTP with 4 connections a server; the
+	// measurement runs held 20 posts in 27 to 57 s with 6 workers on those connections.
+	fs.IntVar(&o.workers, "workers", 6, "posts laid out and checked over NNTP at once")
+	// By year, 6 of 20 searches of 2026-12-04 filled their 250-row page and one missed a post;
+	// by month the largest page held 41 rows.
 	fs.StringVar(&o.dateGroup, "date-group", dateByMonth, "date-named shows share one search per year of air dates (year) or per month (month)")
 	fs.StringVar(&o.easynewsURL, "easynews-url", "https://members.easynews.com", "Easynews members API")
 	fs.StringVar(&o.ipURL, "ip-url", "https://api.ipify.org", "service that answers the public IP")
