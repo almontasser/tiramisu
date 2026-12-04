@@ -171,12 +171,17 @@ type easynews struct {
 	// safe is the one spacing known to draw no 429 (4 s, measured on searches on 2026-12-03):
 	// a 429 on either kind sets that kind's pacer back to it for the rest of the run.
 	safe     time.Duration
-	backoffs []time.Duration // the run's nth 429 waits backoffs[n-1] (the last one past the end), or Retry-After when longer
-	max429   int             // 429s in a run that stop it
+	backoffs []time.Duration // at escalation level n a 429 waits backoffs[n-1] (the last one past the end), or Retry-After when longer
+	max429   int             // the escalation level that stops the run
 	logf     func(format string, args ...any)
 
-	mu     sync.Mutex
-	run429 int // 429s this run, of either kind
+	mu sync.Mutex
+	// run429 is the escalation level, kept as Sonarr keeps an indexer's: a 429 of either kind
+	// raises it by one and every answered request lowers it by one, down to 0
+	// (ProviderStatusServiceBase RecordFailure and RecordSuccess, Sonarr/Sonarr develop).
+	// Counting the run's 429s without the decrease made a 429 an hour after the last wait 15
+	// and then 30 minutes.
+	run429 int
 }
 
 // requestTimeout bounds one Easynews request: the sample's searches took up to 8.6 s and its
@@ -191,9 +196,9 @@ var sonarrBackoffs = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Min
 	time.Hour, 3 * time.Hour, 6 * time.Hour, 12 * time.Hour, 24 * time.Hour}
 
 // do sends one request built by build, on pace and on the shared pacer, and returns the body
-// of a 200. A 429 waits the escalating e.backoffs step of the run's 429 count (or Retry-After
-// when that is longer), sets pace back to e.safe for the rest of the run and asks again; the
-// run stops once it has drawn more than e.max429. A timeout or a network error is asked once
+// of a 200. A 429 waits the e.backoffs step of the escalation level (or Retry-After when that
+// is longer), sets pace back to e.safe for the rest of the run and asks again; the run stops
+// once the level passes e.max429. Each 200 lowers the level by one. A timeout or a network error is asked once
 // more. 401 and 403 stop the run.
 func (e *easynews) do(ctx context.Context, what string, pace *pacer, build func(ctx context.Context) (*http.Request, error)) ([]byte, error) {
 	netErrs := 0
@@ -218,6 +223,11 @@ func (e *easynews) do(ctx context.Context, what string, pace *pacer, build func(
 			}
 			return nil, fmt.Errorf("easynews %s: %v: %w", what, err, errInconclusive)
 		case status == http.StatusOK:
+			e.mu.Lock()
+			if e.run429 > 0 {
+				e.run429--
+			}
+			e.mu.Unlock()
 			return body, nil
 		case status == http.StatusTooManyRequests:
 			pace.got429()
@@ -229,7 +239,7 @@ func (e *easynews) do(ctx context.Context, what string, pace *pacer, build func(
 			n429 := e.run429
 			e.mu.Unlock()
 			if n429 > e.max429 {
-				return nil, fmt.Errorf("easynews %s: %d answers 429 this run: %w", what, n429, errAbort)
+				return nil, fmt.Errorf("easynews %s: 429 escalation level %d: %w", what, n429, errAbort)
 			}
 			wait := max(e.backoffs[min(n429, len(e.backoffs))-1], retryAfter)
 			e.logf("[easynews] %s: 429, waiting %s before asking again", what, wait)

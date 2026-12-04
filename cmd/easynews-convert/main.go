@@ -178,7 +178,7 @@ func parseFlags(args []string) (*options, error) {
 	// The run's nth 429 waits Sonarr's escalating back-off (sonarrBackoffs), or Retry-After
 	// when that is longer; the run stops once the last step, 24 h, was answered 429 too.
 	o.backoffs = sonarrBackoffs
-	fs.IntVar(&o.max429, "max-429", len(sonarrBackoffs), "429 answers in a run that stop it")
+	fs.IntVar(&o.max429, "max-429", len(sonarrBackoffs), "the 429 escalation level that stops the run (+1 a 429, -1 an answered request)")
 	// The trial of 2026-12-04 spent about 3.5 s a post on NNTP with 4 connections a server; the
 	// measurement runs held 20 posts in 27 to 57 s with 6 workers on those connections.
 	fs.IntVar(&o.workers, "workers", 6, "posts laid out and checked over NNTP at once")

@@ -1158,9 +1158,10 @@ func TestSharedPaceSpacesBothKinds(t *testing.T) {
 	}
 }
 
-// 429s count over the run, not per request: an alternating 200/429 pattern waits longer each
-// time and stops the run past --max-429.
-func TestAlternating429sStopTheRun(t *testing.T) {
+// The 429 level rises with each 429 and falls with each answered request, as Sonarr's
+// provider status does: 429s between answers stay on the first steps (two requests run at
+// once, so two 429s can come before an answer) and never stop the run.
+func TestAlternating429sKeepTheFirstStep(t *testing.T) {
 	f := newFake(t)
 	posts := manyPosts(10, f)
 	state := writeState(t, posts)
@@ -1177,13 +1178,41 @@ func TestAlternating429sStopTheRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	rep := loadTestReport(t, o.report)
-	r := rep.Runs[0]
-	if !strings.Contains(r.Stopped, "4 answers 429 this run") || r.Pacing["all"].Got429 != 4 {
+	if r := rep.Runs[0]; strings.Contains(r.Stopped, "429") {
+		t.Errorf("run stopped by 429s between answers: %+v", r)
+	}
+	for _, w := range regexp.MustCompile(`429, waiting (\S+) before`).FindAllStringSubmatch(logs.String(), -1) {
+		if w[1] != "5ms" && w[1] != "30ms" {
+			t.Errorf("a 429 between answers waited %s, want one of the first two steps", w[1])
+		}
+	}
+	if err := checkStoreFiles(state, posts); err != nil {
+		t.Error(err)
+	}
+}
+
+// 429s in a row climb the steps and stop the run past --max-429.
+func TestConsecutive429sStopTheRun(t *testing.T) {
+	f := newFake(t)
+	posts := manyPosts(10, f)
+	state := writeState(t, posts)
+	f.answers = append(f.answers, http.StatusTooManyRequests, http.StatusTooManyRequests,
+		http.StatusTooManyRequests, http.StatusTooManyRequests)
+	o := testOptions(t, f, state)
+	o.searchPace, o.nzbPace, o.pace = 0, 0, 0
+	o.backoffs = []time.Duration{5 * time.Millisecond, 30 * time.Millisecond, 60 * time.Millisecond}
+	o.max429 = 3
+	var logs bytes.Buffer
+	o.logger = log.New(&logs, "", 0)
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	rep := loadTestReport(t, o.report)
+	if r := rep.Runs[0]; !strings.Contains(r.Stopped, "429 escalation level 4") {
 		t.Errorf("run %+v", r)
 	}
-	waits := regexp.MustCompile(`429, waiting (\S+) before`).FindAllStringSubmatch(logs.String(), -1)
 	var got []string
-	for _, w := range waits {
+	for _, w := range regexp.MustCompile(`429, waiting (\S+) before`).FindAllStringSubmatch(logs.String(), -1) {
 		got = append(got, w[1])
 	}
 	if strings.Join(got, " ") != "5ms 30ms 60ms" {
