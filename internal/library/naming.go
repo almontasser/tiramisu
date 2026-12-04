@@ -255,11 +255,12 @@ func MovieFile(files []FileStat, title string, year int) *FileStat {
 	var features, named []*FileStat
 	for i := range files {
 		f := &files[i]
-		if !IsVideoFile(f.Path) || IsExtrasPath(f.Path) || reJunk.MatchString(filepath.Base(f.Path)) {
+		base := filepath.Base(f.Path)
+		if !IsVideoFile(f.Path) || IsExtrasPath(f.Path) || junkFor(base, title) {
 			continue
 		}
 		features = append(features, f)
-		if namesMovie(filepath.Base(f.Path), title, year) {
+		if namesMovie(base, title, year) || MovieLeads(base, []string{title}, year) {
 			named = append(named, f)
 		}
 	}
@@ -267,6 +268,25 @@ func MovieFile(files []FileStat, title string, year int) *FileStat {
 		return onlyFeature(named)
 	}
 	return onlyFeature(features)
+}
+
+// junkFor reports whether a file name marks a sample or bonus video of the movie. A junk
+// word the title carries is not one, as many times as the title carries it: the feature
+// "ET.The.Extra-Terrestrial.1982.mkv" was dropped as an extra, and its torrent refused.
+// "ET.The.Extra-Terrestrial.1982.Extra.mkv" and "...1982-sample.mkv" stay junk.
+func junkFor(name, title string) bool {
+	inTitle := map[string]int{}
+	for _, w := range reJunk.FindAllString(title, -1) {
+		inTitle[strings.Join(words(w), " ")]++
+	}
+	for _, w := range reJunk.FindAllString(name, -1) {
+		k := strings.Join(words(w), " ")
+		if inTitle[k] == 0 {
+			return true
+		}
+		inTitle[k]--
+	}
+	return false
 }
 
 // onlyFeature returns the one file, or the largest when every other file is under

@@ -642,9 +642,15 @@ func (m *Manager) movieStubs(hash string, fileIndex int) ([]AddedFile, error) {
 
 var reIs4K = regexp.MustCompile(`(?i)2160p|\buhd\b|\b4k\b`)
 
-// pickFile returns the requested file, or the file MovieFile finds for the movie. A
-// torrent where it finds none is refused rather than guessed at: its largest file is
-// usually another film of a pack.
+var reSample = regexp.MustCompile(`(?i)\bsample\b`)
+
+// pickFile returns the requested file, or the file MovieFile finds for the movie. When
+// it finds none, a torrent with one video file that is neither a sample nor in a
+// bonus-material directory is the movie: the caller picked the release for this film,
+// and Radarr imports a grabbed download's files as the movie it was grabbed for
+// without matching their names again (ImportDecisionMaker.GetImportDecisions). A
+// torrent with several is refused rather than guessed at: its largest file is usually
+// another film of a pack.
 func (m *Manager) pickFile(req AddRequest, files []FileStat) (*FileStat, error) {
 	if index := req.FileIndex; index > 0 {
 		for i := range files {
@@ -666,10 +672,18 @@ func (m *Manager) pickFile(req AddRequest, files []FileStat) (*FileStat, error) 
 		return f, nil
 	}
 	videos := 0
-	for _, f := range files {
-		if IsVideoFile(f.Path) {
-			videos++
+	var only []*FileStat
+	for i, f := range files {
+		if !IsVideoFile(f.Path) {
+			continue
 		}
+		videos++
+		if !IsExtrasPath(f.Path) && !reSample.MatchString(filepath.Base(f.Path)) {
+			only = append(only, &files[i])
+		}
+	}
+	if len(only) == 1 {
+		return only[0], nil
 	}
 	if videos == 0 {
 		return nil, errf(http.StatusUnprocessableEntity, "the torrent holds no video file")
