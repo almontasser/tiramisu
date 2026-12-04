@@ -19,7 +19,9 @@ const pendingTTL = 30 * 24 * time.Hour
 type pending struct {
 	Path  string                  `json:"path"`
 	Users map[string]itemUserData `json:"users"`
-	Saved time.Time               `json:"saved"`
+	// Tags are the removed item's tags (jf-private), added to the replacement.
+	Tags  []string  `json:"tags,omitempty"`
+	Saved time.Time `json:"saved"`
 }
 
 // pendingStore keeps those on disk, so a Tiramisu restart between the removal and the

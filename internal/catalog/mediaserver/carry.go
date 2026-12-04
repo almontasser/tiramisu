@@ -127,7 +127,7 @@ func (r *Reporter) UsePendingStore(path string) {
 	r.store = newPendingStore(path)
 	for id, held := range r.store.all() {
 		if replacement := r.sibling(held.Path, id); replacement != "" {
-			go r.apply(id, held.Users, replacement)
+			go r.apply(id, held.Users, held.Tags, replacement)
 		}
 	}
 }
@@ -226,18 +226,19 @@ func (r *Reporter) forget(ctx context.Context, p string) error {
 	return r.client.deleteItem(ctx, ids[0])
 }
 
-// removed reads what the users had on a stub that has just gone, and either carries it
-// onto the replacement already written or holds it for the one still to come.
+// removed reads what the users had on a stub that has just gone, and the item's tags, and
+// either carries them onto the replacement already written or holds them for the one still
+// to come.
 func (r *Reporter) removed(ctx context.Context, id, p string) error {
-	state, err := r.capture(ctx, classFor(id), p)
-	if err != nil || len(state) == 0 {
+	state, tags, err := r.capture(ctx, classFor(id), p)
+	if err != nil || len(state) == 0 && len(tags) == 0 {
 		return err
 	}
 	if sibling := r.sibling(p, id); sibling != "" {
-		go r.apply(id, state, sibling)
+		go r.apply(id, state, tags, sibling)
 		return nil
 	}
-	r.store.put(id, pending{Path: p, Users: state, Saved: time.Now()})
+	r.store.put(id, pending{Path: p, Users: state, Tags: tags, Saved: time.Now()})
 	r.logger.Printf("[Jellyfin] holding the watch state of %d user(s) for %s until a release replaces it",
 		len(state), filepath.Base(p))
 	return nil
@@ -253,43 +254,54 @@ func (r *Reporter) written(ctx context.Context, id, p string) error {
 		r.store.drop(id) // same path again: the item id never changed
 		return nil
 	}
-	go r.apply(id, held.Users, p)
+	go r.apply(id, held.Users, held.Tags, p)
 	return nil
 }
 
-// capture reads every user's state for the stub at p, keeping what is worth moving.
-func (r *Reporter) capture(ctx context.Context, class, p string) (map[string]itemUserData, error) {
+// capture reads every user's state for the stub at p, keeping what is worth moving, and the
+// item's tags. A private item (jf-private) is visible only to some users: one who cannot see
+// it has nothing on it. The tags are read as an unrestricted administrator sees the item.
+func (r *Reporter) capture(ctx context.Context, class, p string) (map[string]itemUserData, []string, error) {
 	locations, err := r.client.locations(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	on := serverPaths(locations, r.root, p)
 	if len(on) == 0 {
-		return nil, nil // outside every library this server holds
+		return nil, nil, nil // outside every library this server holds
 	}
-	users, err := r.client.users(ctx)
+	users, err := r.client.allUsers(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	id := itemID(class, on[0])
 	state := map[string]itemUserData{}
 	for _, u := range users {
-		d, ok, err := r.client.userData(ctx, id, u)
+		d, ok, err := r.client.userData(ctx, id, u.Id)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		if !ok {
-			return nil, nil // Jellyfin never held this stub
-		}
-		if d.worthCarrying() {
-			state[u] = d
+		if ok && d.worthCarrying() {
+			state[u.Id] = d
 		}
 	}
-	return state, nil
+	var tags []string
+	if admin := pickAdmin(users); admin != "" {
+		dto, ok, err := r.client.item(ctx, id, admin)
+		if err != nil {
+			return nil, nil, err
+		}
+		if ok {
+			tags = dtoTags(dto)
+		}
+	}
+	return state, tags, nil
 }
 
-// apply waits for the replacement to reach the library and writes the state onto it.
-func (r *Reporter) apply(id string, state map[string]itemUserData, newPath string) {
+// apply waits for the replacement to reach the library and writes the state onto it, then
+// adds the removed item's tags it lacks (jf-private above all: without it the replacement is
+// visible to every user, and the bridge forgets the title is private).
+func (r *Reporter) apply(id string, state map[string]itemUserData, tags []string, newPath string) {
 	ctx, cancel := context.WithTimeout(context.Background(), carryLimit+time.Minute)
 	defer cancel()
 
@@ -299,14 +311,23 @@ func (r *Reporter) apply(id string, state map[string]itemUserData, newPath strin
 		return
 	}
 	on := serverPaths(locations, r.root, newPath)
-	users, err := r.client.users(ctx)
-	if err != nil || len(on) == 0 || len(users) == 0 {
+	all, err := r.client.allUsers(ctx)
+	if err != nil || len(on) == 0 || len(all) == 0 {
 		return
 	}
+	admin := pickAdmin(all)
 	newID := itemID(classFor(id), on[0])
+	listed := func() bool {
+		if admin != "" {
+			_, ok, err := r.client.item(ctx, newID, admin)
+			return err == nil && ok
+		}
+		_, ok, err := r.client.userData(ctx, newID, all[0].Id)
+		return err == nil && ok
+	}
 
 	for deadline := time.Now().Add(carryLimit); ; {
-		if _, ok, err := r.client.userData(ctx, newID, users[0]); err == nil && ok {
+		if listed() {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -325,6 +346,20 @@ func (r *Reporter) apply(id string, state map[string]itemUserData, newPath strin
 		if err := r.client.setUserData(ctx, newID, user, d); err != nil {
 			r.logger.Printf("[Jellyfin] WARNING: cannot carry the watch state onto %s: %v", filepath.Base(newPath), err)
 			return
+		}
+	}
+	if len(tags) > 0 {
+		if admin == "" {
+			r.logger.Printf("[Jellyfin] WARNING: no administrator to tag %s %v as its predecessor was; held", filepath.Base(newPath), tags)
+			return
+		}
+		added, err := r.client.addTags(ctx, newID, admin, tags)
+		if err != nil {
+			r.logger.Printf("[Jellyfin] WARNING: cannot carry the tags %v onto %s: %v", tags, filepath.Base(newPath), err)
+			return
+		}
+		if len(added) > 0 {
+			r.logger.Printf("[Jellyfin] carried the tags %v onto %s", added, filepath.Base(newPath))
 		}
 	}
 	r.store.drop(id)
@@ -347,22 +382,119 @@ func (r *Reporter) sibling(p, id string) string {
 	return ""
 }
 
-// users lists every user id on the server.
-func (c *JellyfinClient) users(ctx context.Context) ([]string, error) {
+// jfUser is a Jellyfin user with the part of its policy a carry needs.
+type jfUser struct {
+	Id     string
+	Policy struct {
+		IsAdministrator bool
+		AllowedTags     []string
+		BlockedTags     []string
+	}
+}
+
+// allUsers lists every user on the server.
+func (c *JellyfinClient) allUsers(ctx context.Context) ([]jfUser, error) {
 	resp, err := c.send(ctx, http.MethodGet, "/Users", nil)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	var users []struct{ Id string }
+	var users []jfUser
 	if err := json.NewDecoder(resp.Body).Decode(&users); err != nil {
 		return nil, err
 	}
-	out := make([]string, 0, len(users))
+	return users, nil
+}
+
+// pickAdmin is an administrator who sees every item: no allowed or blocked tags (the private
+// account's rules hide items from others). Any administrator when none is unrestricted; ""
+// when the server lists none.
+func pickAdmin(users []jfUser) string {
+	any := ""
 	for _, u := range users {
-		out = append(out, u.Id)
+		if !u.Policy.IsAdministrator {
+			continue
+		}
+		if len(u.Policy.AllowedTags) == 0 && len(u.Policy.BlockedTags) == 0 {
+			return u.Id
+		}
+		if any == "" {
+			any = u.Id
+		}
 	}
-	return out, nil
+	return any
+}
+
+// item returns an item's full DTO as user sees it, and whether the item exists.
+func (c *JellyfinClient) item(ctx context.Context, id, user string) (map[string]any, bool, error) {
+	resp, err := c.send(ctx, http.MethodGet, "/Items/"+url.PathEscape(id)+"?userId="+url.QueryEscape(user), nil)
+	if err != nil {
+		if strings.Contains(err.Error(), "status 404") {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	defer resp.Body.Close()
+	var dto map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&dto); err != nil {
+		return nil, false, err
+	}
+	return dto, true, nil
+}
+
+// dtoTags reads an item DTO's Tags.
+func dtoTags(dto map[string]any) []string {
+	raw, _ := dto["Tags"].([]any)
+	out := make([]string, 0, len(raw))
+	for _, t := range raw {
+		if s, ok := t.(string); ok && s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// addTags adds to an item the tags it lacks through Jellyfin's own item update: the item's
+// DTO, read as admin, written back whole with the tags merged (POST /Items/{id}). Nothing is
+// sent when it has them all. It returns the tags added.
+func (c *JellyfinClient) addTags(ctx context.Context, id, admin string, tags []string) ([]string, error) {
+	dto, ok, err := c.item(ctx, id, admin)
+	if err != nil || !ok {
+		if err == nil {
+			err = fmt.Errorf("item %s not found", id)
+		}
+		return nil, err
+	}
+	have := dtoTags(dto)
+	seen := map[string]bool{}
+	for _, t := range have {
+		seen[strings.ToLower(t)] = true
+	}
+	var added []string
+	for _, t := range tags {
+		if !seen[strings.ToLower(t)] {
+			seen[strings.ToLower(t)] = true
+			added = append(added, t)
+		}
+	}
+	if len(added) == 0 {
+		return nil, nil
+	}
+	merged := make([]any, 0, len(have)+len(added))
+	for _, t := range append(have, added...) {
+		merged = append(merged, t)
+	}
+	dto["Tags"] = merged
+	body, err := json.Marshal(dto)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.send(ctx, http.MethodPost, "/Items/"+url.PathEscape(id), body)
+	if err != nil {
+		return nil, err
+	}
+	resp.Body.Close()
+	return added, nil
 }
 
 // userData returns one user's state for an item, and whether the item exists at all.
