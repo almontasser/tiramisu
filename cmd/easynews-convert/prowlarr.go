@@ -23,13 +23,42 @@ import (
 type prowlarrSearch struct {
 	base, key, tag string
 	hc             *http.Client
-	pace           *pacer
 	fetch          func(ctx context.Context, url string) ([]byte, error) // prowlarr.FetchNZB
 	indexers       []int
+	// inflight bounds the Prowlarr requests (searches and NZB fetches) out at once, across
+	// both lanes. NZBGeek publishes no rate limit and its staff confirmed none for this
+	// account, so there is no spacing between requests.
+	inflight chan struct{}
 }
 
-// prowlarrTimeout bounds one Prowlarr request: a search waits on the indexers.
-const prowlarrTimeout = 90 * time.Second
+// prowlarrTimeout bounds one Prowlarr request, search or NZB fetch.
+const prowlarrTimeout = 45 * time.Second
+
+func newProwlarrSearch(base, key, tag string, hc *http.Client, fetch func(ctx context.Context, url string) ([]byte, error), inflight int) *prowlarrSearch {
+	return &prowlarrSearch{base: base, key: key, tag: tag, hc: hc, fetch: fetch, inflight: make(chan struct{}, max(inflight, 1))}
+}
+
+// slot waits for a free request slot; release it when the request is done.
+func (p *prowlarrSearch) slot(ctx context.Context) (func(), error) {
+	select {
+	case p.inflight <- struct{}{}:
+		return func() { <-p.inflight }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// fetchNZB downloads one NZB by its Prowlarr link, in a request slot, within prowlarrTimeout.
+func (p *prowlarrSearch) fetchNZB(ctx context.Context, url string) ([]byte, error) {
+	release, err := p.slot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	ctx, cancel := context.WithTimeout(ctx, prowlarrTimeout)
+	defer cancel()
+	return p.fetch(ctx, url)
+}
 
 func (p *prowlarrSearch) get(ctx context.Context, path string, q url.Values, out any) error {
 	ctx, cancel := context.WithTimeout(ctx, prowlarrTimeout)
@@ -110,11 +139,13 @@ func containsInt(xs []int, x int) bool {
 	return false
 }
 
-// search runs one free-text search on the tagged Usenet indexers, paced.
+// search runs one free-text search on the tagged Usenet indexers, in a request slot.
 func (p *prowlarrSearch) search(ctx context.Context, query string) ([]prowlarr.ProwlarrResult, error) {
-	if err := p.pace.wait(ctx); err != nil {
+	release, err := p.slot(ctx)
+	if err != nil {
 		return nil, err
 	}
+	defer release()
 	q := url.Values{"type": {"search"}, "query": {query}, "limit": {"100"}}
 	for _, id := range p.indexers {
 		q.Add("indexerIds", strconv.Itoa(id))

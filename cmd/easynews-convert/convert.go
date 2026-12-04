@@ -270,7 +270,7 @@ func (c *converter) viaProwlarr(ctx context.Context, p usenetstore.Post, rec *re
 			note += fmt.Sprintf("; %d more not fetched (at most %d NZBs a post)", len(cands)-i, c.maxGrabs)
 			break
 		}
-		data, err := c.pr.fetch(ctx, r.DownloadUrl)
+		data, err := c.pr.fetchNZB(ctx, r.DownloadUrl)
 		if err != nil {
 			note += fmt.Sprintf("; %s: %v", r.Indexer, err)
 			continue

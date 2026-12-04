@@ -1191,3 +1191,37 @@ func TestAlternating429sStopTheRun(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// Prowlarr requests are not spaced, but at most --prowlarr-inflight are out at once, each
+// within prowlarrTimeout.
+func TestProwlarrInflightBound(t *testing.T) {
+	var mu sync.Mutex
+	in, most := 0, 0
+	pr := newProwlarrSearch("http://x.invalid", "k", "t", nil, func(ctx context.Context, _ string) ([]byte, error) {
+		if dl, ok := ctx.Deadline(); !ok || time.Until(dl) > prowlarrTimeout {
+			t.Errorf("no %s deadline", prowlarrTimeout)
+		}
+		mu.Lock()
+		in++
+		most = max(most, in)
+		mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+		mu.Lock()
+		in--
+		mu.Unlock()
+		return nil, nil
+	}, 2)
+	var wg sync.WaitGroup
+	t0 := time.Now()
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			pr.fetchNZB(context.Background(), "u")
+		}()
+	}
+	wg.Wait()
+	if most != 2 || time.Since(t0) > 200*time.Millisecond {
+		t.Errorf("%d at once, %s", most, time.Since(t0))
+	}
+}

@@ -110,7 +110,10 @@ type options struct {
 	check        func(ctx context.Context, rel *usenet.Release) error
 	stopSignaled *atomic.Bool
 	workers      int
-	dateGroup    string
+	// prowlarrInflight bounds Prowlarr requests out at once; the Prowlarr lane runs as many
+	// posts at once.
+	prowlarrInflight int
+	dateGroup        string
 }
 
 func main() {
@@ -182,6 +185,10 @@ func parseFlags(args []string) (*options, error) {
 	fs.BoolVar(&o.noProwlarr, "no-prowlarr", false, "no Prowlarr fallback")
 	fs.StringVar(&o.prowlarrURL, "prowlarr-url", "http://127.0.0.1:9696/prowlarr", "Prowlarr, as seen inside the VPN's namespace")
 	fs.StringVar(&o.prowlarrTag, "prowlarr-tag", "tiramisu", "the Prowlarr tag of the indexers to search")
+	// 3: no limit to respect (NZBGeek has none), but Prowlarr is the live stack's too, and each
+	// post it finds still needs its NNTP layout and check over the same few connections the
+	// Easynews lane's workers use; more posts at once would wait there, not on Prowlarr.
+	fs.IntVar(&o.prowlarrInflight, "prowlarr-inflight", 3, "Prowlarr requests out at once, and posts the Prowlarr lane works on at once")
 	fs.IntVar(&o.maxGrabs, "prowlarr-max-grabs", 2, "Prowlarr NZBs fetched per post at most (each counts a grab)")
 	// NZBGet's defaults for an article that got no answer: ArticleRetries=3, ArticleInterval=10
 	// (nzbgetcom/nzbget develop, nzbget.conf).
@@ -323,8 +330,8 @@ func runMain(ctx context.Context, o *options) error {
 	c := &converter{store: store, layout: o.layout, check: o.check, tries: o.checkTries, retryWait: o.checkWait,
 		maxGrabs: o.maxGrabs, dateBy: o.dateGroup, dryRun: o.dryRun, now: time.Now, logf: logf, en: en}
 	if !o.noProwlarr && o.prowlarrKey != "" {
-		pr := &prowlarrSearch{base: strings.TrimRight(o.prowlarrURL, "/"), key: o.prowlarrKey, tag: o.prowlarrTag,
-			hc: o.httpClient, pace: newPacer("prowlarr", o.safePace), fetch: prowlarr.FetchNZB}
+		pr := newProwlarrSearch(strings.TrimRight(o.prowlarrURL, "/"), o.prowlarrKey, o.prowlarrTag, o.httpClient,
+			prowlarr.FetchNZB, o.prowlarrInflight)
 		if names, err := pr.load(ctx); err != nil {
 			logf("prowlarr: %v: no fallback this run", err)
 			r.Notes = append(r.Notes, "no Prowlarr fallback: "+err.Error())
