@@ -30,11 +30,12 @@ type FilmScorer interface {
 func is1080(size [2]int) bool { return size[0] >= 1800 || size[1] >= 1000 }
 
 // backfill scores the registry rows never scored (P13b section 4): from the first of the file's
-// and release's names that states a resolution, else from Jellyfin's video size, else not at all
-// (src "none": a Library API row keeps its protected score). It also stores the number each
-// row's file carries, read as the sync's numbering guard reads it. Row by row and resumable:
-// rows Jellyfin could not answer for are left for the next run. A dry run computes and logs,
-// and keeps the scores in memory for its planned upgrades.
+// and release's names that states a resolution, else from Jellyfin's video size; a row whose
+// release cannot be read is "none" (a Library API row keeps its protected score). It also
+// stores the number each row's file carries, read as the sync's numbering guard reads it. Row
+// by row and resumable: a row Jellyfin has no size for yet (a stub it has not probed, or
+// Jellyfin not answering) stays unscored, protected, and is tried again next run. A dry run
+// computes and logs, and keeps the scores in memory for its planned upgrades.
 func (j *Job) backfill(ctx context.Context, w *work) map[string]int {
 	sc, ok := j.d.TV.(Scorer)
 	if !ok {
@@ -52,6 +53,7 @@ func (j *Job) backfill(ctx context.Context, w *work) map[string]int {
 	}
 	var out []done
 	var waiting []done
+	unsized := 0
 	for _, r := range rows {
 		if r.ScoreSrc != "" || ctx.Err() != nil {
 			continue
@@ -76,13 +78,15 @@ func (j *Job) backfill(ctx context.Context, w *work) map[string]int {
 		}
 		sizes, err := j.d.VideoSizes(ctx, paths)
 		if err != nil {
-			j.logf("backfill: Jellyfin did not answer (%s): %d row(s) with no resolution in their names wait for the next run", errString(err), len(waiting))
+			unsized = len(waiting)
+			j.logf("backfill: Jellyfin did not answer: %s", errString(err))
 		} else {
 			for _, d := range waiting {
 				size, ok := sizes[d.entry.FilePath]
 				switch {
 				case !ok:
-					d.src, d.score = "none", d.entry.QualityScore
+					unsized++
+					continue
 				case is1080(size):
 					d.src, d.score = "height", sc.ScoreAt(d.entry.FilePath, "1080p")
 				default:
@@ -92,7 +96,10 @@ func (j *Job) backfill(ctx context.Context, w *work) map[string]int {
 			}
 		}
 	}
-	if len(out) == 0 {
+	if j.d.VideoSizes == nil {
+		unsized = len(waiting)
+	}
+	if len(out) == 0 && unsized == 0 {
 		return nil
 	}
 	bar := sc.UpgradeBar()
@@ -118,8 +125,8 @@ func (j *Job) backfill(ctx context.Context, w *work) map[string]int {
 	if w.cfg.DryRun {
 		verb = "would score"
 	}
-	j.logf("backfill: %s %d row(s): %d from their names, %d from Jellyfin's video size, %d with no resolution anywhere (kept protected); %d below the upgrade bar (%.0f)",
-		verb, len(out), bySrc["name"], bySrc["height"], bySrc["none"], below, bar)
+	j.logf("backfill: %s %d row(s): %d from their names, %d from Jellyfin's video size, %d unreadable (kept protected); %d waiting for Jellyfin; %d below the upgrade bar (%.0f)",
+		verb, len(out), bySrc["name"], bySrc["height"], bySrc["none"], unsized, below, bar)
 	return scores
 }
 

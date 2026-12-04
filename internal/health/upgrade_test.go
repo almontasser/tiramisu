@@ -34,9 +34,10 @@ func upsert(t *testing.T, db *metadb.DB, key, hash, path, source string, score i
 	}
 }
 
-// The backfill scores each unscored row from its names, else Jellyfin's video size, else not at
-// all ("none", protected); it is resumable when Jellyfin does not answer, writes nothing in a
-// dry run, and stores the number each file carries.
+// The backfill scores each unscored row from its names, else Jellyfin's video size; an
+// unreadable release is "none" (protected). A row Jellyfin has no size for yet stays unscored
+// and is tried again, as when Jellyfin does not answer; a dry run writes nothing; each row keeps
+// the number its file carries.
 func TestBackfill(t *testing.T) {
 	f := newFixture(t, nil)
 	tv := &scoringTV{fakeTV: f.tv, rows: map[string]engines.RowScore{
@@ -51,11 +52,12 @@ func TestBackfill(t *testing.T) {
 	}
 	upsert(t, f.db, "s_s01e09", hashN(9), "/lib/tv/S/Season.01/z.mkv", "single", 700, "sync")
 	jellyfin := errors.New("jellyfin GET /Library/VirtualFolders: status 503")
+	sizes := map[string][2]int{"/lib/tv/S/Season.01/b.mkv": {1920, 800}}
 	f.j.d.VideoSizes = func(_ context.Context, paths []string) (map[string][2]int, error) {
 		if jellyfin != nil {
 			return nil, jellyfin
 		}
-		return map[string][2]int{"/lib/tv/S/Season.01/b.mkv": {1920, 800}}, nil
+		return sizes, nil
 	}
 	state := func() map[string]string {
 		rows, _ := f.db.AllEpisodes()
@@ -79,11 +81,17 @@ func TestBackfill(t *testing.T) {
 	jellyfin = nil
 	f.j.Run(context.Background())
 	s = state()
-	if s["s_s01e02"] != "1000/height/S01E02" || s["s_s01e03"] != "0/none/" {
+	if s["s_s01e02"] != "1000/height/S01E02" || s["s_s01e03"] != "0//" {
 		t.Fatalf("after Jellyfin answered: %v", s)
 	}
-	if !strings.Contains(f.out.String(), "wait for the next run") {
-		t.Error("the deferred rows are not reported")
+	if !strings.Contains(f.out.String(), "1 waiting for Jellyfin") {
+		t.Errorf("the row Jellyfin has not probed is not reported:\n%s", f.out.String())
+	}
+	// Jellyfin probes the new stub: the next run scores it.
+	sizes["/lib/tv/S/Season.01/c.mkv"] = [2]int{720, 576}
+	f.j.Run(context.Background())
+	if s := state(); s["s_s01e03"] != "0/height/" {
+		t.Fatalf("once Jellyfin had its size: %v", s)
 	}
 }
 
