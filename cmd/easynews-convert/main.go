@@ -15,6 +15,10 @@
 // Easynews limits them together. The NNTP work of a few posts (--workers) runs while the next
 // posts' Easynews requests go out.
 //
+// Beside that Easynews lane, a Prowlarr lane (--lanes) takes groups from the other end of the
+// queue and files what Prowlarr's tagged Usenet indexers hold at exactly the post's size,
+// without an Easynews request; what it cannot file goes back to the Easynews lane.
+//
 // Run it against a copy of STATE, inside the VPN's network namespace:
 //
 //	easynews-convert --limit 20 /work/STATE
@@ -113,6 +117,8 @@ type options struct {
 	// prowlarrInflight bounds Prowlarr requests out at once; the Prowlarr lane runs as many
 	// posts at once.
 	prowlarrInflight int
+	easynewsLane     bool
+	prowlarrLane     bool
 	dateGroup        string
 }
 
@@ -189,6 +195,8 @@ func parseFlags(args []string) (*options, error) {
 	// post it finds still needs its NNTP layout and check over the same few connections the
 	// Easynews lane's workers use; more posts at once would wait there, not on Prowlarr.
 	fs.IntVar(&o.prowlarrInflight, "prowlarr-inflight", 3, "Prowlarr requests out at once, and posts the Prowlarr lane works on at once")
+	var lanes string
+	fs.StringVar(&lanes, "lanes", "easynews,prowlarr", "comma-separated: easynews (from the start of the queue), prowlarr (from its end)")
 	fs.IntVar(&o.maxGrabs, "prowlarr-max-grabs", 2, "Prowlarr NZBs fetched per post at most (each counts a grab)")
 	// NZBGet's defaults for an article that got no answer: ArticleRetries=3, ArticleInterval=10
 	// (nzbgetcom/nzbget develop, nzbget.conf).
@@ -219,6 +227,20 @@ func parseFlags(args []string) (*options, error) {
 	}
 	if o.searchPace < minSearchPace {
 		return nil, fmt.Errorf("--search-pace %s: unpaced searches drew 429s, and nothing under %s was measured", o.searchPace, minSearchPace)
+	}
+	for _, l := range strings.Split(lanes, ",") {
+		switch strings.TrimSpace(l) {
+		case "easynews":
+			o.easynewsLane = true
+		case "prowlarr":
+			o.prowlarrLane = true
+		case "":
+		default:
+			return nil, fmt.Errorf("--lanes: unknown lane %q", l)
+		}
+	}
+	if !o.easynewsLane && !o.prowlarrLane {
+		return nil, fmt.Errorf("--lanes: none")
 	}
 	if o.dateGroup != dateByYear && o.dateGroup != dateByMonth {
 		return nil, fmt.Errorf("--date-group %q: year or month", o.dateGroup)
@@ -301,7 +323,7 @@ func runMain(ctx context.Context, o *options) error {
 		return finish("done: nothing to convert")
 	}
 
-	if o.envUser == "" || o.envPass == "" {
+	if o.easynewsLane && (o.envUser == "" || o.envPass == "") {
 		return fmt.Errorf("EASYNEWS_USERNAME and EASYNEWS_PASSWORD must be set")
 	}
 	if len(o.servers) == 0 && o.layout == nil {
@@ -328,7 +350,8 @@ func runMain(ctx context.Context, o *options) error {
 		searchPace: newPacer("search", o.searchPace), nzbPace: newPacer("dl-nzb", o.nzbPace), shared: newPacer("all", o.pace), safe: o.safePace,
 		backoffs: o.backoffs, max429: o.max429, logf: logf}
 	c := &converter{store: store, layout: o.layout, check: o.check, tries: o.checkTries, retryWait: o.checkWait,
-		maxGrabs: o.maxGrabs, dateBy: o.dateGroup, dryRun: o.dryRun, now: time.Now, logf: logf, en: en}
+		maxGrabs: o.maxGrabs, dateBy: o.dateGroup, dryRun: o.dryRun, now: time.Now, logf: logf, en: en,
+		easynewsLane: o.easynewsLane, prowlarrLane: o.prowlarrLane, prWorkers: o.prowlarrInflight}
 	if !o.noProwlarr && o.prowlarrKey != "" {
 		pr := newProwlarrSearch(strings.TrimRight(o.prowlarrURL, "/"), o.prowlarrKey, o.prowlarrTag, o.httpClient,
 			prowlarr.FetchNZB, o.prowlarrInflight)
@@ -343,6 +366,21 @@ func runMain(ctx context.Context, o *options) error {
 	} else {
 		r.Notes = append(r.Notes, "no Prowlarr fallback (--no-prowlarr or no PROWLARR_API_KEY)")
 	}
+	var lanes []string
+	if o.easynewsLane {
+		lanes = append(lanes, "easynews")
+	}
+	if o.prowlarrLane && c.pr != nil {
+		lanes = append(lanes, "prowlarr")
+		r.ProwlarrLane = &laneStats{}
+	} else if o.prowlarrLane {
+		r.Notes = append(r.Notes, "no Prowlarr lane: no Prowlarr")
+	}
+	r.Lanes = strings.Join(lanes, ",")
+	if len(lanes) == 0 {
+		return finish("stopped: no lane to run")
+	}
+	logf("lanes: %s", r.Lanes)
 
 	meta, err := openMeta(filepath.Join(o.state, "tiramisu.db"))
 	if err != nil {
@@ -396,7 +434,11 @@ func runMain(ctx context.Context, o *options) error {
 	}
 	var saveErr error
 	r.Searches, r.DateBy = &searchStats{}, o.dateGroup
-	stopped := c.pipeline(ctx, rest, o.workers, o.stopSignaled, r.Searches, newRec, func(j *job) {
+	lst := r.ProwlarrLane
+	if lst == nil {
+		lst = &laneStats{}
+	}
+	stopped := c.pipeline(ctx, rest, o.workers, o.stopSignaled, r.Searches, lst, newRec, func(j *job) {
 		if !interrupted(ctx, j) {
 			rep.put(j.rec) // an interrupted post is not recorded: the next run tries it again
 		}

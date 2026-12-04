@@ -29,10 +29,14 @@ type converter struct {
 	retryWait time.Duration // between them
 	maxGrabs  int           // Prowlarr NZBs fetched per post at most
 	dateBy    string        // date-named shows grouped by the year or the month (dateByYear, dateByMonth)
-	dryRun    bool
-	now       func() time.Time
-	logf      func(string, ...any)
-	mu        sync.Mutex // one store write at a time
+	// The lanes: easynewsLane takes posts from the start of the queue, prowlarrLane (with pr
+	// set) from its end, prWorkers posts at once.
+	easynewsLane, prowlarrLane bool
+	prWorkers                  int
+	dryRun                     bool
+	now                        func() time.Time
+	logf                       func(string, ...any)
+	mu                         sync.Mutex // one store write at a time
 }
 
 // failure is why one source could not convert a post.
@@ -130,6 +134,9 @@ func (c *converter) process(ctx context.Context, j *job) {
 	}
 	if !f.fallback {
 		return
+	}
+	if j.prowlarrTried {
+		return // the Prowlarr lane found nothing to file: rec.Prowlarr says what
 	}
 	if c.pr == nil {
 		rec.Prowlarr = "not asked: no Prowlarr"
@@ -249,9 +256,20 @@ func (c *converter) file(p usenetstore.Post, rel *usenet.Release, src usenetstor
 // result whose video holds exactly the post's size. Each NZB fetched counts a grab, so at
 // most c.maxGrabs are.
 func (c *converter) viaProwlarr(ctx context.Context, p usenetstore.Post, rec *record) (bool, string) {
+	cands, note, err := c.prowlarrByName(ctx, p)
+	if err != nil {
+		return false, note
+	}
+	ok, more := c.tryProwlarr(ctx, ctx, p, cands, rec)
+	return ok, note + more
+}
+
+// prowlarrByName searches Prowlarr for the post by its name, then by shortQuery when that
+// finds none named as the post. err is a search that failed; note says what was found.
+func (c *converter) prowlarrByName(ctx context.Context, p usenetstore.Post) ([]prowlarr.ProwlarrResult, string, error) {
 	results, err := c.pr.search(ctx, p.Filename)
 	if err != nil {
-		return false, err.Error()
+		return nil, err.Error(), err
 	}
 	cands := candidates(results, p.Filename, p.Size)
 	note := fmt.Sprintf("%d results, %d named as the post", len(results), len(cands))
@@ -259,18 +277,25 @@ func (c *converter) viaProwlarr(ctx context.Context, p usenetstore.Post, rec *re
 		if short := shortQuery(p.Filename); short != "" && !sameName(short, p.Filename) {
 			more, err := c.pr.search(ctx, short)
 			if err != nil {
-				return false, note + "; short query: " + err.Error()
+				return nil, note + "; short query: " + err.Error(), err
 			}
 			cands = candidates(more, p.Filename, p.Size)
 			note += fmt.Sprintf("; short query: %d results, %d named as the post", len(more), len(cands))
 		}
 	}
+	return cands, note, nil
+}
+
+// tryProwlarr fetches the candidates' NZBs (c.maxGrabs at most, each a grab) on httpCtx, and
+// lays out, checks and files on ctx the first whose video holds exactly the post's size.
+func (c *converter) tryProwlarr(httpCtx, ctx context.Context, p usenetstore.Post, cands []prowlarr.ProwlarrResult, rec *record) (bool, string) {
+	note := ""
 	for i, r := range cands {
 		if i >= c.maxGrabs {
 			note += fmt.Sprintf("; %d more not fetched (at most %d NZBs a post)", len(cands)-i, c.maxGrabs)
 			break
 		}
-		data, err := c.pr.fetchNZB(ctx, r.DownloadUrl)
+		data, err := c.pr.fetchNZB(httpCtx, r.DownloadUrl)
 		if err != nil {
 			note += fmt.Sprintf("; %s: %v", r.Indexer, err)
 			continue

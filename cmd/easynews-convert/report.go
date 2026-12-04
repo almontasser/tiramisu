@@ -69,7 +69,10 @@ type run struct {
 	// Searches counts the posts found by their show season's search and those searched alone.
 	Searches *searchStats `json:"searches,omitempty"`
 	DateBy   string       `json:"date_group,omitempty"`
-	Notes    []string     `json:"notes,omitempty"`
+	// ProwlarrLane is what the Prowlarr lane did; nil when it was off.
+	ProwlarrLane *laneStats `json:"prowlarr_lane,omitempty"`
+	Lanes        string     `json:"lanes,omitempty"`
+	Notes        []string   `json:"notes,omitempty"`
 }
 
 type refile struct {

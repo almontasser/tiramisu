@@ -114,6 +114,7 @@ type fake struct {
 	times     []time.Time                 // every Easynews request
 	byKind    map[string][]time.Time      // "search" or "dl-nzb" -> its requests
 	nzbAsked  []url.Values
+	enQueries []string // Easynews searches
 	// Prowlarr
 	prResults map[string][]map[string]any // query -> results
 	prNZB     map[string]string           // path -> subject
@@ -172,6 +173,7 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		q := r.URL.Query()
+		f.enQueries = append(f.enQueries, q.Get("gps"))
 		if q.Get("fty[]") != "VIDEO" || q.Get("pby") != "250" {
 			f.t.Errorf("search params %v", q)
 		}
@@ -276,7 +278,7 @@ func testOptions(t *testing.T, f *fake, state string) *options {
 	return &options{state: state, report: filepath.Join(filepath.Dir(state), "report.json"),
 		searchPace: 30 * time.Millisecond, nzbPace: 30 * time.Millisecond, safePace: 30 * time.Millisecond, backoffs: []time.Duration{10 * time.Millisecond}, max429: 2,
 		easynewsURL: f.srv.URL, prowlarrURL: f.srv.URL + "/prowlarr", prowlarrTag: "tiramisu", maxGrabs: 2,
-		checkTries: 2, checkWait: time.Millisecond, skipIPCheck: true, workers: 3, dateGroup: dateByMonth,
+		checkTries: 2, checkWait: time.Millisecond, skipIPCheck: true, workers: 3, dateGroup: dateByMonth, easynewsLane: true,
 		logger: log.New(io.Discard, "", 0), stdout: io.Discard, httpClient: f.srv.Client(),
 		envUser: "user", envPass: "pass", prowlarrKey: "prkey",
 		layout: fakeLayout, check: func(context.Context, *usenet.Release) error { return nil }}
@@ -1223,5 +1225,213 @@ func TestProwlarrInflightBound(t *testing.T) {
 	wg.Wait()
 	if most != 2 || time.Since(t0) > 200*time.Millisecond {
 		t.Errorf("%d at once, %s", most, time.Since(t0))
+	}
+}
+
+// prRelease lists p on the fake Prowlarr under query, its NZB holding size bytes.
+func prRelease(f *fake, query string, p fakePost, size int64) {
+	path := "/prowlarr/nzb/" + p.hash
+	f.prResults[query] = append(f.prResults[query], map[string]any{"guid": "https://nzbgeek.info/geekseek.php?guid=g" + p.hash,
+		"title": p.name, "size": size + 100, "protocol": "usenet", "indexer": "NZBgeek", "indexerId": 1,
+		"downloadUrl": f.srv.URL + path})
+	f.prNZB[path] = fmt.Sprintf("%s size=%d", p.hash, size)
+}
+
+// Both lanes at once: the Prowlarr lane files what it finds from the end of the queue and hands
+// the rest back; the Easynews lane converts those without asking Prowlarr again, and never
+// touches a post the Prowlarr lane filed.
+func TestLanesMeetAndHandBack(t *testing.T) {
+	f := newFake(t)
+	posts := manyPosts(8, f)
+	state := writeState(t, posts)
+	prRelease(f, posts[7].name, posts[7], posts[7].size)
+	prRelease(f, posts[6].name, posts[6], posts[6].size)
+	prRelease(f, posts[5].name, posts[5], posts[5].size+1) // another size: handed back
+	o := testOptions(t, f, state)
+	o.prowlarrLane, o.prowlarrInflight = true, 2
+	o.searchPace = 60 * time.Millisecond // the Easynews lane slower than the Prowlarr lane
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkStoreFiles(state, posts); err != nil {
+		t.Error(err)
+	}
+	rep := loadTestReport(t, o.report)
+	asked := map[string]int{}
+	for _, q := range f.enQueries {
+		asked[q]++
+	}
+	prAsked := map[string]int{}
+	for _, q := range f.prQueries {
+		prAsked[q]++
+	}
+	for i, p := range posts {
+		rec, _ := rep.last(postID(p.hash))
+		byProwlarr := asked[solrClean(p.name)] == 0
+		switch {
+		case !converted(rec.Outcome):
+			t.Errorf("%s: %+v", p.hash, rec)
+		case byProwlarr && (rec.Outcome != outConvertedProwlarr || rec.Match != "prowlarr name"):
+			t.Errorf("%s not searched on Easynews but %s %q", p.hash, rec.Outcome, rec.Match)
+		case !byProwlarr && rec.Outcome != outConverted:
+			t.Errorf("%s searched on Easynews and %s", p.hash, rec.Outcome)
+		}
+		if i >= 6 && !byProwlarr {
+			t.Errorf("%s: Prowlarr had it, Easynews was asked", p.hash)
+		}
+		if prAsked[p.name] > 1 {
+			t.Errorf("%s: Prowlarr asked %d times", p.hash, prAsked[p.name])
+		}
+		if !byProwlarr && prAsked[p.name] == 1 && !strings.HasPrefix(rec.Prowlarr, "prowlarr lane:") {
+			t.Errorf("%s handed back without the lane's note: %q", p.hash, rec.Prowlarr)
+		}
+	}
+	ls := rep.Runs[0].ProwlarrLane
+	if ls == nil || ls.Converted != 2 || ls.Posts != ls.Converted+ls.HandedBack || ls.HandedBack < 1 || rep.Runs[0].Lanes != "easynews,prowlarr" {
+		t.Errorf("lane %+v, run %+v", ls, rep.Runs[0])
+	}
+}
+
+// The Prowlarr lane alone: one search for a show season, a search by name for the post it
+// did not list; what it cannot file stays parked and unrecorded, and Easynews gets no request.
+func TestProwlarrLaneAlone(t *testing.T) {
+	posts := []fakePost{
+		{"hashE1", "Show.S01E01.1080p.WEB.h264-GRP", ".mkv", 1001},
+		{"hashE2", "Show.S01E02.1080p.WEB.h264-GRP", ".mkv", 1002},
+		{"hashE3", "Show.S01E03.1080p.WEB.h264-GRP", ".mkv", 1003},
+		{"hashE4", "Show.S01E04.1080p.WEB.h264-GRP", ".mkv", 1004},
+	}
+	state := writeState(t, posts)
+	f := newFake(t)
+	prRelease(f, "Show S01", posts[0], posts[0].size)
+	prRelease(f, "Show S01", posts[1], posts[1].size)
+	prRelease(f, posts[2].name, posts[2], posts[2].size)
+	o := testOptions(t, f, state)
+	o.easynewsLane, o.prowlarrLane, o.prowlarrInflight = false, true, 3
+	o.envUser, o.envPass = "", "" // not needed
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.times) != 0 {
+		t.Errorf("%d Easynews requests", len(f.times))
+	}
+	rep := loadTestReport(t, o.report)
+	want := map[string]string{"hashE1": "prowlarr group", "hashE2": "prowlarr group", "hashE3": "prowlarr name"}
+	for _, p := range posts {
+		rec, ok := rep.last(postID(p.hash))
+		if m, conv := want[p.hash]; conv != (ok && rec.Outcome == outConvertedProwlarr) || rec.Match != m {
+			t.Errorf("%s: %v %+v", p.hash, ok, rec)
+		}
+	}
+	ls := rep.Runs[0].ProwlarrLane
+	if ls.GroupSearches != 1 || ls.GroupHits != 2 || ls.NameSearches != 2 || ls.Converted != 3 || ls.HandedBack != 1 || ls.Posts != 4 {
+		t.Errorf("lane %+v", ls)
+	}
+	_, s := refsOf(t, state)
+	if !s.Parked(postID("hashE4")) || rep.PostsLeft != 1 {
+		t.Errorf("E4 parked %v, left %d", s.Parked(postID("hashE4")), rep.PostsLeft)
+	}
+	if err := checkStoreFiles(state, posts); err != nil {
+		t.Error(err)
+	}
+}
+
+// A stop with both lanes running: what was filed is whole, the rest parked and unrecorded, and
+// a rerun converts it all.
+func TestLanesStopAndResume(t *testing.T) {
+	f := newFake(t)
+	posts := manyPosts(10, f)
+	state := writeState(t, posts)
+	for _, p := range posts[5:] {
+		prRelease(f, p.name, p, p.size)
+	}
+	o := testOptions(t, f, state)
+	o.prowlarrLane, o.prowlarrInflight = true, 2
+	o.searchPace = 20 * time.Millisecond
+	o.stopSignaled = &atomic.Bool{}
+	var n atomic.Int32
+	o.layout = func(ctx context.Context, files []usenet.NZBFile, name string) (*usenet.Release, error) {
+		if n.Add(1) == 3 {
+			o.stopSignaled.Store(true)
+		}
+		time.Sleep(10 * time.Millisecond)
+		return fakeLayout(ctx, files, name)
+	}
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkStoreFiles(state, posts); err != nil {
+		t.Error(err)
+	}
+	rep := loadTestReport(t, o.report)
+	_, s := refsOf(t, state)
+	recorded := 0
+	for _, p := range posts {
+		rec, ok := rep.last(postID(p.hash))
+		if ok {
+			recorded++
+		}
+		if ok != !s.Parked(postID(p.hash)) || (ok && !converted(rec.Outcome)) {
+			t.Errorf("%s: recorded %v %+v, parked %v", p.hash, ok, rec, s.Parked(postID(p.hash)))
+		}
+	}
+	if r := rep.Runs[0]; r.Stopped != "signal" || recorded == len(posts) || recorded < 3 {
+		t.Errorf("run %+v, %d recorded", r, recorded)
+	}
+	o2 := testOptions(t, f, state)
+	o2.prowlarrLane, o2.prowlarrInflight = true, 2
+	if err := runMain(context.Background(), o2); err != nil {
+		t.Fatal(err)
+	}
+	rep = loadTestReport(t, o.report)
+	if rep.PostsLeft != 0 || rep.Totals[outConverted]+rep.Totals[outConvertedProwlarr] != len(posts) {
+		t.Errorf("resume: totals %v, left %d", rep.Totals, rep.PostsLeft)
+	}
+	if err := checkStoreFiles(state, posts); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestClaimsMeetOnce(t *testing.T) {
+	var gs []group
+	for i := 0; i < 50; i++ {
+		gs = append(gs, group{posts: []usenetstore.Post{{ID: fmt.Sprint(i)}}})
+	}
+	cl := newClaims(gs, 1)
+	var mu sync.Mutex
+	seen := map[string]int{}
+	backHad40 := false
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for u := cl.takeFront(); u != nil; u = cl.takeFront() {
+			mu.Lock()
+			seen[u.posts[0].ID]++
+			mu.Unlock()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		defer cl.laneDone()
+		for u := cl.takeBack(); u != nil; u = cl.takeBack() {
+			mu.Lock()
+			seen[u.posts[0].ID]++
+			mu.Unlock()
+			if u.posts[0].ID == "40" {
+				backHad40 = true
+				cl.giveBack("", u.posts, map[string]string{"40": "none"})
+			}
+		}
+	}()
+	wg.Wait()
+	for i := 0; i < 50; i++ {
+		want := 1
+		if i == 40 && backHad40 {
+			want = 2 // the Prowlarr lane, then the Easynews lane
+		}
+		if seen[fmt.Sprint(i)] != want {
+			t.Errorf("unit %d taken %d times", i, seen[fmt.Sprint(i)])
+		}
 	}
 }

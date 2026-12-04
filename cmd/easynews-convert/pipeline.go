@@ -20,6 +20,9 @@ type job struct {
 	files []usenet.NZBFile
 	fail  *failure // Easynews gave no release: not found, a bad NZB, an error, an abort
 	err   error    // wraps errAbort: the run stops
+	// prowlarrTried: the Prowlarr lane found nothing to file, so the Easynews lane does not
+	// ask Prowlarr again.
+	prowlarrTried bool
 }
 
 // Queue sizes between the stages. A queued post is only memory: on a stop it is dropped,
@@ -29,7 +32,9 @@ const (
 	workQueue = 32  // NZBs waiting for an NNTP worker
 )
 
-// pipeline runs the posts through three stages, each its own goroutine(s):
+// pipeline runs the posts through two lanes (see claims): the Easynews lane, three stages
+// each its own goroutine(s), and the Prowlarr lane, c.prWorkers goroutines each working on
+// one group at a time (prowlarrUnit). The Easynews lane's stages:
 //
 //   - the searcher finds the posts on Easynews, on the search pacer: one search for all the
 //     posts of a show season (groupPosts), and a search of its own for each post that one
@@ -49,9 +54,14 @@ const (
 // their end. ctx cancelled interrupts those too. It returns why the run ended: "done",
 // "signal", "interrupted" or "stopped: <why>".
 func (c *converter) pipeline(ctx context.Context, todo []usenetstore.Post, workers int, stop *atomic.Bool,
-	st *searchStats, newRec func(usenetstore.Post) record, done func(*job)) string {
+	st *searchStats, lst *laneStats, newRec func(usenetstore.Post) record, done func(*job)) string {
 	feedCtx, cancelFeed := context.WithCancel(ctx)
 	defer cancelFeed()
+	pWorkers := 0
+	if c.prowlarrLane && c.pr != nil {
+		pWorkers = max(c.prWorkers, 1)
+	}
+	cl := newClaims(groupPosts(todo, c.dateBy), pWorkers)
 	var halted atomic.Bool
 	var whyMu sync.Mutex
 	why := ""
@@ -63,6 +73,7 @@ func (c *converter) pipeline(ctx context.Context, todo []usenetstore.Post, worke
 		whyMu.Unlock()
 		halted.Store(true)
 		cancelFeed()
+		cl.close()
 	}
 	stopped := func() bool {
 		if halted.Load() {
@@ -108,13 +119,21 @@ func (c *converter) pipeline(ctx context.Context, todo []usenetstore.Post, worke
 	}
 
 	producers.Add(1)
-	go func() { // the searcher
+	go func() { // the searcher: the Easynews lane, from the start of the queue
 		defer producers.Done()
 		defer close(toNZB)
-		for _, g := range groupPosts(todo, c.dateBy) {
+		if !c.easynewsLane {
+			return
+		}
+		for {
 			if stopped() {
 				return
 			}
+			u := cl.takeFront()
+			if u == nil {
+				return
+			}
+			g := group{query: u.query, posts: u.posts}
 			var rows []row
 			listed := false
 			if g.query != "" {
@@ -142,6 +161,9 @@ func (c *converter) pipeline(ctx context.Context, todo []usenetstore.Post, worke
 					return
 				}
 				j := &job{p: p, rec: newRec(p), t0: time.Now()}
+				if note, ok := u.notes[p.ID]; ok {
+					j.prowlarrTried, j.rec.Prowlarr = true, "prowlarr lane: "+note
+				}
 				if hit, how, ok := match(rows, p); listed && ok {
 					j.hit = hit
 					j.rec.Match, j.rec.Posted = "group, "+how, hit.Posted
@@ -214,6 +236,21 @@ func (c *converter) pipeline(ctx context.Context, todo []usenetstore.Post, worke
 				}
 				c.process(ctx, j)
 				results <- j
+			}
+		}()
+	}
+
+	for i := 0; i < pWorkers; i++ {
+		producers.Add(1)
+		go func() { // the Prowlarr lane, from the end of the queue
+			defer producers.Done()
+			defer cl.laneDone()
+			for !stopped() {
+				u := cl.takeBack()
+				if u == nil {
+					return
+				}
+				c.prowlarrUnit(feedCtx, ctx, u, newRec, lst, func(j *job) { results <- j }, cl)
 			}
 		}()
 	}
