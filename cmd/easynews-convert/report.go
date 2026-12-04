@@ -64,7 +64,9 @@ type run struct {
 	DryRun    bool      `json:"dry_run,omitempty"`
 	Stopped   string    `json:"stopped"` // done, signal, or why the run stopped early
 	PostsLeft int       `json:"posts_left"`
-	Notes     []string  `json:"notes,omitempty"`
+	// Pacing is each kind of Easynews request this run sent: spacing, requests, 429s, gaps.
+	Pacing map[string]pacing `json:"pacing,omitempty"`
+	Notes  []string          `json:"notes,omitempty"`
 }
 
 type refile struct {

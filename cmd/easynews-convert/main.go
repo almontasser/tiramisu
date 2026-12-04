@@ -42,6 +42,15 @@ import (
 	"tiramisu/internal/usenetstore"
 )
 
+// Easynews request spacing. Only 4 s was known to work before this tool's own measurement
+// (64 unpaced searches got HTTP 429 on 2026-12-03, the same searches 4 s apart none).
+const (
+	safePace          = 4 * time.Second
+	defaultSearchPace = 4 * time.Second
+	defaultNZBPace    = 4 * time.Second
+	minSearchPace     = 2 * time.Second
+)
+
 type options struct {
 	state        string
 	report       string
@@ -53,7 +62,9 @@ type options struct {
 	readIDs      []string
 	publicIP     string
 	retryFailed  bool
-	pace         time.Duration
+	searchPace   time.Duration
+	nzbPace      time.Duration
+	safePace     time.Duration // the spacing a 429 sets a kind back to, and Prowlarr's
 	max429       int
 	backoffs     []time.Duration // sonarrBackoffs; tests shorten them
 	easynewsURL  string
@@ -125,8 +136,11 @@ func parseFlags(args []string) (*options, error) {
 	fs.StringVar(&o.snapshot, "snapshot", "", "no conversion: write what the minimal build's store lists of STATE (id, name, size, parked) to this file, after loading every served layout, and exit")
 	fs.BoolVar(&o.retryFailed, "retry-failed", false, "try again the posts an earlier run found gone, of another size, missing articles or not readable in place")
 	// Measured on this account on 2026-12-03 through jf-vpn: 64 unpaced searches got HTTP
-	// 429, the same searches 4 s apart got none.
-	fs.DurationVar(&o.pace, "pace", 4*time.Second, "at most one Easynews request (search or dl-nzb) per this interval; never lower it")
+	// 429, the same searches 4 s apart got none. safePace is that 4 s: a 429 on either kind
+	// sets that kind back to it for the rest of the run.
+	o.safePace = safePace
+	fs.DurationVar(&o.searchPace, "search-pace", defaultSearchPace, "at most one Easynews search per this interval")
+	fs.DurationVar(&o.nzbPace, "nzb-pace", defaultNZBPace, "at most one Easynews dl-nzb per this interval")
 	// A 429 without Retry-After waits Sonarr's escalating back-off (sonarrBackoffs); the run
 	// stops only once the last step, 24 h, was answered 429 too.
 	o.backoffs = sonarrBackoffs
@@ -162,8 +176,11 @@ func parseFlags(args []string) (*options, error) {
 	if o.report == "" {
 		o.report = filepath.Join(filepath.Dir(filepath.Clean(o.state)), "easynews-convert-report.json")
 	}
-	if o.pace < 4*time.Second {
-		return nil, fmt.Errorf("--pace %s: Easynews answered 429 below 4 s", o.pace)
+	if o.searchPace < minSearchPace {
+		return nil, fmt.Errorf("--search-pace %s: unpaced searches drew 429s, and nothing under %s was measured", o.searchPace, minSearchPace)
+	}
+	if o.nzbPace < 0 {
+		return nil, fmt.Errorf("--nzb-pace %s: negative", o.nzbPace)
 	}
 	if only != "" {
 		o.only = map[string]bool{}
@@ -208,7 +225,11 @@ func runMain(ctx context.Context, o *options) error {
 	r := run{Started: time.Now().UTC(), Limit: o.limit, Only: o.onlyList, DryRun: o.dryRun, Notes: notes}
 	runNo := len(rep.Runs) + 1
 
+	var en *easynews
 	finish := func(stopped string) error {
+		if en != nil {
+			r.Pacing = map[string]pacing{"search": en.searchPace.stats(), "dl-nzb": en.nzbPace.stats()}
+		}
 		r.Ended = time.Now().UTC()
 		r.Seconds = r.Ended.Sub(r.Started).Seconds()
 		r.Stopped = stopped
@@ -256,13 +277,14 @@ func runMain(ctx context.Context, o *options) error {
 		o.check = func(ctx context.Context, rel *usenet.Release) error { return usenetstore.CheckRelease(ctx, ss, rel) }
 	}
 
+	en = &easynews{base: strings.TrimRight(o.easynewsURL, "/"), user: o.envUser, pass: o.envPass, hc: o.httpClient,
+		searchPace: newPacer("search", o.searchPace), nzbPace: newPacer("dl-nzb", o.nzbPace), safe: o.safePace,
+		backoffs: o.backoffs, max429: o.max429, logf: logf}
 	c := &converter{store: store, layout: o.layout, check: o.check, tries: o.checkTries, retryWait: o.checkWait,
-		maxGrabs: o.maxGrabs, dryRun: o.dryRun, now: time.Now, logf: logf,
-		en: &easynews{base: strings.TrimRight(o.easynewsURL, "/"), user: o.envUser, pass: o.envPass, hc: o.httpClient,
-			pace: newPacer(o.pace), backoffs: o.backoffs, max429: o.max429, logf: logf}}
+		maxGrabs: o.maxGrabs, dryRun: o.dryRun, now: time.Now, logf: logf, en: en}
 	if !o.noProwlarr && o.prowlarrKey != "" {
 		pr := &prowlarrSearch{base: strings.TrimRight(o.prowlarrURL, "/"), key: o.prowlarrKey, tag: o.prowlarrTag,
-			hc: o.httpClient, pace: newPacer(o.pace), fetch: prowlarr.FetchNZB}
+			hc: o.httpClient, pace: newPacer("prowlarr", o.safePace), fetch: prowlarr.FetchNZB}
 		if names, err := pr.load(ctx); err != nil {
 			logf("prowlarr: %v: no fallback this run", err)
 			r.Notes = append(r.Notes, "no Prowlarr fallback: "+err.Error())

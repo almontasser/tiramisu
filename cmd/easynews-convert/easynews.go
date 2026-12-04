@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,17 +26,23 @@ var errInconclusive = errors.New("inconclusive Easynews answer")
 // errAbort stops the run: the account was refused (401, 403) or Easynews kept answering 429.
 var errAbort = errors.New("run stopped")
 
-// pacer spaces requests at least every apart, across every caller.
+// pacer spaces requests of one kind at least every apart, across every caller, and keeps
+// what the report shows of them: when each went out and how many were answered 429.
 type pacer struct {
+	name  string
 	every time.Duration
+	start time.Duration // every as the run began
 	mu    sync.Mutex
-	last  time.Time
+	last  time.Time // when the last reserved request goes out
 	now   func() time.Time
 	sleep func(ctx context.Context, d time.Duration) error
+	sent  []time.Time
+	n429  int
+	first int // 1-based number of the request first answered 429; 0 for none
 }
 
-func newPacer(every time.Duration) *pacer {
-	return &pacer{every: every, now: time.Now, sleep: sleepCtx}
+func newPacer(name string, every time.Duration) *pacer {
+	return &pacer{name: name, every: every, start: every, now: time.Now, sleep: sleepCtx}
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {
@@ -51,17 +59,77 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// wait returns when the next request may go.
+// wait returns when the next request may go. Each caller reserves its own slot, so a caller
+// that sleeps does not hold the lock.
 func (p *pacer) wait(ctx context.Context) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	now := p.now()
+	at := now
 	if !p.last.IsZero() {
-		if err := p.sleep(ctx, p.last.Add(p.every).Sub(p.now())); err != nil {
-			return err
+		if next := p.last.Add(p.every); next.After(now) {
+			at = next
 		}
 	}
-	p.last = p.now()
+	p.last = at
+	p.mu.Unlock()
+	if err := p.sleep(ctx, at.Sub(now)); err != nil {
+		return err
+	}
+	p.mu.Lock()
+	p.sent = append(p.sent, p.now())
+	p.mu.Unlock()
 	return nil
+}
+
+// got429 counts a 429 answer to the last request.
+func (p *pacer) got429() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.n429++
+	if p.first == 0 {
+		p.first = len(p.sent)
+	}
+}
+
+// slowTo raises the spacing to d for the rest of the run; it never lowers it.
+func (p *pacer) slowTo(d time.Duration) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.every >= d {
+		return false
+	}
+	p.every = d
+	return true
+}
+
+// pacing is what the report shows of one kind of request in one run.
+type pacing struct {
+	Spacing   float64 `json:"spacing_s"`       // the spacing the run began with
+	Final     float64 `json:"final_spacing_s"` // after any 429
+	Requests  int     `json:"requests"`
+	Got429    int     `json:"answers_429"`
+	First429  int     `json:"first_429_at,omitempty"` // the request number
+	MinGap    float64 `json:"min_gap_s,omitempty"`    // achieved gaps between requests
+	MedianGap float64 `json:"median_gap_s,omitempty"`
+	Seconds   float64 `json:"seconds"` // from the first request to the last
+}
+
+func (p *pacer) stats() pacing {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := pacing{Spacing: p.start.Seconds(), Final: p.every.Seconds(), Requests: len(p.sent), Got429: p.n429, First429: p.first}
+	if len(p.sent) < 2 {
+		return out
+	}
+	gaps := make([]float64, 0, len(p.sent)-1)
+	for i := 1; i < len(p.sent); i++ {
+		gaps = append(gaps, p.sent[i].Sub(p.sent[i-1]).Seconds())
+	}
+	sort.Float64s(gaps)
+	round := func(x float64) float64 { return math.Round(x*1000) / 1000 }
+	out.MinGap, out.MedianGap = round(gaps[0]), round(gaps[len(gaps)/2])
+	out.Seconds = round(p.sent[len(p.sent)-1].Sub(p.sent[0]).Seconds())
+	return out
 }
 
 // row is one search hit, the fields the converter reads. Sig is what dl-nzb needs: never
@@ -78,15 +146,19 @@ type row struct {
 	Sig      string
 }
 
-// easynews talks to the members API: the solr search and dl-nzb, both paced.
+// easynews talks to the members API: the solr search and dl-nzb, each kind on its own pacer.
 type easynews struct {
 	base       string
 	user, pass string
 	hc         *http.Client
-	pace       *pacer
-	backoffs   []time.Duration // the nth 429 in a row without Retry-After waits backoffs[n-1] (the last one past the end)
-	max429     int             // 429s in a row on one request that stop the run
-	logf       func(format string, args ...any)
+	searchPace *pacer
+	nzbPace    *pacer
+	// safe is the one spacing known to draw no 429 (4 s, measured on searches on 2026-12-03):
+	// a 429 on either kind sets that kind's pacer back to it for the rest of the run.
+	safe     time.Duration
+	backoffs []time.Duration // the nth 429 in a row without Retry-After waits backoffs[n-1] (the last one past the end)
+	max429   int             // 429s in a row on one request that stop the run
+	logf     func(format string, args ...any)
 }
 
 // requestTimeout bounds one Easynews request: the sample's searches took up to 8.6 s and its
@@ -100,13 +172,14 @@ const requestTimeout = 60 * time.Second
 var sonarrBackoffs = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute,
 	time.Hour, 3 * time.Hour, 6 * time.Hour, 12 * time.Hour, 24 * time.Hour}
 
-// do sends one request built by build, paced, and returns the body of a 200. A 429 waits for
-// Retry-After (or the escalating e.backoffs) and asks again at the same pace, up to e.max429 times in a row; a
-// timeout or a network error is asked once more. 401 and 403 stop the run.
-func (e *easynews) do(ctx context.Context, what string, build func(ctx context.Context) (*http.Request, error)) ([]byte, error) {
+// do sends one request built by build, on pace, and returns the body of a 200. A 429 waits
+// for Retry-After (or the escalating e.backoffs), sets pace back to e.safe for the rest of the
+// run and asks again, up to e.max429 times in a row; a timeout or a network error is asked
+// once more. 401 and 403 stop the run.
+func (e *easynews) do(ctx context.Context, what string, pace *pacer, build func(ctx context.Context) (*http.Request, error)) ([]byte, error) {
 	n429, netErrs := 0, 0
 	for {
-		if err := e.pace.wait(ctx); err != nil {
+		if err := pace.wait(ctx); err != nil {
 			return nil, err
 		}
 		body, status, retryAfter, err := e.once(ctx, build)
@@ -121,6 +194,7 @@ func (e *easynews) do(ctx context.Context, what string, build func(ctx context.C
 		case status == http.StatusOK:
 			return body, nil
 		case status == http.StatusTooManyRequests:
+			pace.got429()
 			if n429++; n429 > e.max429 {
 				return nil, fmt.Errorf("easynews %s: %d answers 429 in a row: %w", what, n429, errAbort)
 			}
@@ -131,6 +205,9 @@ func (e *easynews) do(ctx context.Context, what string, build func(ctx context.C
 			e.logf("[easynews] %s: 429, waiting %s before asking again", what, wait)
 			if err := sleepCtx(ctx, wait); err != nil {
 				return nil, err
+			}
+			if pace.slowTo(e.safe) {
+				e.logf("[easynews] %s: spacing set back to %s for the rest of the run", pace.name, e.safe)
 			}
 		case status == http.StatusUnauthorized || status == http.StatusForbidden:
 			return nil, fmt.Errorf("easynews %s: HTTP %d: %w", what, status, errAbort)
@@ -195,7 +272,7 @@ func (e *easynews) search(ctx context.Context, query string) ([]row, error) {
 		"fty[]": {"VIDEO"}, "pby": {"250"},
 	}
 	for attempt := 0; ; attempt++ {
-		body, err := e.do(ctx, "search", func(ctx context.Context) (*http.Request, error) {
+		body, err := e.do(ctx, "search", e.searchPace, func(ctx context.Context) (*http.Request, error) {
 			return http.NewRequestWithContext(ctx, http.MethodGet, e.base+"/2.0/search/solr-search/?"+q.Encode(), nil)
 		})
 		if err != nil {
@@ -249,7 +326,7 @@ func decodeRows(body []byte) ([]row, error) {
 // the key "0&sig=<sig>". Without the sig the NZB comes back empty.
 func (e *easynews) nzb(ctx context.Context, r row) ([]byte, error) {
 	form := nzbForm(r)
-	return e.do(ctx, "dl-nzb", func(ctx context.Context) (*http.Request, error) {
+	return e.do(ctx, "dl-nzb", e.nzbPace, func(ctx context.Context) (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.base+"/2.0/api/dl-nzb", strings.NewReader(form))
 		if err == nil {
 			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")

@@ -111,6 +111,7 @@ type fake struct {
 	answers  []int                       // queued statuses for the next Easynews requests
 	empty    int                         // empty search bodies to send
 	times    []time.Time                 // every Easynews request
+	byKind   map[string][]time.Time      // "search" or "dl-nzb" -> its requests
 	nzbAsked []url.Values
 	// Prowlarr
 	prResults map[string][]map[string]any // query -> results
@@ -126,7 +127,7 @@ func nzbDoc(subject string) string {
 }
 
 func newFake(t *testing.T) *fake {
-	f := &fake{t: t, searches: map[string][]map[string]any{}, nzbs: map[string]string{},
+	f := &fake{t: t, searches: map[string][]map[string]any{}, nzbs: map[string]string{}, byKind: map[string][]time.Time{},
 		prResults: map[string][]map[string]any{}, prNZB: map[string]string{}}
 	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.srv.Close)
@@ -146,6 +147,11 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f.times = append(f.times, time.Now())
+	kind := "search"
+	if r.URL.Path == "/2.0/api/dl-nzb" {
+		kind = "dl-nzb"
+	}
+	f.byKind[kind] = append(f.byKind[kind], time.Now())
 	if u, p, ok := r.BasicAuth(); !ok || u != "user" || p != "pass" {
 		w.WriteHeader(http.StatusUnauthorized)
 		return
@@ -260,7 +266,7 @@ func writeState(t *testing.T, posts []fakePost) string {
 
 func testOptions(t *testing.T, f *fake, state string) *options {
 	return &options{state: state, report: filepath.Join(filepath.Dir(state), "report.json"),
-		pace: 30 * time.Millisecond, backoffs: []time.Duration{10 * time.Millisecond}, max429: 2,
+		searchPace: 30 * time.Millisecond, nzbPace: 30 * time.Millisecond, safePace: 30 * time.Millisecond, backoffs: []time.Duration{10 * time.Millisecond}, max429: 2,
 		easynewsURL: f.srv.URL, prowlarrURL: f.srv.URL + "/prowlarr", prowlarrTag: "tiramisu", maxGrabs: 2,
 		checkTries: 2, checkWait: time.Millisecond, skipIPCheck: true,
 		logger: log.New(io.Discard, "", 0), stdout: io.Discard, httpClient: f.srv.Client(),
@@ -393,10 +399,12 @@ func TestRunConvertsUnderTheOldIDs(t *testing.T) {
 	if len(f.prFetched) != 1 || f.prFetched[0] != "/prowlarr/nzb/d" {
 		t.Errorf("prowlarr fetched %v", f.prFetched)
 	}
-	// Paced.
-	for i := 1; i < len(f.times); i++ {
-		if d := f.times[i].Sub(f.times[i-1]); d < 29*time.Millisecond {
-			t.Errorf("Easynews requests %d and %d %s apart", i-1, i, d)
+	// Each kind paced on its own.
+	for kind, times := range f.byKind {
+		for i := 1; i < len(times); i++ {
+			if d := times[i].Sub(times[i-1]); d < 29*time.Millisecond {
+				t.Errorf("Easynews %s requests %d and %d %s apart", kind, i-1, i, d)
+			}
 		}
 	}
 	if rep.Totals[outConverted] != 3 || rep.Totals[outConvertedProwlarr] != 1 || len(rep.NotConverted) != 3 || rep.PostsLeft != 3 {
@@ -558,8 +566,11 @@ func TestUnauthorizedStops(t *testing.T) {
 
 // The --pace floor holds.
 func TestPaceFloor(t *testing.T) {
-	if _, err := parseFlags([]string{"--pace", "3s", "/x/STATE"}); err == nil {
-		t.Error("--pace 3s accepted")
+	if _, err := parseFlags([]string{"--search-pace", "1s", "/x/STATE"}); err == nil {
+		t.Error("--search-pace 1s accepted")
+	}
+	if _, err := parseFlags([]string{"--nzb-pace", "-1s", "/x/STATE"}); err == nil {
+		t.Error("--nzb-pace -1s accepted")
 	}
 	o, err := parseFlags([]string{"--only", "AB, cd", "/x/STATE"})
 	if err != nil || o.report != "/x/easynews-convert-report.json" || len(o.onlyList) != 2 || o.onlyList[0] != "ab" {
@@ -682,5 +693,78 @@ func TestStopSignalResumes(t *testing.T) {
 	rep = loadTestReport(t, o.report)
 	if rec, _ := rep.last(postID("hashB")); rec.Outcome != outConverted || rep.Runs[1].Processed != 1 || rep.PostsLeft != 0 {
 		t.Errorf("resume: B %+v, run %+v", rec, rep.Runs[1])
+	}
+}
+
+// A 429 on one kind sets only that kind back to the safe spacing, after the back-off, and the
+// pacing stats count it.
+func TestA429SlowsOnlyItsKind(t *testing.T) {
+	var mu sync.Mutex
+	var searchTimes, nzbTimes []time.Time
+	n := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.URL.Path == "/2.0/api/dl-nzb" {
+			nzbTimes = append(nzbTimes, time.Now())
+			if n++; n == 2 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			io.WriteString(w, nzbDoc("x size=1"))
+			return
+		}
+		searchTimes = append(searchTimes, time.Now())
+		io.WriteString(w, `{"data":[]}`)
+	}))
+	defer srv.Close()
+	en := &easynews{base: srv.URL, user: "u", pass: "p", hc: srv.Client(),
+		searchPace: newPacer("search", 5*time.Millisecond), nzbPace: newPacer("dl-nzb", 5*time.Millisecond),
+		safe: 80 * time.Millisecond, backoffs: []time.Duration{time.Millisecond}, max429: 3, logf: t.Logf}
+	ctx := context.Background()
+	for i := 0; i < 4; i++ {
+		if _, err := en.nzb(ctx, row{Hash: "h", Filename: "f", Ext: ".mkv"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := en.search(ctx, "q"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// dl-nzb: 1 ok, 2 429, 3 (the retry) and on at 80 ms at least.
+	for i := 3; i < len(nzbTimes); i++ {
+		if d := nzbTimes[i].Sub(nzbTimes[i-1]); d < 79*time.Millisecond {
+			t.Errorf("dl-nzb %d after the 429: %s after the one before", i, d)
+		}
+	}
+	ns, ss := en.nzbPace.stats(), en.searchPace.stats()
+	if ns.Requests != 5 || ns.Got429 != 1 || ns.First429 != 2 || ns.Final != 0.08 || ns.Spacing != 0.005 {
+		t.Errorf("dl-nzb stats %+v", ns)
+	}
+	if ss.Requests != 4 || ss.Got429 != 0 || ss.Final != 0.005 {
+		t.Errorf("search stats %+v", ss)
+	}
+	if len(searchTimes) != 4 {
+		t.Fatalf("%d searches", len(searchTimes))
+	}
+}
+
+// The pacer holds its spacing across callers and reports the gaps it achieved.
+func TestPacerSpacesCallers(t *testing.T) {
+	p := newPacer("x", 20*time.Millisecond)
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p.wait(context.Background())
+		}()
+	}
+	wg.Wait()
+	st := p.stats()
+	if st.Requests != 5 || st.MinGap < 0.019 || st.Seconds < 0.079 {
+		t.Errorf("stats %+v", st)
+	}
+	if p.slowTo(10 * time.Millisecond) {
+		t.Error("slowTo lowered the spacing")
 	}
 }
