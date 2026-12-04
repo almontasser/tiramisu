@@ -1,6 +1,7 @@
 package prowlarr
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -294,6 +295,9 @@ func (c *Client) search(ctx context.Context, q Query) (results []ProwlarrResult,
 			}
 			if at, dup := seen[key]; dup {
 				results[at].FoundByID = results[at].FoundByID || r.FoundByID
+				// The ids another indexer tagged the release with decide whose it is: kept too.
+				k := &results[at]
+				k.ImdbID, k.TmdbID, k.TvdbID = cmp.Or(k.ImdbID, r.ImdbID), cmp.Or(k.TmdbID, r.TmdbID), cmp.Or(k.TvdbID, r.TvdbID)
 				continue
 			}
 			seen[key] = len(results)

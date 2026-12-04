@@ -74,9 +74,21 @@ func TestFilmTail(t *testing.T) {
 		{"Ghost Soldier (2026) 1080p HC DCPRip AAC5 1 [Ukr Dub]", "Ghost Soldier", 2026, ") 1080p HC DCPRip AAC5 1 [Ukr Dub]"},
 		{"Other.Film.2018.HDCAM.x264", "Cam", 2018, "2018.HDCAM.x264"},
 		{"[Grp] Other Film HDCAM", "Cam", 2018, "Other Film HDCAM"},
+		{"Cam", "Cam", 2018, ""},
+		{"Cam.mkv", "Cam", 2018, ""},
 	} {
 		if got := FilmTail(tc.name, []string{tc.title}, tc.year); got != tc.want {
 			t.Errorf("FilmTail(%q) = %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+// Radarr's WrongYear: the film's title with another year, which SecondaryYear might accept.
+func TestMovieTitleMatchWrongYear(t *testing.T) {
+	if end, wrong := MovieTitleMatch("Cam.2019.1080p.WEB", []string{"Cam"}, 2018); end >= 0 || !wrong {
+		t.Errorf("Cam 2019 for Cam 2018: end %d wrong year %v", end, wrong)
+	}
+	if _, wrong := MovieTitleMatch("Other.2019.1080p.WEB", []string{"Cam"}, 2018); wrong {
+		t.Error("another title read as a wrong year")
 	}
 }

@@ -1033,12 +1033,19 @@ func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title strin
 			torrents++
 		}
 	}
-	return e.filterMovieStreams(streams, ref), streamSearch{
+	passed := e.filterMovieStreams(streams, ref)
+	// A refusal by name that may have been the film's (TMDB unanswered, or only the year
+	// differed) leaves the search unable to condemn the film.
+	inconclusive := ref.inconclusive()
+	if inconclusive {
+		e.logger.Printf("[MovieSync] %s: releases were refused by a name check that may be wrong (TMDB titles missing, or a year off): the search is not conclusive", title)
+	}
+	return passed, streamSearch{
 		HadRaw:   torrents > 0,
 		Raw:      len(streams),
 		RawBy:    rawBy,
 		Complete: prowlarrOK && torrentioOK,
-		Strict:   e.prowlarr != nil && prowlarrStrict && prowlarrOK && torrentioOK,
+		Strict:   e.prowlarr != nil && prowlarrStrict && prowlarrOK && torrentioOK && !inconclusive,
 	}, nil
 }
 

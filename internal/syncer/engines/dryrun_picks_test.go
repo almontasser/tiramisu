@@ -182,6 +182,8 @@ func TestFilmRefTakesTMDBTitles(t *testing.T) {
 		switch r.URL.Path {
 		case "/find/tt9":
 			fmt.Fprint(w, `{"movie_results":[{"id":5}]}`)
+		case "/find/tt8":
+			http.Error(w, "refused", http.StatusForbidden)
 		case "/movie/5":
 			fmt.Fprint(w, `{"title":"The Child","original_title":"The Child","alternative_titles":{"titles":[{"title":"Child"}]},
 				"translations":{"translations":[{"data":{"title":"Il bambino"}},{"data":{"title":""}}]}}`)
@@ -201,6 +203,14 @@ func TestFilmRefTakesTMDBTitles(t *testing.T) {
 	}
 	if c, why := m.classifyFilmStream(torrentStream("Il.bambino.1080p.NF.WEB-DL.MULTi.DDP5.1.H.264-GRP", "1080p", 200, 6), ref); c == nil {
 		t.Errorf("Il bambino refused: %s (titles %v)", why, ref.titles)
+	}
+	if ref.inconclusive() {
+		t.Error("a search with TMDB's titles is inconclusive")
+	}
+	// TMDB not answering leaves the title alone, and the search unable to condemn the film.
+	filmTitleCache.Delete("tt8")
+	if ref := m.filmRef(context.Background(), "tt8", "The Child", 2026); !ref.inconclusive() {
+		t.Error("a search without TMDB's titles is conclusive")
 	}
 }
 
@@ -222,5 +232,35 @@ func TestTVRemuxIsScoredDown(t *testing.T) {
 	}
 	if e.weights.Remux != -1000 {
 		t.Errorf("default tv remux %d", e.weights.Remux)
+	}
+}
+
+// A name refusal that may have refused the film's own release never condemns it: a dead film
+// whose only torrents carry its title with another year (Radarr's SecondaryYear is not ported)
+// keeps its stub, while one whose only torrents are another film's is dropped as before.
+func TestDeadFilmKeptWhenOnlyTheYearDiffers(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kept bool
+	}{
+		{"Film.2021.1080p.BluRay.x264-GRP", true},
+		{"Another.Film.2020.1080p.BluRay.x264-GRP", false},
+	} {
+		p := newP12Prowlarr(t, func(ix int, _ map[string][]string) []map[string]any {
+			if ix == 2 {
+				return []map[string]any{torrentItem(1, tc.name, 6)}
+			}
+			return nil
+		})
+		dir := t.TempDir()
+		stub := filepath.Join(dir, "Film_2020_1080p_abcdef12.mkv")
+		os.WriteFile(stub, []byte(`{}`), 0o644)
+		e := p12MovieSync(t, p, &scriptedUsenet{names: map[string]string{}, errs: map[string]error{}}, dir)
+		e.usenetRun = false
+		e.deadTitles["tt1"] = true
+		e.evaluateTitle(context.Background(), "tt1", "Film", "2020", 2020, movieFile{path: stub, hash: "abcdef12"}, map[string]bool{})
+		if _, err := os.Stat(stub); (err == nil) != tc.kept {
+			t.Errorf("%s: stub kept=%v, want %v", tc.name, err == nil, tc.kept)
+		}
 	}
 }

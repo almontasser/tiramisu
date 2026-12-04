@@ -33,6 +33,7 @@ var (
 	reYearToken     = regexp.MustCompile(`^(?:1[89]|20)\d{2}$`)
 	reResToken      = regexp.MustCompile(`^(?:(?:480|540|576|720|1080|2160)[pi]|4k|uhd)$`)
 	umlauts         = strings.NewReplacer("ä", "ae", "ö", "oe", "ü", "ue", "ß", "ss")
+	videoExts       = map[string]bool{"mkv": true, "mp4": true, "avi": true, "m4v": true, "mov": true, "ts": true, "m2ts": true}
 )
 
 // LeadingGroupEnd is where a release name starts after its leading [group] tags.
@@ -88,8 +89,16 @@ func CleanMovieTitle(title string) string { return cleanMovieTitle(nameTokens(ti
 // name carries one, or -1 when the name is not the film's (Radarr's rule, above). titles are
 // every title the film goes by; year is its release year.
 func MovieTitleEnd(name string, titles []string, year int) int {
+	end, _ := MovieTitleMatch(name, titles, year)
+	return end
+}
+
+// MovieTitleMatch is MovieTitleEnd, and wrongYear says the name carries one of the titles
+// followed by another year: Radarr's WrongYear, which its SecondaryYear (not ported) may still
+// accept.
+func MovieTitleMatch(name string, titles []string, year int) (end int, wrongYear bool) {
 	if year <= 0 {
-		return -1
+		return -1, false
 	}
 	want := map[string]bool{}
 	for _, t := range titles {
@@ -98,7 +107,7 @@ func MovieTitleEnd(name string, titles []string, year int) int {
 		}
 	}
 	if len(want) == 0 {
-		return -1
+		return -1, false
 	}
 	start := LeadingGroupEnd(name)
 	toks := nameTokens(name[start:], start)
@@ -110,19 +119,22 @@ func MovieTitleEnd(name string, titles []string, year int) int {
 		case reYearToken.MatchString(w):
 			// "Blade.Runner.2049.2017": the title may hold a year, so every year is tried.
 			sawYear = true
-			if w == y && want[cleanMovieTitle(toks[:i])] {
-				return toks[i].end
+			if want[cleanMovieTitle(toks[:i])] {
+				if w == y {
+					return toks[i].end, false
+				}
+				wrongYear = true
 			}
 		case reResToken.MatchString(w):
 			// The title ends before the resolution at the latest. A name with a year that was
 			// not the film's is another film's.
 			if !sawYear && want[cleanMovieTitle(toks[:i])] {
-				return toks[i-1].end
+				return toks[i-1].end, false
 			}
-			return -1
+			return -1, wrongYear
 		}
 	}
-	return -1
+	return -1, wrongYear
 }
 
 // MovieLeads reports whether a release name is the film's: its title, then its year when the
@@ -141,6 +153,16 @@ func FilmTail(name string, titles []string, year int) string {
 	}
 	start := LeadingGroupEnd(name)
 	toks := nameTokens(name[start:], start)
+	// A name that is the title alone ("Cam", "Cam.mkv") has no tags.
+	bare := toks
+	if n := len(bare); n > 1 && videoExts[bare[n-1].word] {
+		bare = bare[:n-1]
+	}
+	for _, t := range titles {
+		if c := CleanMovieTitle(t); c != "" && c == cleanMovieTitle(bare) {
+			return ""
+		}
+	}
 	for i := 1; i < len(toks); i++ {
 		if reYearToken.MatchString(toks[i].word) {
 			return name[toks[i].start:]

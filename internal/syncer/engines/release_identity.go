@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"tiramisu/internal/catalog/tmdb"
 	"tiramisu/internal/library"
@@ -49,6 +50,11 @@ type filmRef struct {
 	tmdb   int
 	year   int
 	titles []string
+	// lookupFailed: TMDB did not answer, so titles holds the searched title alone. wrongYear: a
+	// release was refused only for its year (Radarr's SecondaryYear, not ported, may take it).
+	// Either way a refusal may be a release of the film: the search cannot condemn it.
+	lookupFailed bool
+	wrongYear    atomic.Bool
 }
 
 // owns reports whether a release is the film's, and by what: "imdb", "tmdb" or "title".
@@ -59,8 +65,15 @@ func (f *filmRef) owns(s prowlarr.Stream) (bool, string) {
 	case s.TmdbID > 0 && f.tmdb > 0:
 		return s.TmdbID == f.tmdb, "tmdb"
 	}
-	return library.MovieLeads(firstLine(s.Title), f.titles, f.year), "title"
+	end, wrongYear := library.MovieTitleMatch(firstLine(s.Title), f.titles, f.year)
+	if wrongYear {
+		f.wrongYear.Store(true)
+	}
+	return end >= 0, "title"
 }
+
+// inconclusive reports a search whose name refusals may have refused the film's own releases.
+func (f *filmRef) inconclusive() bool { return f.lookupFailed || f.wrongYear.Load() }
 
 // tail is the part of a release name after the film's title and year (library.FilmTail).
 func (f *filmRef) tail(name string) string {
@@ -94,6 +107,7 @@ func (e *MovieGoEngine) filmRef(ctx context.Context, imdbID, title string, year 
 	id, _, err := e.tmdb.FindMovie(ctx, imdbID)
 	if err != nil {
 		if !errors.Is(err, tmdb.ErrNotFound) {
+			ref.lookupFailed = true
 			e.logger.Printf("[TitleMatch] %s: TMDB did not answer (%v): matched by its title alone", title, err)
 		}
 		return ref
@@ -101,7 +115,7 @@ func (e *MovieGoEngine) filmRef(ctx context.Context, imdbID, title string, year 
 	titles, err := e.tmdb.MovieTitles(ctx, id)
 	if err != nil {
 		e.logger.Printf("[TitleMatch] %s: TMDB titles unavailable (%v): matched by its title alone", title, err)
-		ref.tmdb = id
+		ref.tmdb, ref.lookupFailed = id, true
 		return ref
 	}
 	filmTitleCache.Store(imdbID, filmTitles{tmdb: id, titles: titles})
