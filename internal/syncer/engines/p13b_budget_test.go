@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"tiramisu/internal/catalog/tmdb"
 	"tiramisu/internal/metadb"
 )
 
@@ -245,4 +246,49 @@ func TestFilmDropDeferredPastTheCap(t *testing.T) {
 		t.Errorf("the stub is gone: %v", err)
 	}
 
+}
+
+// The numbering table (design Q3) as the replacer and the syncs apply it to a row: a row whose
+// own file carries its key's number may be replaced; one whose file carries another number, or
+// none, or cannot be read, never is; in an absolute season (ONE PIECE S23) a row numbered past
+// every relative count may be, whatever its file says.
+func TestNumberingTable(t *testing.T) {
+	e := reaperEngine()
+	dir := t.TempDir()
+	files := map[string][]FileStat{}
+	e.releaseFiles = func(h string) (string, []FileStat, bool) { f, ok := files[h]; return "", f, ok }
+	agree, pa := stubOf(t, e, files, dir, "Show", 1, 1, "a000000000000000000000000000000000000001", "Show.S01E01.1080p.mkv")
+	differ, pd := stubOf(t, e, files, dir, "Show", 1, 2, "a000000000000000000000000000000000000002", "Show.S01E07.1080p.mkv")
+	none, pn := stubOf(t, e, files, dir, "Show", 1, 3, "a000000000000000000000000000000000000003", "Show Special.mkv")
+	unread, pu := stubOf(t, e, files, dir, "Show", 1, 4, "a000000000000000000000000000000000000004", "Show.S01E04.mkv")
+	delete(files, "a000000000000000000000000000000000000004")
+	for k, p := range map[string]string{agree: pa, differ: pd, none: pn, unread: pu} {
+		e.registry[k] = TVEpisodeEntry{Hash: "x", FilePath: p, Source: "api"}
+	}
+	e.deadEpisodeKeys = map[string]bool{agree: true, differ: true, none: true, unread: true}
+	if _, ok := e.claimChange(agree); !ok {
+		t.Error("an agreeing row was not replaced")
+	}
+	for _, k := range []string{differ, none, unread} {
+		if _, ok := e.claimChange(k); ok {
+			t.Errorf("%s was replaced", k)
+		}
+	}
+	// ONE PIECE S23 numbers from 1157; seasons count at most 61 episodes.
+	op, pp := stubOf(t, e, files, dir, "Op", 23, 1157, "b000000000000000000000000000000000000001", "One Piece S23E07.mkv")
+	e.registry[op] = TVEpisodeEntry{Hash: "y", FilePath: pp, Source: "api"}
+	e.deadEpisodeKeys[op] = true
+	if _, ok := e.claimChange(op); ok {
+		t.Fatal("a differing row of a season not known to be absolute was replaced")
+	}
+	e.absoluteOnly = map[int]int{23: maxRelativeCount(&tmdb.TVDetail{Seasons: []tmdb.Season{{SeasonNumber: 1, EpisodeCount: 61}, {SeasonNumber: 23, EpisodeCount: 40}}})}
+	if _, ok := e.claimChange(op); !ok {
+		t.Error("an absolute number past every relative count was refused")
+	}
+	low, pl := stubOf(t, e, files, dir, "Op", 23, 40, "b000000000000000000000000000000000000002", "One Piece S23E07.mkv")
+	e.registry[low] = TVEpisodeEntry{Hash: "z", FilePath: pl, Source: "api"}
+	e.deadEpisodeKeys[low] = true
+	if _, ok := e.claimChange(low); ok {
+		t.Error("a number within the relative counts was replaced in a season with a differing row")
+	}
 }

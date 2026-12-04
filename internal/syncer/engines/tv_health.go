@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	"tiramisu/internal/catalog/tmdb"
 	"tiramisu/internal/metadb"
 )
 
@@ -59,7 +60,7 @@ func (e *TVGoEngine) claimChange(key string) (kind string, ok bool) {
 	if _, has := e.registry[key]; !has {
 		return "", true
 	}
-	if why := e.rowLocked(key); why != "" {
+	if why := e.rowLocked(key); why != "" && !e.pastRelative(key) {
 		e.logger.Printf("    %s kept: %s (re-file by hand)", key, why)
 		return "", false
 	}
@@ -140,4 +141,21 @@ func (e *MovieGoEngine) releaseFilmChange(kind string) {
 	if kind == metadb.BudgetUpgradeFilms {
 		e.upgrades--
 	}
+}
+
+// pastRelative reports a key of an absolute season numbered past every relative count: a
+// release numbered so names that episode whatever the row's own file says (design Q3).
+func (e *TVGoEngine) pastRelative(key string) bool {
+	lim, ok := e.absoluteOnly[seasonFromEpisodeKey(key)]
+	return ok && episodeFromKey(key) > lim
+}
+
+// maxRelativeCount is the largest episode count of the show's seasons: a number past it can
+// only be an absolute one.
+func maxRelativeCount(details *tmdb.TVDetail) int {
+	n := 0
+	for _, s := range details.Seasons {
+		n = max(n, s.EpisodeCount)
+	}
+	return n
 }

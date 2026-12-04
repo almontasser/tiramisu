@@ -281,7 +281,7 @@ func (e *TVGoEngine) feedFileShow(ctx context.Context, show tmdb.TVShow, streams
 	cands = keepUsenetNamed(cands, known)
 	sort.SliceStable(cands, func(i, j int) bool { return cands[i].Priority > cands[j].Priority })
 
-	e.lockedSeasons = map[int]bool{}
+	e.lockedSeasons, e.absoluteOnly = map[int]bool{}, map[int]int{}
 	e.triedHashes = map[string]bool{}
 	e.unresolvedSeasons, e.resolvedSeasons = map[int]bool{}, map[int]bool{}
 	folder := filepath.Base(library.ShowDir(e.showDir(show), name, show.FirstAirDate))

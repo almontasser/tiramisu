@@ -136,8 +136,11 @@ type TVGoEngine struct {
 	// doubt (nil: TMDB could not say); datedSeen, a release of it was numbered by air date.
 	showNumbers map[int]*seasonNumbers
 	datedSeen   bool
-	// lockedSeasons are the show's seasons the numbering guard leaves for a hand re-file.
+	// lockedSeasons are the show's seasons the numbering guard leaves for a hand re-file;
+	// absoluteOnly, those of its absolute seasons with a differing row, where only a number past
+	// every relative count (the value) may be filed (design Q3).
 	lockedSeasons map[int]bool
+	absoluteOnly  map[int]int
 
 	// The feed (tv_feed): indexers whose empty query failed, the shows its releases name (by
 	// folder and by TVDB id), and the marks without a DB (tests).
@@ -1004,7 +1007,7 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 	// automatically. It is listed on the series drawer for a hand re-file.
 	showKey := library.ShowKey(showName, show.FirstAirDate)
 	folder := filepath.Base(library.ShowDir(e.showDir(show), showName, show.FirstAirDate))
-	e.usenetDown, e.datedSeen, e.lockedSeasons = false, false, map[int]bool{}
+	e.usenetDown, e.datedSeen, e.lockedSeasons, e.absoluteOnly = false, false, map[int]bool{}, map[int]int{}
 	for s := startSeason; s <= endSeason; s++ {
 		if skippedSeasons[s] {
 			continue
@@ -1014,6 +1017,13 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 			nums = e.seasonNumbering(ctx, show.ID, s)
 		}
 		why := e.seasonNumberingDiffers(showKey, s, nums)
+		// An absolute season (ONE PIECE S23) is not locked by a differing row: a number past
+		// every relative count, such as S23E1157, cannot come from the relative scheme (Q3).
+		if why != "" && nums != nil && nums.absolute {
+			e.absoluteOnly[s] = maxRelativeCount(details)
+			e.logger.Printf("  [Numbering] %s S%02d: %s; only numbers past %d filed", showName, s, why, e.absoluteOnly[s])
+			why = ""
+		}
 		noteRefile(folder, s, why)
 		if why != "" {
 			e.logger.Printf("  [Numbering] %s S%02d left for a hand re-file: %s", showName, s, why)
@@ -1854,6 +1864,9 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB, ta
 		if n, ok := e.showNumbers[season]; ok && n != nil && !n.accepts(episode) {
 			continue
 		}
+		if lim, ok := e.absoluteOnly[season]; ok && episode <= lim {
+			continue
+		}
 
 		key := e.episodeKey(showName, firstAirDate, season, episode)
 
@@ -1917,6 +1930,9 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 	// The episode classifyStream read (SxxEyy) or the air date mapped to TMDB's.
 	episode, season := stream.EpisodeNum, stream.Season
 	if episode <= 0 || season <= 0 || e.lockedSeasons[season] {
+		return 0, false
+	}
+	if lim, ok := e.absoluteOnly[season]; ok && episode <= lim {
 		return 0, false
 	}
 	usenet := stream.Source == "usenet"

@@ -362,3 +362,46 @@ func TestMeasureStoresScrapesAndReads(t *testing.T) {
 		t.Errorf("after the hook: %+v", hh[nntpOK].Reads)
 	}
 }
+
+// A low release (at most 2 seeders in the latest scrape only) gets an 8 MiB read of its middle;
+// a failed one counts as a failure in metadata_failures, not in a dry run, and a playing one is
+// not read.
+func TestLowTriggersTheRead(t *testing.T) {
+	db := testDB(t)
+	low, playing := hashN(1), hashN(2)
+	tr := newFakeTracker(t, map[string]int{low: 1, playing: 0}, false)
+	items := []library.Item{{Path: "/m/tv/S (2020)/Season.01/S_S01E01_x.mkv", Hash: low, Size: 4 << 30, FileIndex: 3},
+		{Path: "/m/tv/S (2020)/Season.01/S_S01E02_y.mkv", Hash: playing, Size: 4 << 30}}
+	var reads []string
+	var mu sync.Mutex
+	dry := true
+	j := New(Deps{DB: db, Config: func() Config { return Config{DryRun: dry, LowReadsPerRun: 60} },
+		Library: func(kind string) ([]library.Item, error) {
+			if kind == "tv" {
+				return items, nil
+			}
+			return nil, nil
+		},
+		ReadRange: func(_ context.Context, hash string, fileID int, off int64, p []byte) (int, error) {
+			mu.Lock()
+			reads = append(reads, fmt.Sprintf("%s@%d+%d#%d", hash[:4], off, len(p), fileID))
+			mu.Unlock()
+			return 0, errors.New("read timed out")
+		},
+		Playing:  func(h string) bool { return h == playing },
+		Trackers: []Tracker{tr.tracker()}, Now: time.Now})
+	j.scrapeWait = 100 * time.Millisecond
+	j.Run(context.Background())
+	if n, _ := db.MetadataFailureCount(low); n != 0 {
+		t.Errorf("a dry run counted a failure")
+	}
+	dry = false
+	j.Run(context.Background())
+	if n, _ := db.MetadataFailureCount(low); n != 1 {
+		t.Errorf("failures %d, want 1", n)
+	}
+	want := fmt.Sprintf("%s@%d+%d#3", low[:4], int64(2<<30), 8<<20)
+	if len(reads) != 2 || reads[0] != want || reads[1] != want {
+		t.Errorf("reads %v, want two of %s", reads, want)
+	}
+}
