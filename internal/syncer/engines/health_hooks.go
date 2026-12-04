@@ -24,6 +24,9 @@ type ChangeBudget interface {
 	Refund(kind string)
 	// Owned reports a release the health job took today.
 	Owned(hash string) bool
+	// ReplacedFrom reports a release an episode ("ep:<key>") or film ("film:<imdb>") was
+	// replaced from: it is never filed again for it.
+	ReplacedFrom(key, hash string) bool
 }
 
 var changeBudget struct {
@@ -73,3 +76,11 @@ const (
 	GapRetryAfter   = gapRetryAfter
 	GapGroupsPerRun = gapGroupsPerRun
 )
+
+// replacedFrom reports a release key was replaced from (ChangeBudget.ReplacedFrom).
+func replacedFrom(key, hash string) bool {
+	if b := installedBudget(); b != nil && hash != "" {
+		return b.ReplacedFrom(key, strings.ToLower(hash))
+	}
+	return false
+}

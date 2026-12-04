@@ -88,10 +88,16 @@ func (h *HealthTV) Begin(ctx context.Context) (end func(), err error) {
 	e.deadEpisodeKeys = make(map[string]bool)
 	e.deadPackHashes = make(map[string]bool)
 	e.resetNumbering()
-	if err := e.prepareRegistry(); err != nil {
-		seriesMu.Unlock()
-		e.runMu.Unlock()
-		return nil, err
+	// The registry as stored, as the feed reads it: prepareRegistry would adopt stubs and drop
+	// ghost rows, which a dry run must not, and the job works on stored rows only.
+	if e.db != nil {
+		reg, err := e.loadRegistry()
+		if err != nil {
+			seriesMu.Unlock()
+			e.runMu.Unlock()
+			return nil, err
+		}
+		e.registry = reg
 	}
 	return func() {
 		e.hp = nil
@@ -112,8 +118,8 @@ type SeasonRequest struct {
 	// hashes and those an episode was replaced from before.
 	Exclude []string
 	DryRun  bool
-	// Scores, in a dry run, are the scores the backfill would store, by key: the upgrade
-	// comparison uses them for this search only.
+	// Scores are the entries' scores to compare at for this search, by key: the backfill's,
+	// stored after Begin loaded the registry, or in a dry run computed and not stored.
 	Scores map[string]int
 }
 
@@ -169,7 +175,10 @@ func (h *HealthTV) Season(ctx context.Context, req SeasonRequest) (SeasonResult,
 		}
 		e.deadPackHashes[strings.ToLower(en.Hash)] = true
 	}
-	e.hp = &tvHealthPass{dryRun: req.DryRun, noSkip: !req.Replace, offered: map[string]bool{},
+	// Every health search is searched: the season skip is the routine sync's (protectedScore),
+	// and a season with more rows than TMDB counts stays "complete" with its dead rows out.
+	e.processedThisRun = make(map[string]bool)
+	e.hp = &tvHealthPass{dryRun: req.DryRun, noSkip: true, offered: map[string]bool{},
 		offeredSeasons: map[int]bool{}, planned: map[string]string{}, usenet: map[string]bool{}}
 	defer func() { e.hp = nil }()
 	before := map[string]string{}
@@ -242,13 +251,13 @@ func (h *HealthTV) Drop(ctx context.Context, key string) error {
 	e.removeStubFile(cur.FilePath)
 	delete(e.registry, key)
 	if e.db != nil {
-		if err := e.db.DeleteEpisode(key); err != nil {
-			return err
-		}
 		row, _, _ := e.db.GetEpisode(key)
 		imdb := ""
 		if row != nil {
 			imdb = row.ShowIMDB
+		}
+		if err := e.db.DeleteEpisode(key); err != nil {
+			return err
 		}
 		if err := e.db.RecordEpisodeGap(metadb.EpisodeGap{EpisodeKey: key, ShowIMDB: imdb,
 			Season: seasonFromEpisodeKey(key), FilePath: cur.FilePath, DeadHash: cur.Hash}); err != nil {
@@ -392,8 +401,9 @@ func (h *HealthMovies) Score(imdb string) (int, bool) {
 
 // FillHoles searches the hole seasons of a show as Find missing does, unless the show is still
 // airing (airing true): the routine sync covers those, and its recency gate passes over the
-// rest, whose holes nothing else would search. The caller holds Begin.
-func (h *HealthTV) FillHoles(ctx context.Context, entries []metadb.EpisodeEntry, seasons []int, dryRun bool) (filled int, airing bool, err error) {
+// rest, whose holes nothing else would search. exclude are releases never filed (as
+// SeasonRequest.Exclude, and the releases the gaps were dropped from). The caller holds Begin.
+func (h *HealthTV) FillHoles(ctx context.Context, entries []metadb.EpisodeEntry, seasons []int, exclude []string, dryRun bool) (filled int, airing bool, err error) {
 	e := h.e
 	entries = e.focusEntries(entries)
 	show, _, err := e.resolveShow(ctx, entries)
@@ -409,6 +419,10 @@ func (h *HealthTV) FillHoles(ctx context.Context, entries []metadb.EpisodeEntry,
 	}
 	e.deadEpisodeKeys = make(map[string]bool)
 	e.deadPackHashes = make(map[string]bool)
+	for _, x := range exclude {
+		e.deadPackHashes[strings.ToLower(x)] = true
+	}
+	e.processedThisRun = make(map[string]bool)
 	e.hp = &tvHealthPass{dryRun: dryRun, offered: map[string]bool{}, offeredSeasons: map[int]bool{},
 		planned: map[string]string{}, usenet: map[string]bool{}}
 	defer func() { e.hp = nil }()

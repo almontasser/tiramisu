@@ -1870,7 +1870,7 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB, ta
 
 		key := e.episodeKey(showName, firstAirDate, season, episode)
 
-		if e.processedThisRun[key] {
+		if e.processedThisRun[key] || replacedFrom("ep:"+key, hash) {
 			continue
 		}
 
@@ -1947,7 +1947,7 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 
 	key := e.episodeKey(showName, firstAirDate, season, episode)
 
-	if e.processedThisRun[key] {
+	if e.processedThisRun[key] || replacedFrom("ep:"+key, stream.Hash) {
 		return 0, false
 	}
 
@@ -1991,6 +1991,10 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 		e.usenetAddFailed(stream.Hash, title, err)
 	}
 	if err != nil || hash == "" {
+		return 0, true
+	}
+	if replacedFrom("ep:"+key, hash) { // the episode was replaced from it: never again
+		_, _ = e.dropTorrent(ctx, hash)
 		return 0, true
 	}
 

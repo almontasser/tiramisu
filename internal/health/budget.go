@@ -44,6 +44,12 @@ func (b *Budget) Owned(hash string) bool {
 	return db != nil && db.OwnedOn(b.today(), hash)
 }
 
+// ReplacedFrom implements engines.ChangeBudget: key was replaced from hash before.
+func (b *Budget) ReplacedFrom(key, hash string) bool {
+	db := b.job.d.DB
+	return db != nil && db.WasReplaced(key, hash)
+}
+
 // Used is what the day has spent, by kind.
 func (b *Budget) Used() map[string]int {
 	if db := b.job.d.DB; db != nil {

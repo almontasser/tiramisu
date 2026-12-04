@@ -29,8 +29,9 @@ func (b *dbBudget) Reserve(kind string) bool {
 	ok, err := b.db.ReserveChange(budgetDay, kind, 1, b.caps.Cap(kind))
 	return err == nil && ok
 }
-func (b *dbBudget) Refund(kind string)     { _ = b.db.RefundChange(budgetDay, kind, 1) }
-func (b *dbBudget) Owned(hash string) bool { return b.owned[strings.ToLower(hash)] }
+func (b *dbBudget) Refund(kind string)                 { _ = b.db.RefundChange(budgetDay, kind, 1) }
+func (b *dbBudget) Owned(hash string) bool             { return b.owned[strings.ToLower(hash)] }
+func (b *dbBudget) ReplacedFrom(key, hash string) bool { return b.db.WasReplaced(key, hash) }
 
 func stateDB(t *testing.T) *metadb.DB {
 	t.Helper()

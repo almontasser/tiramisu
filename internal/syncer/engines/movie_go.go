@@ -755,6 +755,11 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 	// Try candidates
 	for _, c := range candidates {
 		isUsenet := c.Source == "usenet"
+		// A release the health job excludes (the incumbent, an unhealthy or failing one) says
+		// nothing about what Usenet holds for the film.
+		if e.hp != nil && c.Hash != "" && e.hp.exclude[c.Hash] {
+			continue
+		}
 		usenetSeen = usenetSeen || isUsenet
 		// The health job's replacement of a dead, thin or slow film takes any healthy candidate:
 		// the margin is for upgrades only (design P13b section 3, step 2).
@@ -781,7 +786,7 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 			if !isUsenet {
 				resolved++
 			}
-			if e.skipMovieHash(c.Hash, tried, diskHashes) {
+			if e.skipMovieHash(c.Hash, tried, diskHashes) || replacedFrom("film:"+imdbID, c.Hash) {
 				continue
 			}
 		}
@@ -809,7 +814,7 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 		if c.Hash == "" {
 			resolved++
 		}
-		if c.Hash == "" && e.skipMovieHash(hash, tried, diskHashes) {
+		if c.Hash == "" && (e.skipMovieHash(hash, tried, diskHashes) || replacedFrom("film:"+imdbID, hash)) {
 			continue
 		}
 		tried[hash] = true

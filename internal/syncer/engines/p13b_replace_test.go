@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"tiramisu/internal/catalog/mediaserver"
 	"tiramisu/internal/catalog/tmdb"
@@ -195,5 +196,72 @@ func TestDeadFilmIsReplacedFromUsenet(t *testing.T) {
 	res, _ = h.Film(context.Background(), FilmRequest{IMDB: "tt2"})
 	if res.Replaced {
 		t.Error("an equal-quality release passed as an upgrade")
+	}
+}
+
+// An upgrade compares a row at the score the backfill stored after Begin loaded the registry
+// (Scores), not at the protected score the load gave it; without it nothing clears the margin.
+// Each search starts afresh, so a season searched twice is searched twice.
+func TestHealthUpgradeUsesBackfilledScore(t *testing.T) {
+	h, store, key, old, _ := healthTVFixture(t, []map[string]any{usenetItem("good", "Show.S01E01.1080p.WEB.h264-GOOD", 2)})
+	req := SeasonRequest{Season: 1, Entries: []metadb.EpisodeEntry{{EpisodeKey: key, FilePath: old, Hash: usenetID("inc"), ShowIMDB: "tt1"}}}
+	res, err := h.Season(context.Background(), req)
+	if err != nil || len(res.Replaced) != 0 || len(store.tries) != 0 {
+		t.Fatalf("a protected row was upgraded: %+v %v (tries %v)", res, err, store.tries)
+	}
+	req.Scores = map[string]int{key: 0}
+	res, err = h.Season(context.Background(), req)
+	if err != nil || res.Replaced[key] != usenetID("good") {
+		t.Fatalf("the row scored 0 was not upgraded: %+v %v (tries %v)", res, err, store.tries)
+	}
+}
+
+// The release an episode was replaced from is never filed for it again, by any caller.
+func TestReplacedReleaseNeverFiledAgain(t *testing.T) {
+	h, store, key, old, _ := healthTVFixture(t, []map[string]any{
+		usenetItem("was", "Show.S01E01.1080p.WEB.h264-WAS", 2),
+		usenetItem("good", "Show.S01E01.720p.WEB.h264-GOOD", 2),
+	})
+	h.e.weights.Res720p = 100
+	db := stateDB(t)
+	withBudget(t, &dbBudget{db: db, caps: metadb.BudgetCaps{Episodes: 5}})
+	db.RecordReplaced("ep:"+key, usenetID("was"), time.Now())
+	res, err := h.Season(context.Background(), SeasonRequest{Season: 1, Replace: true,
+		Entries: []metadb.EpisodeEntry{{EpisodeKey: key, FilePath: old, Hash: usenetID("inc"), ShowIMDB: "tt1"}}})
+	if err != nil || res.Replaced[key] != usenetID("good") {
+		t.Fatalf("replaced %v %v, tries %v", res.Replaced, err, store.tries)
+	}
+	for _, id := range store.tries {
+		if id == usenetID("was") {
+			t.Error("the release the episode was replaced from was filed again")
+		}
+	}
+}
+
+// Begin reads the registry as stored: a row whose stub is gone stays in the state DB (a dry
+// run writes nothing), and Drop records the gap with the show's id.
+func TestHealthBeginAndDrop(t *testing.T) {
+	h, _, key, old, _ := healthTVFixture(t, nil)
+	db := stateDB(t)
+	h.e.db = db
+	db.UpsertEpisode("ghost_s01e01", metadb.EpisodeEntry{EpisodeKey: "ghost_s01e01", Hash: "h", FilePath: "/gone.mkv", Source: "api"})
+	db.UpsertEpisode(key, metadb.EpisodeEntry{EpisodeKey: key, Hash: usenetID("inc"), FilePath: old, Source: "api", ShowIMDB: "tt1"})
+	end, err := h.Begin(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer end()
+	if _, ok, _ := db.GetEpisode("ghost_s01e01"); !ok {
+		t.Error("Begin deleted a row")
+	}
+	if err := h.Drop(context.Background(), key); err != nil {
+		t.Fatal(err)
+	}
+	gaps, _ := db.EpisodeGaps()
+	if len(gaps) != 1 || gaps[0].ShowIMDB != "tt1" || gaps[0].DeadHash != usenetID("inc") {
+		t.Errorf("gaps %+v", gaps)
+	}
+	if _, err := os.Stat(old); !os.IsNotExist(err) {
+		t.Errorf("the stub is still there: %v", err)
 	}
 }

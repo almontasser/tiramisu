@@ -20,7 +20,7 @@ type TVEngine interface {
 	RowLocked(key string) string
 	NoteRefile(folder string, season int, why string)
 	Drop(ctx context.Context, key string) error
-	FillHoles(ctx context.Context, entries []metadb.EpisodeEntry, seasons []int, dryRun bool) (filled int, airing bool, err error)
+	FillHoles(ctx context.Context, entries []metadb.EpisodeEntry, seasons []int, exclude []string, dryRun bool) (filled int, airing bool, err error)
 }
 
 // MovieEngine is the movie engine as the job drives it (*engines.HealthMovies).
@@ -524,6 +524,24 @@ func (j *Job) fillHoles(ctx context.Context, w *work) {
 		j.logf("WARNING: the library view's holes: %v", err)
 		return
 	}
+	// Never filed back: what the replacement pass excludes, the releases the gaps were dropped
+	// from, and every release an episode was replaced from.
+	exclude := make([]string, 0, len(w.unusable))
+	for h := range w.unusable {
+		exclude = append(exclude, h)
+	}
+	if gaps, err := j.d.DB.EpisodeGaps(); err == nil {
+		for _, g := range gaps {
+			if g.DeadHash != "" {
+				exclude = append(exclude, g.DeadHash)
+			}
+		}
+	}
+	for k, hs := range w.replaced {
+		if strings.HasPrefix(k, "ep:") {
+			exclude = append(exclude, hs...)
+		}
+	}
 	done, filled := 0, 0
 	for _, s := range shows {
 		if done >= engines.GapGroupsPerRun || ctx.Err() != nil {
@@ -533,7 +551,7 @@ func (j *Job) fillHoles(ctx context.Context, w *work) {
 		if w.now.Unix()-w.tries[key].LastTry < int64(engines.GapRetryAfter.Seconds()) {
 			continue
 		}
-		n, airing, err := j.d.TV.FillHoles(ctx, s.Entries, s.Seasons, w.cfg.DryRun)
+		n, airing, err := j.d.TV.FillHoles(ctx, s.Entries, s.Seasons, exclude, w.cfg.DryRun)
 		if !w.cfg.DryRun {
 			_ = j.d.DB.StampTry(key, w.now, false)
 		}

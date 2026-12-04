@@ -55,7 +55,10 @@ func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager], tv *engi
 		j.SetVideoSizes(jellyfinReporter.VideoSizes)
 	}
 	engines.SetHealthSource(j.Source())
-	engines.SetChangeBudget(j.Budget())
+	// Without a state DB there is no budget to keep: the syncs change as upstream does.
+	if stateDB != nil {
+		engines.SetChangeBudget(j.Budget())
+	}
 	usenetStore.SetHealth(j)
 	return j
 }

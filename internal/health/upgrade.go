@@ -129,6 +129,7 @@ type upSeason struct {
 	season int
 	avg    float64
 	rows   []metadb.EpisodeEntry // below the bar
+	scores map[string]int        // their scores, to compare at
 }
 
 // upgradeEpisodes searches the seasons with the lowest average stored score first, at most
@@ -184,10 +185,11 @@ func (j *Job) upgradeEpisodes(ctx context.Context, w *work, dryScores map[string
 		default:
 			s := seasons[k]
 			if s == nil {
-				s = &upSeason{folder: k.folder, season: k.season}
+				s = &upSeason{folder: k.folder, season: k.season, scores: map[string]int{}}
 				seasons[k] = s
 			}
 			s.rows = append(s.rows, r)
+			s.scores[r.EpisodeKey] = score
 		}
 	}
 	var order []*upSeason
@@ -222,13 +224,10 @@ func (j *Job) upgradeEpisodes(ctx context.Context, w *work, dryScores map[string
 			break
 		}
 		searched++
-		req := engines.SeasonRequest{Season: s.season, Entries: s.rows, DryRun: w.cfg.DryRun, Exclude: append([]string{}, exclude...)}
-		if w.cfg.DryRun {
-			req.Scores = map[string]int{}
-			for _, r := range s.rows {
-				req.Scores[r.EpisodeKey] = dryScores[r.EpisodeKey]
-			}
-		}
+		// The scores just backfilled: the engine's registry was loaded before they were stored
+		// (or, in a dry run, they are not stored at all).
+		req := engines.SeasonRequest{Season: s.season, Entries: s.rows, DryRun: w.cfg.DryRun, Scores: s.scores,
+			Exclude: append([]string{}, exclude...)}
 		for _, r := range s.rows {
 			req.Exclude = append(req.Exclude, w.replaced["ep:"+r.EpisodeKey]...)
 		}

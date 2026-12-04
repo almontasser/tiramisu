@@ -400,3 +400,10 @@ func (d *DB) ReplacedFrom() (map[string][]string, error) {
 	}
 	return out, rows.Err()
 }
+
+// WasReplaced reports whether key was replaced from hash.
+func (d *DB) WasReplaced(key, hash string) bool {
+	var n int
+	err := d.reader().QueryRow(`SELECT COUNT(*) FROM replaced_releases WHERE key = ? AND hash = ?`, key, strings.ToLower(hash)).Scan(&n)
+	return err == nil && n > 0
+}

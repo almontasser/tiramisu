@@ -48,7 +48,7 @@ func (f *fakeTV) Drop(_ context.Context, key string) error {
 	f.dropped = append(f.dropped, key)
 	return nil
 }
-func (f *fakeTV) FillHoles(context.Context, []metadb.EpisodeEntry, []int, bool) (int, bool, error) {
+func (f *fakeTV) FillHoles(context.Context, []metadb.EpisodeEntry, []int, []string, bool) (int, bool, error) {
 	f.holes++
 	return 0, false, nil
 }
