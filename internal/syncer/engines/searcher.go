@@ -201,7 +201,7 @@ func NewMovieSearcher(cfg SearchConfig) *MovieSearcher {
 		limiter:       rate.NewLimiter(rate.Every(250*time.Millisecond), 1),
 		logger:        searchLogger(cfg),
 		reITA:         CompileLanguageRegex(cfg.Language.PreferredTerms, cfg.Language.PreferredFlags),
-		reExclLang:    CompileLanguageRegex(ExcludedTitleTerms(cfg.Language.ExcludedFlags), cfg.Language.ExcludedFlags),
+		reExclLang:    ExcludedLanguageMatcher(cfg.Language.ExcludedFlags),
 		exclLanguages: ExcludedLanguageSet(cfg.Language.ExcludedFlags),
 		weights:       cfg.MovieWeights,
 	}
@@ -245,7 +245,7 @@ func NewShowSearcher(cfg SearchConfig) *ShowSearcher {
 		logger:        searchLogger(cfg),
 		knownTitles:   make(map[int][]string),
 		reITA:         CompileLanguageRegex(cfg.Language.PreferredTerms, cfg.Language.PreferredFlags),
-		reExclLang:    CompileLanguageRegex(ExcludedTitleTerms(cfg.Language.ExcludedFlags), cfg.Language.ExcludedFlags),
+		reExclLang:    ExcludedLanguageMatcher(cfg.Language.ExcludedFlags),
 		exclLanguages: ExcludedLanguageSet(cfg.Language.ExcludedFlags),
 		weights:       cfg.TVWeights,
 		tmdbLangs:     TMDBEpisodeLanguages(cfg.Language.PreferredFlags),

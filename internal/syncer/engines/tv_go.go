@@ -92,7 +92,7 @@ type TVGoEngine struct {
 	invalidatePath func(string)
 
 	reITA         *regexp.Regexp
-	reExclLang    *regexp.Regexp
+	reExclLang    stringMatcher
 	exclLanguages map[string]bool
 
 	weights config.TVWeights
@@ -407,7 +407,7 @@ func NewTVGoEngine(cfg TVEngineConfig, db *metadb.DB) *TVGoEngine {
 		knownTitles:      make(map[int][]string),
 		invalidatePath:   cfg.InvalidatePath,
 		reITA:            CompileLanguageRegex(cfg.Language.PreferredTerms, cfg.Language.PreferredFlags),
-		reExclLang:       CompileLanguageRegex(ExcludedTitleTerms(cfg.Language.ExcludedFlags), cfg.Language.ExcludedFlags),
+		reExclLang:       ExcludedLanguageMatcher(cfg.Language.ExcludedFlags),
 		exclLanguages:    ExcludedLanguageSet(cfg.Language.ExcludedFlags),
 		weights:          cfg.Weights,
 		maxSeasons:       cfg.MaxSeasons,

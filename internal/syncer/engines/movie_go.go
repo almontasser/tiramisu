@@ -77,7 +77,7 @@ type MovieGoEngine struct {
 	hp *movieHealthPass
 
 	reITA         *regexp.Regexp
-	reExclLang    *regexp.Regexp
+	reExclLang    stringMatcher
 	exclLanguages map[string]bool
 
 	weights config.MovieWeights
@@ -213,7 +213,7 @@ func NewMovieGoEngine(cfg MovieEngineConfig) *MovieGoEngine {
 		maxUpgrades:    cfg.MaxUpgrades,
 
 		reITA:         CompileLanguageRegex(cfg.Language.PreferredTerms, cfg.Language.PreferredFlags),
-		reExclLang:    CompileLanguageRegex(ExcludedTitleTerms(cfg.Language.ExcludedFlags), cfg.Language.ExcludedFlags),
+		reExclLang:    ExcludedLanguageMatcher(cfg.Language.ExcludedFlags),
 		exclLanguages: ExcludedLanguageSet(cfg.Language.ExcludedFlags),
 
 		weights: cfg.Weights,
