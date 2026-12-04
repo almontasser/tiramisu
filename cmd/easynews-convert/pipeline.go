@@ -31,7 +31,9 @@ const (
 
 // pipeline runs the posts through three stages, each its own goroutine(s):
 //
-//   - the searcher finds each post on Easynews, on the search pacer;
+//   - the searcher finds the posts on Easynews, on the search pacer: one search for all the
+//     posts of a show season (groupPosts), and a search of its own for each post that one
+//     did not list, and for a post with no season;
 //   - the fetcher asks dl-nzb for each found post's NZB, on the dl-nzb pacer;
 //   - workers (a few) lay each NZB out over NNTP, check it and file it, and ask Prowlarr
 //     for a post Easynews could not give.
@@ -47,7 +49,7 @@ const (
 // their end. ctx cancelled interrupts those too. It returns why the run ended: "done",
 // "signal", "interrupted" or "stopped: <why>".
 func (c *converter) pipeline(ctx context.Context, todo []usenetstore.Post, workers int, stop *atomic.Bool,
-	newRec func(usenetstore.Post) record, done func(*job)) string {
+	st *searchStats, newRec func(usenetstore.Post) record, done func(*job)) string {
 	feedCtx, cancelFeed := context.WithCancel(ctx)
 	defer cancelFeed()
 	var halted atomic.Bool
@@ -109,22 +111,65 @@ func (c *converter) pipeline(ctx context.Context, todo []usenetstore.Post, worke
 	go func() { // the searcher
 		defer producers.Done()
 		defer close(toNZB)
-		for _, p := range todo {
+		for _, g := range groupPosts(todo, c.dateBy) {
 			if stopped() {
 				return
 			}
-			j := &job{p: p, rec: newRec(p), t0: time.Now()}
-			if c.searchJob(feedCtx, j) {
-				return
+			var rows []row
+			listed := false
+			if g.query != "" {
+				var err error
+				rows, err = c.en.search(feedCtx, g.query)
+				switch {
+				case errors.Is(err, errAbort):
+					halt("stopped: " + err.Error())
+					return
+				case err != nil && feedCtx.Err() != nil:
+					return
+				case err != nil:
+					// Says nothing about the posts: each is searched alone.
+					c.logf("[group] %q (%d posts): %v; searching each alone", g.query, len(g.posts), err)
+					st.GroupFailed++
+				default:
+					listed = true
+				}
+				st.GroupSearches++
+				st.GroupPosts += len(g.posts)
 			}
-			if j.fail != nil && j.fail.abort {
-				abort(j)
-				return
+			matched := 0
+			for _, p := range g.posts {
+				if stopped() {
+					return
+				}
+				j := &job{p: p, rec: newRec(p), t0: time.Now()}
+				if hit, how, ok := match(rows, p); listed && ok {
+					j.hit = hit
+					j.rec.Match, j.rec.Posted = "group, "+how, hit.Posted
+					matched++
+					st.GroupHits++
+				} else {
+					if g.query != "" {
+						st.Fallbacks++
+					} else {
+						st.Alone++
+					}
+					if c.searchJob(feedCtx, j) {
+						return
+					}
+					if j.fail != nil && j.fail.abort {
+						abort(j)
+						return
+					}
+				}
+				select {
+				case toNZB <- j:
+				case <-feedCtx.Done():
+					return
+				}
 			}
-			select {
-			case toNZB <- j:
-			case <-feedCtx.Done():
-				return
+			if g.query != "" {
+				c.logf("[group] %q: %d rows, %d of %d posts matched", g.query, len(rows), matched, len(g.posts))
+				st.Groups = append(st.Groups, groupStat{Query: g.query, Posts: len(g.posts), Rows: len(rows), Matched: matched, Failed: !listed})
 			}
 		}
 	}()
@@ -138,7 +183,7 @@ func (c *converter) pipeline(ctx context.Context, todo []usenetstore.Post, worke
 				continue // dropped: the searcher stops too
 			}
 			if j.fail == nil {
-				if c.fetchJob(feedCtx, j) {
+				if c.fetchJob(feedCtx, j, st) {
 					continue
 				}
 				if j.fail != nil && j.fail.abort {
@@ -188,6 +233,27 @@ func (c *converter) pipeline(ctx context.Context, todo []usenetstore.Post, worke
 		return "done"
 	}
 	return why
+}
+
+// searchStats counts how the posts were found; only the searcher and the fetcher write it.
+type searchStats struct {
+	GroupSearches int `json:"group_searches"`
+	GroupFailed   int `json:"group_searches_failed,omitempty"` // inconclusive: their posts searched alone
+	GroupPosts    int `json:"group_posts"`                     // posts in a searched group
+	GroupHits     int `json:"group_hits"`                      // found by their group's search
+	Fallbacks     int `json:"fallbacks"`                       // in a group, but searched alone
+	Alone         int `json:"alone"`                           // in no group: searched alone
+	// Researched are group hits whose NZB came back empty, searched again alone.
+	Researched int         `json:"researched,omitempty"`
+	Groups     []groupStat `json:"groups,omitempty"`
+}
+
+type groupStat struct {
+	Query   string `json:"query"`
+	Posts   int    `json:"posts"`
+	Rows    int    `json:"rows"` // a full page is 250: some of the show may be past it
+	Matched int    `json:"matched"`
+	Failed  bool   `json:"failed,omitempty"`
 }
 
 // interrupted reports a post cut short by ctx: it is not recorded, so the next run tries it.

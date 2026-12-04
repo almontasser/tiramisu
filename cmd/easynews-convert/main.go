@@ -4,12 +4,15 @@
 // HTTPS reader. It is a one-shot tool, not part of the server; delete it once the
 // conversion is done.
 //
-// Per post: search Easynews for it (its hash, else its exact name and size, else a shorter
-// query), fetch its NZB with dl-nzb, lay it out with usenet.FromNZB, check that the video
-// holds exactly the post's size and that a sample of its articles is on the servers, then
-// file it with usenetstore (layout, usenet.json, and last its removal from easynews.json).
-// A post Easynews no longer lists, or whose NZB fails, is searched for on Prowlarr's tagged
-// Usenet indexers by name. Easynews gets one request every --pace at most.
+// The posts of one show season (or of one month of a date-named show) share one Easynews
+// search; a post that search does not list, and a film, is searched alone (its hash, else its
+// exact name and size, else a shorter query). Then: fetch its NZB with dl-nzb, lay it out
+// with usenet.FromNZB, check that the video holds exactly the post's size and that a sample
+// of its articles is on the servers, then file it with usenetstore (layout, usenet.json, and
+// last its removal from easynews.json). A post Easynews no longer lists, or whose NZB fails,
+// is searched for on Prowlarr's tagged Usenet indexers by name. Searches and dl-nzb each have
+// their own pacer (--search-pace, --nzb-pace); the NNTP work of a few posts (--workers) runs
+// while the next posts' Easynews requests go out.
 //
 // Run it against a copy of STATE, inside the VPN's network namespace:
 //
@@ -87,6 +90,7 @@ type options struct {
 	check        func(ctx context.Context, rel *usenet.Release) error
 	stopSignaled *atomic.Bool
 	workers      int
+	dateGroup    string
 }
 
 func main() {
@@ -147,6 +151,7 @@ func parseFlags(args []string) (*options, error) {
 	fs.IntVar(&o.max429, "max-429", len(sonarrBackoffs), "429 answers in a row to one request that stop the run")
 	// The trial of 2026-12-04 spent about 3.5 s a post on NNTP with 4 connections a server.
 	fs.IntVar(&o.workers, "workers", 4, "posts laid out and checked over NNTP at once")
+	fs.StringVar(&o.dateGroup, "date-group", dateByMonth, "date-named shows share one search per year of air dates (year) or per month (month)")
 	fs.StringVar(&o.easynewsURL, "easynews-url", "https://members.easynews.com", "Easynews members API")
 	fs.StringVar(&o.ipURL, "ip-url", "https://api.ipify.org", "service that answers the public IP")
 	fs.StringVar(&o.forbidIP, "forbid-ip", "46.4.38.218", "refuse to run when the public IP is this one (the server's own)")
@@ -180,6 +185,9 @@ func parseFlags(args []string) (*options, error) {
 	}
 	if o.searchPace < minSearchPace {
 		return nil, fmt.Errorf("--search-pace %s: unpaced searches drew 429s, and nothing under %s was measured", o.searchPace, minSearchPace)
+	}
+	if o.dateGroup != dateByYear && o.dateGroup != dateByMonth {
+		return nil, fmt.Errorf("--date-group %q: year or month", o.dateGroup)
 	}
 	if o.workers < 1 {
 		return nil, fmt.Errorf("--workers %d: at least 1", o.workers)
@@ -286,7 +294,7 @@ func runMain(ctx context.Context, o *options) error {
 		searchPace: newPacer("search", o.searchPace), nzbPace: newPacer("dl-nzb", o.nzbPace), safe: o.safePace,
 		backoffs: o.backoffs, max429: o.max429, logf: logf}
 	c := &converter{store: store, layout: o.layout, check: o.check, tries: o.checkTries, retryWait: o.checkWait,
-		maxGrabs: o.maxGrabs, dryRun: o.dryRun, now: time.Now, logf: logf, en: en}
+		maxGrabs: o.maxGrabs, dateBy: o.dateGroup, dryRun: o.dryRun, now: time.Now, logf: logf, en: en}
 	if !o.noProwlarr && o.prowlarrKey != "" {
 		pr := &prowlarrSearch{base: strings.TrimRight(o.prowlarrURL, "/"), key: o.prowlarrKey, tag: o.prowlarrTag,
 			hc: o.httpClient, pace: newPacer("prowlarr", o.safePace), fetch: prowlarr.FetchNZB}
@@ -353,7 +361,8 @@ func runMain(ctx context.Context, o *options) error {
 		o.stopSignaled = &atomic.Bool{}
 	}
 	var saveErr error
-	stopped := c.pipeline(ctx, rest, o.workers, o.stopSignaled, newRec, func(j *job) {
+	r.Searches, r.DateBy = &searchStats{}, o.dateGroup
+	stopped := c.pipeline(ctx, rest, o.workers, o.stopSignaled, r.Searches, newRec, func(j *job) {
 		if !interrupted(ctx, j) {
 			rep.put(j.rec) // an interrupted post is not recorded: the next run tries it again
 		}

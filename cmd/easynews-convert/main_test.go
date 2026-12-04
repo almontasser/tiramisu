@@ -187,6 +187,9 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 		for k, val := range v {
 			if strings.HasPrefix(k, "0") {
 				hash := strings.SplitN(val[0], "|", 2)[0]
+				if subj, ok := f.nzbs[hash]; ok && subj == "" {
+					return // an empty NZB
+				}
 				io.WriteString(w, nzbDoc(f.nzbs[hash]))
 				return
 			}
@@ -273,7 +276,7 @@ func testOptions(t *testing.T, f *fake, state string) *options {
 	return &options{state: state, report: filepath.Join(filepath.Dir(state), "report.json"),
 		searchPace: 30 * time.Millisecond, nzbPace: 30 * time.Millisecond, safePace: 30 * time.Millisecond, backoffs: []time.Duration{10 * time.Millisecond}, max429: 2,
 		easynewsURL: f.srv.URL, prowlarrURL: f.srv.URL + "/prowlarr", prowlarrTag: "tiramisu", maxGrabs: 2,
-		checkTries: 2, checkWait: time.Millisecond, skipIPCheck: true, workers: 3,
+		checkTries: 2, checkWait: time.Millisecond, skipIPCheck: true, workers: 3, dateGroup: dateByMonth,
 		logger: log.New(io.Discard, "", 0), stdout: io.Discard, httpClient: f.srv.Client(),
 		envUser: "user", envPass: "pass", prowlarrKey: "prkey",
 		layout: fakeLayout, check: func(context.Context, *usenet.Release) error { return nil }}
@@ -978,5 +981,152 @@ func TestAbortOnNZBStopsTheSearches(t *testing.T) {
 	}
 	if err := checkStoreFiles(state, posts); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestGroupQuery(t *testing.T) {
+	for _, c := range []struct{ name, year, month string }{
+		{"The.West.Wing.S01E19.Let.Bartlet.Be.Bartlet.1080p.AMZN.WEB-DL.DD+2.0.H.264-DON", "The West Wing S01", ""},
+		{"3rd Rock from the Sun (1996) - S06E02 - Fear and Loathing - [AMZN WEBDL-1080p] [72389]-SiGMA", "3rd Rock from the Sun 1996 S06", ""},
+		{"3rd.Rock.from.the.Sun-S04E08-Indecent.Dick.(1080p.x265.EDGE2020)", "3rd Rock from the Sun S04", ""},
+		{"[Shuilong].Martial.Universe.S02E04(16).AAC.x264.1080p", "Shuilong Martial Universe S02", ""},
+		{"hells.kitchen.s23e07.1080p.web.h264-spamneggs", "hells kitchen S23", ""},
+		{"WWE.Friday.Night.Smackdown.S26E34.2024-08-23.4K.2160p.60FPS.H265.HEVC-SC-SDH", "WWE Friday Night Smackdown S26", ""},
+		{"WWE.NXT.2016.04.06.720p.WEB.h264-HATCHETGEAR", "WWE NXT 2016", "WWE NXT 2016 04"},
+		{"Naked News 2015-01-12 1080p", "Naked News 2015", "Naked News 2015 01"},
+		{"Naked.News.01.31.2016.1080p.WEB-DL.H264.NoGrp", "Naked News 2016", "Naked News 01 2016"},
+		{"[SubsPlease] Frieren - 12 (1080p) [ABCD1234]", "SubsPlease Frieren", ""},
+		{"Frieren - 103v2 [1080p]", "Frieren", ""},
+		// Films: no marker.
+		{"Karate.Kid.Legends.2025.1080p.NF.WEB-DL.DDP5.1.Atmos.HDR.AV1-Saon", "", ""},
+		{"Monsters.Inc.2001.1080p.BDRip.10bit.HDR.AC3-Webhiker", "", ""},
+		{"The Holdovers (2023) (1080p MA WEB-DL H264 SDR DDP 5.1 English - HONE)", "", ""},
+		{"Detective Conan - The Last Wizard of the Century (1999) (BDRip 1920x1080p x265)", "", ""},
+		// A marker alone names no show.
+		{"S01E01.1080p.WEB", "", ""},
+	} {
+		month := c.month
+		if month == "" {
+			month = c.year
+		}
+		if got := groupQuery(c.name, dateByYear); got != c.year {
+			t.Errorf("groupQuery(%q, year) = %q; want %q", c.name, got, c.year)
+		}
+		if got := groupQuery(c.name, dateByMonth); got != month {
+			t.Errorf("groupQuery(%q, month) = %q; want %q", c.name, got, month)
+		}
+	}
+}
+
+func TestGroupPosts(t *testing.T) {
+	ps := func(names ...string) []usenetstore.Post {
+		var out []usenetstore.Post
+		for _, n := range names {
+			out = append(out, usenetstore.Post{ID: n, Filename: n})
+		}
+		return out
+	}
+	gs := groupPosts(ps("show.s01e02.x", "Film.2020.1080p", "Show.S01E01.y", "Show.S02E01.z", "wwe.nxt.2016.04.06.a", "WWE.NXT.2016.05.04.b"), dateByYear)
+	var got []string
+	for _, g := range gs {
+		var ids []string
+		for _, p := range g.posts {
+			ids = append(ids, p.ID)
+		}
+		got = append(got, fmt.Sprintf("%q:%s", g.query, strings.Join(ids, ",")))
+	}
+	want := []string{`"show S01":show.s01e02.x,Show.S01E01.y`, `"":Film.2020.1080p`, `"":Show.S02E01.z`, `"wwe nxt 2016":wwe.nxt.2016.04.06.a,WWE.NXT.2016.05.04.b`}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("groups\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if gs := groupPosts(ps("wwe.nxt.2016.04.06.a", "WWE.NXT.2016.05.04.b"), dateByMonth); len(gs) != 2 || gs[0].query != "" {
+		t.Errorf("by month: %+v", gs)
+	}
+}
+
+// One search serves a show season: its posts are matched by hash, else name and size; a post
+// it does not list is searched alone (a fallback), and only that search may find it gone. A
+// film is searched alone, once.
+func TestGroupSearchAndFallbacks(t *testing.T) {
+	posts := []fakePost{
+		{"hashE1", "Show.S01E01.1080p.WEB.h264-GRP", ".mkv", 1001},
+		{"hashE2", "Show.S01E02.1080p.WEB.h264-GRP", ".mkv", 1002},
+		{"hashE3", "Show.S01E03.1080p.WEB.h264-GRP", ".mkv", 1003},
+		{"hashE4", "Show.S01E04.1080p.WEB.h264-GRP", ".mkv", 1004},
+		{"hashF", "Film.2020.1080p-GRP", ".mkv", 2000},
+	}
+	state := writeState(t, posts)
+	f := newFake(t)
+	f.searches["Show S01"] = []map[string]any{row4(posts[0], "hashE1"), row4(posts[1], "hashE2-relisted"),
+		{"0": "other", "10": "Show.S01E05.1080p.WEB.h264-GRP", "11": "mkv", "rawSize": 1005}}
+	f.searches[solrClean(posts[2].name)] = []map[string]any{row4(posts[2], "hashE3")} // past the group's page
+	f.searches[solrClean(posts[3].name)] = []map[string]any{}                         // gone
+	f.searches[solrClean(posts[4].name)] = []map[string]any{row4(posts[4], "hashF")}
+	for _, p := range posts {
+		f.nzbs[p.hash] = fmt.Sprintf("%s size=%d", p.hash, p.size)
+	}
+	f.nzbs["hashE2-relisted"] = "e2 size=1002"
+	o := testOptions(t, f, state)
+	o.prowlarrKey = "" // no fallback: E4 is not-found
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	rep := loadTestReport(t, o.report)
+	want := map[string][2]string{
+		"hashE1": {outConverted, "group, hash"}, "hashE2": {outConverted, "group, name+size"},
+		"hashE3": {outConverted, "hash"}, "hashE4": {outNotFound, ""}, "hashF": {outConverted, "hash"},
+	}
+	for _, p := range posts {
+		rec, _ := rep.last(postID(p.hash))
+		if rec.Outcome != want[p.hash][0] || rec.Match != want[p.hash][1] {
+			t.Errorf("%s: %s %q; want %v", p.hash, rec.Outcome, rec.Match, want[p.hash])
+		}
+	}
+	st := rep.Runs[0].Searches
+	if st == nil || st.GroupSearches != 1 || st.GroupPosts != 4 || st.GroupHits != 2 || st.Fallbacks != 2 || st.Alone != 1 ||
+		len(st.Groups) != 1 || st.Groups[0].Rows != 3 || st.Groups[0].Matched != 2 {
+		t.Errorf("search stats %+v", st)
+	}
+	// 1 group search, E3 alone, E4 alone and by its short query, the film.
+	if n := len(f.byKind["search"]); n != 5 {
+		t.Errorf("%d searches", n)
+	}
+}
+
+// A group search that says nothing (an empty body twice) never makes a post not-found: each is
+// searched alone. A group hit whose NZB comes back empty is searched alone and asked again.
+func TestGroupSearchInconclusiveAndEmptyNZB(t *testing.T) {
+	posts := []fakePost{
+		{"hashA1", "Show.S02E01.720p-GRP", ".mkv", 101},
+		{"hashA2", "Show.S02E02.720p-GRP", ".mkv", 102},
+		{"hashB1", "Other.S01E01.720p-GRP", ".mkv", 201},
+		{"hashB2", "Other.S01E02.720p-GRP", ".mkv", 202},
+	}
+	state := writeState(t, posts)
+	f := newFake(t)
+	f.empty = 2 // the first group search: two empty bodies
+	for _, p := range posts {
+		f.searches[solrClean(p.name)] = []map[string]any{row4(p, p.hash)}
+		f.nzbs[p.hash] = fmt.Sprintf("%s size=%d", p.hash, p.size)
+	}
+	f.searches["Other S01"] = []map[string]any{row4(posts[2], "hashB1-stale"), row4(posts[3], "hashB2")}
+	f.nzbs["hashB1-stale"] = "" // empty
+	o := testOptions(t, f, state)
+	o.workers = 1
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	rep := loadTestReport(t, o.report)
+	for _, p := range posts {
+		if rec, _ := rep.last(postID(p.hash)); rec.Outcome != outConverted {
+			t.Errorf("%s: %+v", p.hash, rec)
+		}
+	}
+	if rec, _ := rep.last(postID("hashB1")); rec.Match != "hash (group hit's NZB empty)" {
+		t.Errorf("B1 matched %q", rec.Match)
+	}
+	st := rep.Runs[0].Searches
+	if st.GroupSearches != 2 || st.GroupFailed != 1 || st.Fallbacks != 2 || st.GroupHits != 2 || st.Researched != 1 {
+		t.Errorf("search stats %+v", st)
 	}
 }

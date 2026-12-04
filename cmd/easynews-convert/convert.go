@@ -28,6 +28,7 @@ type converter struct {
 	tries     int           // attempts of a layout or check that failed without an answer
 	retryWait time.Duration // between them
 	maxGrabs  int           // Prowlarr NZBs fetched per post at most
+	dateBy    string        // date-named shows grouped by the year or the month (dateByYear, dateByMonth)
 	dryRun    bool
 	now       func() time.Time
 	logf      func(string, ...any)
@@ -67,26 +68,39 @@ func (c *converter) searchJob(ctx context.Context, j *job) (drop bool) {
 	return false
 }
 
-// fetchJob asks dl-nzb for the hit's NZB and parses it into j.files, or leaves j.fail.
-func (c *converter) fetchJob(ctx context.Context, j *job) (drop bool) {
-	data, err := c.en.nzb(ctx, j.hit)
-	switch {
-	case errors.Is(err, errAbort):
-		j.fail = &failure{outcome: outError, detail: err.Error(), abort: true}
-		return false
-	case err != nil && ctx.Err() != nil:
-		return true
-	case err != nil:
-		j.fail = &failure{outcome: outError, detail: err.Error()}
-		return false
-	}
-	files, err := usenet.ParseNZBFiles(bytes.NewReader(data))
-	if err != nil || len(files) == 0 {
+// fetchJob asks dl-nzb for the hit's NZB and parses it into j.files, or leaves j.fail. A
+// group's hit can be minutes old when its NZB is asked for: one that comes back empty is
+// searched for again alone, and its NZB asked for once more.
+func (c *converter) fetchJob(ctx context.Context, j *job, st *searchStats) (drop bool) {
+	for attempt := 0; ; attempt++ {
+		data, err := c.en.nzb(ctx, j.hit)
+		switch {
+		case errors.Is(err, errAbort):
+			j.fail = &failure{outcome: outError, detail: err.Error(), abort: true}
+			return false
+		case err != nil && ctx.Err() != nil:
+			return true
+		case err != nil:
+			j.fail = &failure{outcome: outError, detail: err.Error()}
+			return false
+		}
+		files, err := usenet.ParseNZBFiles(bytes.NewReader(data))
+		if err == nil && len(files) > 0 {
+			j.files = files
+			return false
+		}
+		if attempt == 0 && strings.HasPrefix(j.rec.Match, "group") {
+			st.Researched++
+			c.logf("[group] %s: the NZB came back empty (%d bytes): searching the post alone", j.p.ID, len(data))
+			if drop := c.searchJob(ctx, j); drop || j.fail != nil {
+				return drop
+			}
+			j.rec.Match += " (group hit's NZB empty)"
+			continue
+		}
 		j.fail = &failure{outcome: outError, detail: fmt.Sprintf("easynews NZB (%d bytes): %v", len(data), err), fallback: true}
 		return false
 	}
-	j.files = files
-	return false
 }
 
 // process runs the NNTP part of one post: lay out the Easynews NZB, check it and file it, and

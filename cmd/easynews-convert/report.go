@@ -66,7 +66,10 @@ type run struct {
 	PostsLeft int       `json:"posts_left"`
 	// Pacing is each kind of Easynews request this run sent: spacing, requests, 429s, gaps.
 	Pacing map[string]pacing `json:"pacing,omitempty"`
-	Notes  []string          `json:"notes,omitempty"`
+	// Searches counts the posts found by their show season's search and those searched alone.
+	Searches *searchStats `json:"searches,omitempty"`
+	DateBy   string       `json:"date_group,omitempty"`
+	Notes    []string     `json:"notes,omitempty"`
 }
 
 type refile struct {
