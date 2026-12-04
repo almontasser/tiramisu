@@ -71,7 +71,10 @@ type work struct {
 	tries    map[string]metadb.HealthTry
 	replaced map[string][]string // key -> releases it was replaced from
 	episodes map[string][]metadb.EpisodeEntry
-	stats    refile
+	// groups are the show folders ordered by an episode group, never searched by TMDB's
+	// default seasons (refile-dead.py's "episode group order").
+	groups map[string]bool
+	stats  refile
 }
 
 func (w *work) triedRecently(key string) bool {
@@ -126,7 +129,13 @@ func (j *Job) act(ctx context.Context, cfg Config, m *measured) error {
 		}
 	}
 
-	if j.d.TV != nil {
+	groups, gerr := engines.EpisodeGroupFolders(ctx)
+	w.groups = groups
+	if j.d.TV != nil && gerr != nil {
+		// Without it a show in an episode group's order could be searched by TMDB's seasons.
+		j.logf("WARNING: the episode order of the shows is unknown (%s): no episode replaced, dropped or upgraded this run", errString(gerr))
+	}
+	if j.d.TV != nil && gerr == nil {
 		end, err := j.d.TV.Begin(ctx)
 		if err != nil {
 			return fmt.Errorf("take the series trees: %w", err)
@@ -260,6 +269,8 @@ func (j *Job) replaceEpisodes(ctx context.Context, w *work) {
 				skipped["bad hash"]++
 			case w.triedRecently("ep:" + en.EpisodeKey):
 				skipped["tried this week"]++
+			case w.groups[filepath.Base(filepath.Dir(filepath.Dir(en.FilePath)))]:
+				skipped["episode group order"]++
 			default:
 				items = append(items, epItem{entry: en, verdict: f.Verdict, rank: workRank(f.Verdict, w.m.played[h]),
 					folder: filepath.Base(filepath.Dir(filepath.Dir(en.FilePath))), season: seasonOfKey(en.EpisodeKey)})
@@ -542,10 +553,14 @@ func (j *Job) fillHoles(ctx context.Context, w *work) {
 			exclude = append(exclude, hs...)
 		}
 	}
-	done, filled := 0, 0
+	done, filled, grouped := 0, 0, 0
 	for _, s := range shows {
 		if done >= engines.GapGroupsPerRun || ctx.Err() != nil {
 			break
+		}
+		if w.groups[s.Key] {
+			grouped++
+			continue
 		}
 		key := "holes:" + s.Key
 		if w.now.Unix()-w.tries[key].LastTry < int64(engines.GapRetryAfter.Seconds()) {
@@ -566,7 +581,8 @@ func (j *Job) fillHoles(ctx context.Context, w *work) {
 		}
 		done++
 	}
-	if done > 0 {
-		j.logf("holes: %d show(s) off the air searched, %d episode(s) filled", done, filled)
+	if done > 0 || grouped > 0 {
+		j.logf("holes: %d show(s) off the air searched, %d episode(s) filled; left out %v", done, filled,
+			map[string]int{"episode group order": grouped})
 	}
 }

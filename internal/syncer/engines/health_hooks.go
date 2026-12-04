@@ -1,6 +1,7 @@
 package engines
 
 import (
+	"context"
 	"strings"
 	"sync"
 )
@@ -83,4 +84,31 @@ func replacedFrom(key, hash string) bool {
 		return b.ReplacedFrom(key, strings.ToLower(hash))
 	}
 	return false
+}
+
+// EpisodeGroupsFunc lists the show folders the media server orders otherwise than TMDB's
+// default seasons (mediaserver.Reporter.EpisodeGroupFolders).
+type EpisodeGroupsFunc func(ctx context.Context) (map[string]bool, error)
+
+var episodeGroups struct {
+	sync.RWMutex
+	f EpisodeGroupsFunc
+}
+
+// SetEpisodeGroups installs the lookup; nil (no Jellyfin) knows of no such show.
+func SetEpisodeGroups(f EpisodeGroupsFunc) {
+	episodeGroups.Lock()
+	episodeGroups.f = f
+	episodeGroups.Unlock()
+}
+
+// EpisodeGroupFolders is the installed lookup's answer; none without one.
+func EpisodeGroupFolders(ctx context.Context) (map[string]bool, error) {
+	episodeGroups.RLock()
+	f := episodeGroups.f
+	episodeGroups.RUnlock()
+	if f == nil {
+		return map[string]bool{}, nil
+	}
+	return f(ctx)
 }

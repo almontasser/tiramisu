@@ -181,6 +181,8 @@ func (j *Job) upgradeEpisodes(ctx context.Context, w *work, dryScores map[string
 		switch {
 		case reRangeStub.MatchString(filepath.Base(r.FilePath)):
 			skipped["range stub"]++
+		case w.groups[k.folder]:
+			skipped["episode group order"]++
 		case w.bad[h]:
 			skipped["bad hash"]++
 		case w.m.findings[h].Verdict.unhealthy():

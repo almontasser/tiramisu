@@ -3,6 +3,7 @@ package health
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -347,5 +348,46 @@ func TestHolesPacing(t *testing.T) {
 	f.j.Run(context.Background())
 	if f.tv.holes != 12 {
 		t.Fatalf("searched %d, want 5 more after 6 hours", f.tv.holes)
+	}
+}
+
+// Shows ordered by an episode group (Apothecary Diaries) are left out of replacement, drops,
+// upgrades and the holes pass, and counted; with the order unknown, no episode is touched.
+func TestEpisodeGroupShowsLeftOut(t *testing.T) {
+	f := newFixture(t, map[string][2]int{"Grouped": {1, 2}, "Plain": {1, 1}})
+	tv := &scoringTV{fakeTV: f.tv, rows: map[string]engines.RowScore{}}
+	f.j.d.TV = tv
+	f.cfg.UpgradeSeasonsPerRun = 5
+	upsert(t, f.db, "grouped_s02e01", hashN(90), "/lib/tv/Grouped/Season.02/g.mkv", "api", 0, "name")
+	upsert(t, f.db, "plain_s02e01", hashN(91), "/lib/tv/Plain/Season.02/p.mkv", "api", 0, "name")
+	f.j.SetHoles(func() ([]HoleShow, error) {
+		return []HoleShow{{Key: "Grouped", Name: "Grouped", Seasons: []int{1}}}, nil
+	})
+	groups := map[string]bool{"Grouped": true}
+	var gerr error
+	engines.SetEpisodeGroups(func(context.Context) (map[string]bool, error) { return groups, gerr })
+	defer engines.SetEpisodeGroups(nil)
+	f.run(t)
+	for _, r := range f.tv.seasons {
+		for _, en := range r.Entries {
+			if strings.HasPrefix(en.EpisodeKey, "grouped") {
+				t.Errorf("searched %s", en.EpisodeKey)
+			}
+		}
+	}
+	if len(f.tv.seasons) != 2 || f.tv.holes != 0 {
+		t.Fatalf("searched %d seasons (want Plain's replacement and upgrade), %d holes", len(f.tv.seasons), f.tv.holes)
+	}
+	for _, want := range []string{`map[episode group order:2]`, `episode group order:1`} {
+		if !strings.Contains(f.out.String(), want) {
+			t.Errorf("left-out reason %q not logged:\n%s", want, f.out.String())
+		}
+	}
+	gerr = errors.New("jellyfin: status 503")
+	f.tv.seasons = nil
+	f.c.add(8 * day)
+	f.run(t)
+	if len(f.tv.seasons) != 0 || !strings.Contains(f.out.String(), "episode order of the shows is unknown") {
+		t.Errorf("searched %d seasons with the order unknown", len(f.tv.seasons))
 	}
 }

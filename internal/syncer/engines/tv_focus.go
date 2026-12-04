@@ -172,6 +172,22 @@ func (e *TVGoEngine) runFocus(ctx context.Context, req FocusRequest) {
 		return
 	}
 	if req.Replace {
+		// A show ordered by an episode group (Apothecary Diaries) is not in TMDB's default
+		// seasons: a replace searched by them would file other episodes (refile-dead.py kept
+		// these out too). Unknown, it is refused as well.
+		folder := req.Key
+		if folder == "" && len(entries) > 0 {
+			folder = filepath.Base(filepath.Dir(filepath.Dir(entries[0].FilePath)))
+		}
+		groups, err := EpisodeGroupFolders(ctx)
+		switch {
+		case err != nil:
+			e.logger.Printf("[TVFocus] %s: not replaced, the episode order is unknown (%v)", req.Name, err)
+			return
+		case groups[folder]:
+			e.logger.Printf("[TVFocus] %s: not replaced, its episodes follow an episode group, not TMDB's seasons", req.Name)
+			return
+		}
 		for _, en := range entries {
 			if en.EpisodeKey != "" {
 				e.deadEpisodeKeys[en.EpisodeKey] = true

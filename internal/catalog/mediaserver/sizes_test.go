@@ -41,3 +41,28 @@ func TestVideoSizes(t *testing.T) {
 		t.Fatalf("sizes %v, asked %q", got, asked)
 	}
 }
+
+// The series shown in another order than TMDB's seasons, private ones included, by folder.
+func TestEpisodeGroupFolders(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/Items" || r.URL.Query().Get("IncludeItemTypes") != "Series" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("Tags") == "jf-private" {
+			fmt.Fprint(w, `{"Items":[{"Path":"/media/tv/Hidden (2021)","DisplayOrder":"absolute"}]}`)
+			return
+		}
+		fmt.Fprint(w, `{"Items":[{"Path":"/media/anime/The Apothecary Diaries (2023)","DisplayOrder":"62a1b2c3"},
+			{"Path":"/media/tv/Plain (2020)","DisplayOrder":""},{"Path":"/media/tv/Other (2019)"}]}`)
+	}))
+	defer srv.Close()
+	r := NewReporter("jellyfin", srv.URL, "k", "/data", log.New(io.Discard, "", 0))
+	got, err := r.EpisodeGroupFolders(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || !got["The Apothecary Diaries (2023)"] || !got["Hidden (2021)"] {
+		t.Errorf("folders %v", got)
+	}
+}

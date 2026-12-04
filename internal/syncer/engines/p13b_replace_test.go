@@ -2,6 +2,7 @@ package engines
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -283,5 +284,23 @@ func TestPersonStartedReplaceSpendsNoBudget(t *testing.T) {
 	}
 	if e.personStarted {
 		t.Error("the flag outlived the request")
+	}
+}
+
+// Find missing's replace mode leaves a show ordered by an episode group as it is, and refuses
+// when the order cannot be read.
+func TestPersonReplaceLeavesEpisodeGroupShows(t *testing.T) {
+	for _, tc := range []struct {
+		groups map[string]bool
+		err    error
+	}{{map[string]bool{"Show (2020)": true}, nil}, {nil, errors.New("jellyfin: status 503")}} {
+		h, store, key, old, _ := healthTVFixture(t, []map[string]any{usenetItem("good", "Show.S01E01.1080p.WEB.h264-GOOD", 2)})
+		SetEpisodeGroups(func(context.Context) (map[string]bool, error) { return tc.groups, tc.err })
+		h.e.runFocus(context.Background(), FocusRequest{Key: "Show (2020)", Name: "Show", Replace: true, Seasons: []int{1},
+			Entries: []metadb.EpisodeEntry{{EpisodeKey: key, FilePath: old, Hash: usenetID("inc"), ShowIMDB: "tt1"}}})
+		SetEpisodeGroups(nil)
+		if len(store.tries) != 0 || strings.ToLower(h.e.registry[key].Hash) != usenetID("inc") {
+			t.Errorf("%v %v: replaced (tries %v)", tc.groups, tc.err, store.tries)
+		}
 	}
 }
