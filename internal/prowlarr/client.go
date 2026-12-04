@@ -71,9 +71,11 @@ func NewClient(cfg ConfigProwlarr) *Client {
 
 // Status is what a search established. Complete keeps upstream's meaning: every logical
 // query (the id searches, each title query) was answered by at least one of its indexers.
-// Strict is true only when every request the plan targeted answered HTTP 200 on every page,
-// Prowlarr lists none of their indexers as disabled, and the Usenet budget skipped none: a
-// drop without replacement needs it.
+// Strict is true only when every request the search sent answered HTTP 200 on every page,
+// Prowlarr's indexer status was read, and the Usenet budget skipped none: a drop without
+// replacement needs it. An indexer Prowlarr has in its back-off is left out of the search,
+// as Sonarr leaves it out (IndexerFactory.FilterBlockedIndexers): it is no failure and
+// changes neither flag, unless it leaves no torrent indexer or no indexer at all.
 type Status struct {
 	Complete bool
 	Strict   bool
@@ -196,21 +198,18 @@ func (c *Client) search(ctx context.Context, q Query) (results []ProwlarrResult,
 	if err != nil {
 		return nil, false, false, err
 	}
-	reqs := plan(q, targets, c.shared.idTextWorth)
-	if len(reqs) == 0 {
+	all := plan(q, targets, c.shared.idTextWorth)
+	if len(all) == 0 {
 		return nil, false, false, fmt.Errorf("prowlarr: no tagged indexer can search this %s", q.Type)
 	}
 
-	// Which indexers Prowlarr has backed off, read once per search and beside it.
-	type statusAnswer struct {
-		disabled map[int]bool
-		err      error
+	// Leave out the indexers Prowlarr has in its back-off: it answers HTTP 400 for them.
+	till, statusErr := c.backedOff(ctx)
+	reqs, leftOut, torrentsAllOut := withoutBackedOff(all, targets, till, time.Now())
+	c.shared.logLeftOut("searches", leftOut, till)
+	if len(reqs) == 0 {
+		return nil, false, false, errAllBackedOff(leftOut, till)
 	}
-	statusCh := make(chan statusAnswer, 1)
-	go func() {
-		d, err := c.disabledIndexers(ctx)
-		statusCh <- statusAnswer{d, err}
-	}()
 
 	// All in parallel: a shared cap would fill with a stalled indexer's requests and
 	// starve the others.
@@ -224,7 +223,6 @@ func (c *Client) search(ctx context.Context, q Query) (results []ProwlarrResult,
 		}()
 	}
 	wg.Wait()
-	st := <-statusCh
 
 	c.shared.recordIDText(reqs, outs)
 
@@ -236,13 +234,10 @@ func (c *Client) search(ctx context.Context, q Query) (results []ProwlarrResult,
 	// the search partial only when it asked nothing else.
 	answered := map[string]bool{}
 	usenetAnswered := map[string]bool{}
-	strict = st.err == nil
+	strict = statusErr == nil
 	var lastErr error
 	for i, r := range reqs {
 		o := outs[i]
-		if st.err == nil && st.disabled[r.indexer] {
-			strict = false
-		}
 		if o.skipped || o.cut || !o.whole {
 			strict = false
 		}
@@ -258,8 +253,8 @@ func (c *Client) search(ctx context.Context, q Query) (results []ProwlarrResult,
 			lastErr = fmt.Errorf("indexer %d, query %q failed", r.indexer, r.query())
 		}
 	}
-	if st.err != nil {
-		log.Printf("[Prowlarr] indexer status unknown (%v): the search is not strict", st.err)
+	if statusErr != nil {
+		log.Printf("[Prowlarr] indexer status unknown (%v): the search is not strict", statusErr)
 	}
 	failures, usenetFailures := 0, 0
 	for _, ok := range answered {
@@ -280,6 +275,11 @@ func (c *Client) search(ctx context.Context, q Query) (results []ProwlarrResult,
 	}
 	if len(answered) == 0 {
 		failures = usenetFailures // a Usenet-only search: its own queries decide
+	}
+	if torrentsAllOut {
+		// Back-off left only Usenet indexers: a Usenet answer never makes a search complete
+		// (design Q2, rule 2), as when those torrent indexers failed.
+		failures++
 	}
 
 	// Merge, keeping the first copy of each release: by info hash, by the Usenet id, else by
@@ -305,6 +305,35 @@ func (c *Client) search(ctx context.Context, q Query) (results []ProwlarrResult,
 		}
 	}
 	return results, failures > 0, strict && failures == 0, nil
+}
+
+// withoutBackedOff drops the requests to indexers Prowlarr has in its back-off at now and
+// lists those indexers. torrentsAllOut is true when the plan had torrent requests and every
+// one of them was dropped.
+func withoutBackedOff(reqs []request, targets []target, till map[int]time.Time, now time.Time) (kept []request, leftOut []indexerInfo, torrentsAllOut bool) {
+	info := make(map[int]indexerInfo, len(targets))
+	for _, t := range targets {
+		info[t.ID] = t.indexerInfo
+	}
+	seen := map[int]bool{}
+	torrents, keptTorrents := 0, 0
+	for _, r := range reqs {
+		if !r.usenet {
+			torrents++
+		}
+		if _, out := inBackOff(till, r.indexer, now); out {
+			if !seen[r.indexer] {
+				seen[r.indexer] = true
+				leftOut = append(leftOut, info[r.indexer])
+			}
+			continue
+		}
+		if !r.usenet {
+			keptTorrents++
+		}
+		kept = append(kept, r)
+	}
+	return kept, leftOut, torrents > 0 && keptTorrents == 0
 }
 
 // releaseKey normalises r for the merge and returns what identifies it: the info hash, the
@@ -422,10 +451,21 @@ func (c *Client) SearchWithOptions(ctx context.Context, query string, opts Searc
 		return nil, err
 	}
 	var ids []int
+	var leftOut []indexerInfo
+	till, _ := c.backedOff(ctx) // unknown: nothing is left out
+	now := time.Now()
 	for _, t := range targets {
 		if !t.Usenet && (len(opts.IndexerIDs) == 0 || slices.Contains(opts.IndexerIDs, t.ID)) {
+			if _, out := inBackOff(till, t.ID, now); out {
+				leftOut = append(leftOut, t.indexerInfo)
+				continue
+			}
 			ids = append(ids, t.ID)
 		}
+	}
+	c.shared.logLeftOut("searches", leftOut, till)
+	if len(ids) == 0 && len(leftOut) > 0 {
+		return nil, errAllBackedOff(leftOut, till)
 	}
 	if len(ids) == 0 {
 		return nil, fmt.Errorf("prowlarr: none of indexers %v is an enabled torrent indexer with the tag %s", opts.IndexerIDs, strings.Join(c.cfg.Tags(), " or "))

@@ -35,7 +35,9 @@ type FeedResult struct {
 // (one older than the mark, or the mark itself) or 1,000 results. An indexer with no mark
 // gets its first page only. This is Sonarr's recent-feed rule (HttpIndexerBase.FetchReleases
 // with isRecent, Sonarr v5-develop, read 2026-12-04). Usenet indexers are asked only with
-// usenet; skip leaves an indexer out. Nothing is resolved: a torrent listed without a hash
+// usenet; skip leaves an indexer out. An indexer Prowlarr has in its back-off is left out
+// before skip is asked, as Sonarr's IndexerFactory.RssEnabled leaves it out of its RSS sync:
+// it is neither asked nor failed, so the caller's own back-off does not move. Nothing is resolved: a torrent listed without a hash
 // keeps its download link, as FetchQuery returns it.
 func (c *Client) FetchRecentTV(ctx context.Context, marks map[int]FeedMark, usenet bool, skip func(id int) bool) (FeedResult, error) {
 	out := FeedResult{Marks: map[int]FeedMark{}}
@@ -54,12 +56,23 @@ func (c *Client) FetchRecentTV(ctx context.Context, marks map[int]FeedMark, usen
 		items []ProwlarrResult
 		ok    bool
 	}
+	till, _ := c.backedOff(ctx) // unknown: nothing is left out
+	now := time.Now()
 	var asked []target
+	var leftOut []indexerInfo
 	for _, t := range targets {
-		if len(t.TV) > 0 && (skip == nil || !skip(t.ID)) {
+		if len(t.TV) == 0 {
+			continue
+		}
+		if _, out := inBackOff(till, t.ID, now); out {
+			leftOut = append(leftOut, t.indexerInfo)
+			continue
+		}
+		if skip == nil || !skip(t.ID) {
 			asked = append(asked, t)
 		}
 	}
+	c.shared.logLeftOut("the feed", leftOut, till)
 	answers := make([]answer, len(asked))
 	var wg sync.WaitGroup
 	for i, t := range asked {

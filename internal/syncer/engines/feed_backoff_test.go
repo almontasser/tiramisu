@@ -1,8 +1,16 @@
 package engines
 
 import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync"
 	"testing"
 	"time"
+
+	"tiramisu/internal/prowlarr"
 )
 
 // feedPass runs one feed pass over ids against b: the indexers not set aside are asked, and
@@ -110,5 +118,56 @@ func TestFeedBackoffWindows(t *testing.T) {
 			t.Fatalf("level %d: got %s at level %d", level, st.skipUntil.Sub(now), st.level)
 		}
 		now = st.skipUntil
+	}
+}
+
+// An indexer Prowlarr has in its back-off is left out of the feed before skip is asked: the
+// feed's own back-off neither climbs (Prowlarr's 400 is no failure of ours) nor drops.
+func TestFeedBackoffIgnoresProwlarrBackOff(t *testing.T) {
+	var mu sync.Mutex
+	var asked []int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/tag":
+			fmt.Fprint(w, `[{"id":1,"label":"tiramisu"}]`)
+		case "/api/v1/indexer":
+			fmt.Fprint(w, `[{"id":2,"name":"Knaben","enable":true,"protocol":"torrent","tags":[1],"capabilities":{"tvSearchParams":["q"]}},
+				{"id":3,"name":"The Pirate Bay","enable":true,"protocol":"torrent","tags":[1],"capabilities":{"tvSearchParams":["q"]}}]`)
+		case "/api/v1/indexerstatus":
+			fmt.Fprintf(w, `[{"indexerId":3,"disabledTill":%q}]`, time.Now().Add(time.Hour).UTC().Format(time.RFC3339))
+		case "/api/v1/search":
+			ix, _ := strconv.Atoi(r.URL.Query().Get("indexerIds"))
+			mu.Lock()
+			asked = append(asked, ix)
+			mu.Unlock()
+			if ix == 3 {
+				http.Error(w, "disabled", http.StatusBadRequest)
+				return
+			}
+			fmt.Fprint(w, `[]`)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	pr := prowlarr.NewClient(prowlarr.ConfigProwlarr{Enabled: true, URL: srv.URL, APIKey: "k"})
+
+	nolog := func(string, ...any) {}
+	b := newFeedBackoff(nil)
+	b.status[3] = &feedIndexerStatus{level: 2} // its own wait is over
+	for range 3 {
+		b.begin()
+		res, err := pr.FetchRecentTV(context.Background(), nil, false, func(id int) bool { return b.skip(id, nolog) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.end(res.Failed, nolog)
+		if len(res.Failed) != 0 {
+			t.Fatalf("failed %v; want none", res.Failed)
+		}
+	}
+	if st := b.status[3]; st == nil || st.level != 2 {
+		t.Errorf("indexer 3's feed back-off %+v; want level 2 untouched", st)
+	}
+	if fmt.Sprint(asked) != "[2 2 2]" {
+		t.Errorf("indexers asked %v; want 2 alone, each pass", asked)
 	}
 }

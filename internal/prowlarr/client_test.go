@@ -30,6 +30,7 @@ type fakeProwlarr struct {
 	indexers   []byte
 	statusBody string
 	statusCode int
+	statusHits int // GET /api/v1/indexerstatus calls
 	searches   []map[string][]string
 	rawQueries []string
 	downloads  int
@@ -76,6 +77,7 @@ func (f *fakeProwlarr) serve(w http.ResponseWriter, r *http.Request) {
 		f.mu.Unlock()
 		w.Write(body)
 	case "/api/v1/indexerstatus":
+		f.statusHits++
 		code, body := f.statusCode, f.statusBody
 		f.mu.Unlock()
 		w.WriteHeader(code)
@@ -525,8 +527,11 @@ func TestStrict(t *testing.T) {
 
 	f = newFake(t)
 	f.statusBody = fmt.Sprintf(`[{"indexerId":7,"disabledTill":%q}]`, time.Now().Add(time.Hour).Format(time.RFC3339))
-	if st := run(f, true); !st.Complete || st.Strict {
-		t.Errorf("indexer 7 disabled: %+v; want complete, not strict", st)
+	if st := run(f, true); !st.Complete || !st.Strict {
+		t.Errorf("indexer 7 in Prowlarr's back-off: %+v; want it left out, complete and strict", st)
+	}
+	if got := filterLines(f.sent(), "7 "); len(got) != 0 {
+		t.Errorf("indexer 7 in back-off was asked: %v", got)
 	}
 
 	f = newFake(t)

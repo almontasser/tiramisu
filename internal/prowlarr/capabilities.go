@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"slices"
 	"strings"
@@ -20,6 +21,10 @@ const (
 	capsTimeout = 5 * time.Second
 	capsRetry   = time.Minute
 )
+
+// statusTTL is how long Prowlarr's indexer status (its back-off) is trusted, a failed read
+// included; a variable so tests can shorten it.
+var statusTTL = time.Minute
 
 // indexerInfo is one enabled indexer of Prowlarr, as a search plans its requests.
 type indexerInfo struct {
@@ -77,6 +82,15 @@ type shared struct {
 
 	idTextMu sync.Mutex
 	idText   map[int]*idTextStat // per indexer: does the IMDb id as free text find anything
+
+	statusMu     sync.Mutex
+	statusAt     time.Time         // when the indexer status was last read; zero: never
+	disabledTill map[int]time.Time // indexer -> end of its back-off in Prowlarr
+	statusErr    error             // the last read failed: the status is unknown
+
+	leftOutMu  sync.Mutex
+	leftOutKey map[string]string    // what -> the left-out set last logged
+	leftOutAt  map[string]time.Time // what -> when
 }
 
 var sharedStates sync.Map // URL + "\x00" + API key -> *shared
@@ -289,22 +303,83 @@ func (s *shared) recordIDText(reqs []request, outs []requestOutcome) {
 	}
 }
 
-// indexerStatus lists the indexers Prowlarr has disabled for now (backed off after
-// failures). An error means it is unknown.
-func (c *Client) disabledIndexers(ctx context.Context) (map[int]bool, error) {
+// backedOff returns when each indexer Prowlarr lists in its back-off leaves it
+// (IndexerStatus.DisabledTill, GET /api/v1/indexerstatus). Prowlarr answers a search sent to
+// such an indexer with HTTP 400 (ReleaseSearchService.Dispatch searches only
+// IndexerFactory.Enabled(), which drops the blocked ones, and throws when none is left), so a
+// search leaves them out, as Sonarr's IndexerFactory.FilterBlockedIndexers does. The answer,
+// a failure included, is kept for statusTTL. An error means the status is unknown: nothing is
+// left out.
+func (c *Client) backedOff(ctx context.Context) (map[int]time.Time, error) {
+	s := c.shared
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	if !s.statusAt.IsZero() && time.Since(s.statusAt) < statusTTL {
+		return s.disabledTill, s.statusErr
+	}
 	var list []struct {
 		IndexerID    int        `json:"indexerId"`
 		DisabledTill *time.Time `json:"disabledTill"`
 	}
 	if err := c.getJSON(ctx, "/api/v1/indexerstatus", &list); err != nil {
+		if ctx.Err() != nil {
+			return nil, err // the caller gave up: that says nothing of Prowlarr
+		}
+		s.statusAt, s.disabledTill, s.statusErr = time.Now(), nil, err
 		return nil, err
 	}
-	out := map[int]bool{}
-	now := time.Now()
-	for _, s := range list {
-		if s.DisabledTill != nil && s.DisabledTill.After(now) {
-			out[s.IndexerID] = true
+	till := map[int]time.Time{}
+	for _, st := range list {
+		if st.DisabledTill != nil {
+			till[st.IndexerID] = *st.DisabledTill
 		}
 	}
-	return out, nil
+	s.statusAt, s.disabledTill, s.statusErr = time.Now(), till, nil
+	return till, nil
+}
+
+// inBackOff reports whether Prowlarr has indexer id in its back-off at now, and until when
+// (Sonarr's ProviderStatusBase.IsDisabled: DisabledTill in the future).
+func inBackOff(till map[int]time.Time, id int, now time.Time) (time.Time, bool) {
+	t, ok := till[id]
+	return t, ok && t.After(now)
+}
+
+// leftOutLogEvery is how often the same set of left-out indexers is logged again.
+const leftOutLogEvery = time.Minute
+
+// logLeftOut logs the indexers a search or the feed left out because Prowlarr has them in its
+// back-off: once per minute for the same set, at once when the set changes.
+func (s *shared) logLeftOut(what string, ixs []indexerInfo, till map[int]time.Time) {
+	if len(ixs) == 0 {
+		return
+	}
+	ixs = slices.Clone(ixs)
+	slices.SortFunc(ixs, func(a, b indexerInfo) int { return a.ID - b.ID })
+	parts := make([]string, len(ixs))
+	for i, ix := range ixs {
+		parts[i] = fmt.Sprintf("%d (%s) until %s", ix.ID, ix.Name, till[ix.ID].UTC().Format(time.RFC3339))
+	}
+	line := strings.Join(parts, ", ")
+	s.leftOutMu.Lock()
+	if s.leftOutKey[what] == line && time.Since(s.leftOutAt[what]) < leftOutLogEvery {
+		s.leftOutMu.Unlock()
+		return
+	}
+	if s.leftOutKey == nil {
+		s.leftOutKey, s.leftOutAt = map[string]string{}, map[string]time.Time{}
+	}
+	s.leftOutKey[what], s.leftOutAt[what] = line, time.Now()
+	s.leftOutMu.Unlock()
+	log.Printf("[Prowlarr] left out of %s, in Prowlarr's back-off: %s", what, line)
+}
+
+// errAllBackedOff is a search none of whose indexers was asked: Prowlarr has every one in its
+// back-off. Nothing was asked, so the search did not complete.
+func errAllBackedOff(ixs []indexerInfo, till map[int]time.Time) error {
+	parts := make([]string, len(ixs))
+	for i, ix := range ixs {
+		parts[i] = fmt.Sprintf("%d until %s", ix.ID, till[ix.ID].UTC().Format(time.RFC3339))
+	}
+	return fmt.Errorf("prowlarr: every indexer this search would ask is in Prowlarr's back-off (%s)", strings.Join(parts, ", "))
 }
