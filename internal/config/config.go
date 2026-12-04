@@ -215,6 +215,12 @@ type TVWeights struct {
 	// Res720p and UsenetScore: as for movies.
 	Res720p     int  `json:"res_720p"`
 	UsenetScore *int `json:"usenet_score,omitempty"`
+	// Remux is added for a remux, detected as for movies. TRaSH's WEB-1080p Sonarr profile does
+	// not allow Bluray-1080p Remux (TRaSH-Guides 1a8f42d, docs/json/sonarr/quality-profiles/
+	// web-1080p.json), so the default ranks a remux below every other 1080p release, as the
+	// movies apply body does (release-selection.md, remux -1000). A tv profile already in
+	// config.json has no remux key, which reads 0 until it is set.
+	Remux int `json:"remux"`
 }
 
 // Usenet is the profile's Usenet availability value.
@@ -250,7 +256,7 @@ func DefaultTVWeights() TVWeights {
 		Res4K: 1000, Res1080p: 200, HDR: 100, DolbyVision: 150, Atmos: 50, Audio51: 25,
 		PreferredLanguage: 40, Fullpack: 500,
 		SeederTier100: 100, SeederTier50: 50, SeederTier20: 10, MinSeeders: 5,
-		MinSeeders4K: 5, SeasonSkipScore: 1000,
+		MinSeeders4K: 5, SeasonSkipScore: 1000, Remux: -1000,
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"tiramisu/internal/catalog/tmdb"
+	"tiramisu/internal/config"
 	"tiramisu/internal/metadb"
 )
 
@@ -200,5 +201,26 @@ func TestFilmRefTakesTMDBTitles(t *testing.T) {
 	}
 	if c, why := m.classifyFilmStream(torrentStream("Il.bambino.1080p.NF.WEB-DL.MULTi.DDP5.1.H.264-GRP", "1080p", 200, 6), ref); c == nil {
 		t.Errorf("Il bambino refused: %s (titles %v)", why, ref.titles)
+	}
+}
+
+// The West Wing replacements were 1080p BluRay remuxes scored 1000: the TV profile had no remux
+// weight. With quality_scoring.tv.remux at -1000 (the default, and the movies apply body) a
+// remux ranks below a WEB-DL of the same episode, and a profile without the key scores it 0.
+func TestTVRemuxIsScoredDown(t *testing.T) {
+	e := p12TVEngine()
+	e.weights = recommendedTV()
+	e.weights.Remux = config.DefaultTVWeights().Remux
+	remux := usenetStream("The.West.Wing.S01E02.1080p.BluRay.Remux.AVC.DTS-HD.MA.5.1-BTN", 30, false)
+	web := usenetStream("The.West.Wing.S01E02.1080p.WEB-DL.DD5.1.H.264-GRP", 2, false)
+	r, w := e.classifyStream(remux), e.classifyStream(web)
+	if r == nil || w == nil {
+		t.Fatalf("classified %v %v", r, w)
+	}
+	if r.QualityScore != 0 || w.QualityScore != 1000 || r.Priority >= w.Priority {
+		t.Errorf("remux %d (priority %d), web %d (priority %d)", r.QualityScore, r.Priority, w.QualityScore, w.Priority)
+	}
+	if e.weights.Remux != -1000 {
+		t.Errorf("default tv remux %d", e.weights.Remux)
 	}
 }

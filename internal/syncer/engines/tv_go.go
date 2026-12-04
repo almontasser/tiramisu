@@ -1680,6 +1680,11 @@ func (e *TVGoEngine) tvQuality(text string) (int, bool) {
 		score += w.Audio51
 	}
 
+	// A remux, detected as for movies (reMRemux): quality_scoring.tv.remux.
+	if reMRemux.MatchString(t) {
+		score += w.Remux
+	}
+
 	if e.reITA.MatchString(t) {
 		score += w.PreferredLanguage
 	}

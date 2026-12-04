@@ -31,14 +31,14 @@ func TestQualityDefaultsMatchShippedConstants(t *testing.T) {
 		"res_4k": 1000, "res_1080p": 200, "hdr": 100, "dolby_vision": 150, "atmos": 50, "audio_5_1": 25,
 		"preferred_language": 40, "fullpack": 500,
 		"seeder_tier_100": 100, "seeder_tier_50": 50, "seeder_tier_20": 10, "min_seeders": 5,
-		"min_seeders_4k": 5, "season_skip_score": 1000,
+		"min_seeders_4k": 5, "season_skip_score": 1000, "remux": -1000,
 	}
 	tvGot := map[string]int{
 		"res_4k": tv.Res4K, "res_1080p": tv.Res1080p, "hdr": tv.HDR, "dolby_vision": tv.DolbyVision, "atmos": tv.Atmos,
 		"audio_5_1": tv.Audio51, "preferred_language": tv.PreferredLanguage, "fullpack": tv.Fullpack,
 		"seeder_tier_100": tv.SeederTier100, "seeder_tier_50": tv.SeederTier50,
 		"seeder_tier_20": tv.SeederTier20, "min_seeders": tv.MinSeeders,
-		"min_seeders_4k": tv.MinSeeders4K, "season_skip_score": tv.SeasonSkipScore,
+		"min_seeders_4k": tv.MinSeeders4K, "season_skip_score": tv.SeasonSkipScore, "remux": tv.Remux,
 	}
 	for k, want := range tvCases {
 		if tvGot[k] != want {

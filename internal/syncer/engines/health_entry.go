@@ -529,7 +529,8 @@ func (h *HealthTV) ScoreAt(path, res string) int {
 // profile gives over the upgrade margin.
 func (h *HealthTV) UpgradeBar() float64 {
 	w := h.e.weights
-	best := max(w.Res4K, w.Res1080p, w.Res720p) + max(w.DolbyVision, w.HDR, 0) + max(w.Atmos, w.Audio51, 0) + max(w.PreferredLanguage, 0)
+	best := max(w.Res4K, w.Res1080p, w.Res720p) + max(w.DolbyVision, w.HDR, 0) + max(w.Atmos, w.Audio51, 0) +
+		max(w.Remux, 0) + max(w.PreferredLanguage, 0)
 	return float64(best) / tvUpgradeThreshold
 }
 
