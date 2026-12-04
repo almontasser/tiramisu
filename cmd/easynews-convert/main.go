@@ -23,7 +23,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -87,6 +86,7 @@ type options struct {
 	layout       func(ctx context.Context, files []usenet.NZBFile, name string) (*usenet.Release, error)
 	check        func(ctx context.Context, rel *usenet.Release) error
 	stopSignaled *atomic.Bool
+	workers      int
 }
 
 func main() {
@@ -102,8 +102,8 @@ func main() {
 	o.envUser, o.envPass = os.Getenv("EASYNEWS_USERNAME"), os.Getenv("EASYNEWS_PASSWORD")
 	o.prowlarrKey = strings.TrimSpace(os.Getenv("PROWLARR_API_KEY"))
 
-	// The first SIGINT or SIGTERM stops the run after the current post; a second one
-	// interrupts it.
+	// The first SIGINT or SIGTERM stops the run: no new Easynews request, and the posts being
+	// laid out and checked finish; a second one interrupts those too.
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	o.stopSignaled = &atomic.Bool{}
@@ -111,7 +111,7 @@ func main() {
 	signal.Notify(sigs, syscall.SIGINT, syscall.SIGTERM)
 	go func() {
 		<-sigs
-		o.logger.Printf("signal: stopping after the current post (again to interrupt it)")
+		o.logger.Printf("signal: stopping once the posts being checked finish (again to interrupt them)")
 		o.stopSignaled.Store(true)
 		<-sigs
 		o.logger.Printf("signal: interrupting")
@@ -145,6 +145,8 @@ func parseFlags(args []string) (*options, error) {
 	// stops only once the last step, 24 h, was answered 429 too.
 	o.backoffs = sonarrBackoffs
 	fs.IntVar(&o.max429, "max-429", len(sonarrBackoffs), "429 answers in a row to one request that stop the run")
+	// The trial of 2026-12-04 spent about 3.5 s a post on NNTP with 4 connections a server.
+	fs.IntVar(&o.workers, "workers", 4, "posts laid out and checked over NNTP at once")
 	fs.StringVar(&o.easynewsURL, "easynews-url", "https://members.easynews.com", "Easynews members API")
 	fs.StringVar(&o.ipURL, "ip-url", "https://api.ipify.org", "service that answers the public IP")
 	fs.StringVar(&o.forbidIP, "forbid-ip", "46.4.38.218", "refuse to run when the public IP is this one (the server's own)")
@@ -178,6 +180,9 @@ func parseFlags(args []string) (*options, error) {
 	}
 	if o.searchPace < minSearchPace {
 		return nil, fmt.Errorf("--search-pace %s: unpaced searches drew 429s, and nothing under %s was measured", o.searchPace, minSearchPace)
+	}
+	if o.workers < 1 {
+		return nil, fmt.Errorf("--workers %d: at least 1", o.workers)
 	}
 	if o.nzbPace < 0 {
 		return nil, fmt.Errorf("--nzb-pace %s: negative", o.nzbPace)
@@ -304,38 +309,62 @@ func runMain(ctx context.Context, o *options) error {
 	}
 	defer meta.close()
 
-	stopped := "done"
-	for i, p := range todo {
-		if o.stopSignaled != nil && o.stopSignaled.Load() {
-			stopped = "signal"
-			break
-		}
-		if ctx.Err() != nil {
-			stopped = "interrupted"
-			break
-		}
-		m := meta.lookup(p.ID)
-		rec := record{ID: p.ID, Title: m.title(), Kind: m.kind(), EpisodeKey: m.EpisodeKey, Name: p.Filename + p.Ext,
-			Size: p.Size, Run: runNo}
-		t0 := time.Now()
-		err := c.convert(ctx, p, &rec)
-		rec.Seconds = float64(time.Since(t0).Milliseconds()) / 1000
-		rec.At = time.Now().UTC()
+	// Posts an earlier run filed but did not unpark are finished first, without a request.
+	n := 0
+	logPost := func(rec record) {
+		n++
 		r.Processed++
-		if !(errors.Is(err, errAbort) && ctx.Err() != nil) {
-			rep.put(rec) // an interrupted post is not recorded: the next run tries it again
+		logf("[%d/%d] %s %s -> %s %s (%.1fs)", n, len(todo), rec.ID, rec.Name, rec.Outcome, oneLine(rec.Detail, rec.Prowlarr), rec.Seconds)
+	}
+	save := func() error {
+		if o.dryRun {
+			return nil
 		}
-		logf("[%d/%d] %s %s -> %s %s (%.1fs)", i+1, len(todo), p.ID, rec.Name, rec.Outcome, oneLine(rec.Detail, rec.Prowlarr), rec.Seconds)
-		if !o.dryRun {
-			rep.summarize(len(store.Posts()))
-			if serr := rep.save(); serr != nil {
-				return fmt.Errorf("report: %w", serr)
-			}
+		rep.summarize(len(store.Posts()))
+		return rep.save()
+	}
+	newRec := func(p usenetstore.Post) record {
+		m := meta.lookup(p.ID)
+		return record{ID: p.ID, Title: m.title(), Kind: m.kind(), EpisodeKey: m.EpisodeKey, Name: p.Filename + p.Ext,
+			Size: p.Size, Run: runNo}
+	}
+	var rest []usenetstore.Post
+	for _, p := range todo {
+		done, err := c.finish(p)
+		if err == nil && !done {
+			rest = append(rest, p)
+			continue
 		}
-		if errors.Is(err, errAbort) {
-			stopped = "stopped: " + err.Error()
-			break
+		rec := newRec(p)
+		rec.At = time.Now().UTC()
+		if err != nil {
+			rec.Outcome, rec.Detail = outError, err.Error()
+		} else {
+			rec.Outcome, rec.Detail = outConverted, "finished a conversion an earlier run filed"
 		}
+		rep.put(rec)
+		logPost(rec)
+		if err := save(); err != nil {
+			return fmt.Errorf("report: %w", err)
+		}
+	}
+
+	if o.stopSignaled == nil {
+		o.stopSignaled = &atomic.Bool{}
+	}
+	var saveErr error
+	stopped := c.pipeline(ctx, rest, o.workers, o.stopSignaled, newRec, func(j *job) {
+		if !interrupted(ctx, j) {
+			rep.put(j.rec) // an interrupted post is not recorded: the next run tries it again
+		}
+		logPost(j.rec)
+		if err := save(); err != nil && saveErr == nil {
+			saveErr = err
+			o.stopSignaled.Store(true) // a report that cannot be written stops the run
+		}
+	})
+	if saveErr != nil {
+		return fmt.Errorf("report: %w", saveErr)
 	}
 	return finish(stopped)
 }

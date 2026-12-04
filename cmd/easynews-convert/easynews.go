@@ -30,12 +30,14 @@ var errAbort = errors.New("run stopped")
 // what the report shows of them: when each went out and how many were answered 429.
 type pacer struct {
 	name  string
-	every time.Duration
 	start time.Duration // every as the run began
-	mu    sync.Mutex
-	last  time.Time // when the last reserved request goes out
+	slot  sync.Mutex    // held from one request's wait to its departure, so gaps are never short
+	last  time.Time
 	now   func() time.Time
 	sleep func(ctx context.Context, d time.Duration) error
+
+	mu    sync.Mutex // every and the stats below
+	every time.Duration
 	sent  []time.Time
 	n429  int
 	first int // 1-based number of the request first answered 429; 0 for none
@@ -59,24 +61,21 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// wait returns when the next request may go. Each caller reserves its own slot, so a caller
-// that sleeps does not hold the lock.
+// wait returns when the next request may go: every after the last one went.
 func (p *pacer) wait(ctx context.Context) error {
+	p.slot.Lock()
+	defer p.slot.Unlock()
 	p.mu.Lock()
-	now := p.now()
-	at := now
+	every := p.every
+	p.mu.Unlock()
 	if !p.last.IsZero() {
-		if next := p.last.Add(p.every); next.After(now) {
-			at = next
+		if err := p.sleep(ctx, p.last.Add(every).Sub(p.now())); err != nil {
+			return err
 		}
 	}
-	p.last = at
-	p.mu.Unlock()
-	if err := p.sleep(ctx, at.Sub(now)); err != nil {
-		return err
-	}
+	p.last = p.now()
 	p.mu.Lock()
-	p.sent = append(p.sent, p.now())
+	p.sent = append(p.sent, p.last)
 	p.mu.Unlock()
 	return nil
 }

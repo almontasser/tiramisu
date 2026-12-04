@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"tiramisu/internal/prowlarr"
@@ -30,6 +31,7 @@ type converter struct {
 	dryRun    bool
 	now       func() time.Time
 	logf      func(string, ...any)
+	mu        sync.Mutex // one store write at a time
 }
 
 // failure is why one source could not convert a post.
@@ -44,43 +46,90 @@ type failure struct {
 
 func (f *failure) Error() string { return f.outcome + ": " + f.detail }
 
-// convert runs one post: Easynews, then Prowlarr, and files the first release that holds
-// exactly the post's size and whose sampled articles are on the servers. An error wrapping
-// errAbort stops the run.
-func (c *converter) convert(ctx context.Context, p usenetstore.Post, rec *record) error {
-	if done, err := c.finish(p); err != nil {
-		rec.Outcome, rec.Detail = outError, err.Error()
-		return nil
-	} else if done {
-		rec.Outcome, rec.Detail = outConverted, "finished a conversion an earlier run filed"
-		return nil
+// searchJob finds the post on Easynews alone (its name, else a shorter query). It leaves
+// j.hit, or j.fail: not-found (Prowlarr may still find it), an inconclusive answer or an abort.
+// drop is a search cut short by the run stopping: the post is not recorded.
+func (c *converter) searchJob(ctx context.Context, j *job) (drop bool) {
+	hit, how, ok, err := find(ctx, c.en, j.p)
+	switch {
+	case errors.Is(err, errAbort):
+		j.fail = &failure{outcome: outError, detail: err.Error(), abort: true}
+	case err != nil && ctx.Err() != nil:
+		return true
+	case err != nil:
+		j.fail = &failure{outcome: outError, detail: err.Error()}
+	case !ok:
+		j.fail = &failure{outcome: outNotFound, detail: "Easynews lists no post with its hash, or its name and size", fallback: true}
+	default:
+		j.hit = hit
+		j.rec.Match, j.rec.Posted = how, hit.Posted
 	}
-	f := c.viaEasynews(ctx, p, rec)
+	return false
+}
+
+// fetchJob asks dl-nzb for the hit's NZB and parses it into j.files, or leaves j.fail.
+func (c *converter) fetchJob(ctx context.Context, j *job) (drop bool) {
+	data, err := c.en.nzb(ctx, j.hit)
+	switch {
+	case errors.Is(err, errAbort):
+		j.fail = &failure{outcome: outError, detail: err.Error(), abort: true}
+		return false
+	case err != nil && ctx.Err() != nil:
+		return true
+	case err != nil:
+		j.fail = &failure{outcome: outError, detail: err.Error()}
+		return false
+	}
+	files, err := usenet.ParseNZBFiles(bytes.NewReader(data))
+	if err != nil || len(files) == 0 {
+		j.fail = &failure{outcome: outError, detail: fmt.Sprintf("easynews NZB (%d bytes): %v", len(data), err), fallback: true}
+		return false
+	}
+	j.files = files
+	return false
+}
+
+// process runs the NNTP part of one post: lay out the Easynews NZB, check it and file it, and
+// when that fails (or Easynews had no release) and Prowlarr may still help, Prowlarr. j.err
+// wraps errAbort when the run was interrupted (or Easynews stopped it).
+func (c *converter) process(ctx context.Context, j *job) {
+	rec := &j.rec
+	f := j.fail
+	if f == nil {
+		rel, lf := c.layoutAndCheck(ctx, j.files, j.p, rec)
+		if lf == nil {
+			lf = c.file(j.p, rel, usenetstore.Source{GUID: "easynews:" + j.hit.Hash, Indexer: "easynews"})
+		}
+		if lf != nil {
+			lf.abort = ctx.Err() != nil
+		}
+		f = lf
+	}
 	if f == nil {
 		rec.Outcome = outConverted
-		return nil
+		return
 	}
 	rec.Outcome, rec.Detail = f.outcome, f.detail
 	if f.abort {
-		return fmt.Errorf("%s: %w", f.detail, errAbort)
+		j.err = fmt.Errorf("%s: %w", f.detail, errAbort)
+		return
 	}
 	if !f.fallback {
-		return nil
+		return
 	}
 	if c.pr == nil {
 		rec.Prowlarr = "not asked: no Prowlarr"
-		return nil
+		return
 	}
-	ok, note := c.viaProwlarr(ctx, p, rec)
+	ok, note := c.viaProwlarr(ctx, j.p, rec)
 	rec.Prowlarr = note
 	if ok {
 		rec.Outcome = outConvertedProwlarr
 		rec.Detail = "easynews: " + rec.Detail
 	}
 	if ctx.Err() != nil {
-		return fmt.Errorf("%v: %w", ctx.Err(), errAbort)
+		j.err = fmt.Errorf("%v: %w", ctx.Err(), errAbort)
 	}
-	return nil
 }
 
 // finish unparks a post an earlier run filed (usenetstore.Store.Finish). A dry run only
@@ -90,35 +139,9 @@ func (c *converter) finish(p usenetstore.Post) (bool, error) {
 		_, ok := c.store.Filed(p.ID)
 		return ok, nil
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return c.store.Finish(p.ID)
-}
-
-func (c *converter) viaEasynews(ctx context.Context, p usenetstore.Post, rec *record) *failure {
-	easyErr := func(err error) *failure {
-		return &failure{outcome: outError, detail: err.Error(), abort: errors.Is(err, errAbort) || ctx.Err() != nil}
-	}
-	hit, how, ok, err := find(ctx, c.en, p)
-	if err != nil {
-		return easyErr(err)
-	}
-	if !ok {
-		return &failure{outcome: outNotFound, detail: "Easynews lists no post with its hash, or its name and size", fallback: true}
-	}
-	rec.Match, rec.Posted = how, hit.Posted
-	data, err := c.en.nzb(ctx, hit)
-	if err != nil {
-		return easyErr(err)
-	}
-	files, err := usenet.ParseNZBFiles(bytes.NewReader(data))
-	if err != nil || len(files) == 0 {
-		return &failure{outcome: outError, detail: fmt.Sprintf("easynews NZB (%d bytes): %v", len(data), err), fallback: true}
-	}
-	rel, f := c.layoutAndCheck(ctx, files, p, rec)
-	if f != nil {
-		f.abort = ctx.Err() != nil
-		return f
-	}
-	return c.file(p, rel, usenetstore.Source{GUID: "easynews:" + hit.Hash, Indexer: "easynews"})
 }
 
 // layoutAndCheck lays the release out, compares its size with the post's and checks its
@@ -193,11 +216,15 @@ func describe(rel *usenet.Release) (string, int) {
 	return fmt.Sprintf("RAR set, %d volumes", len(rel.Volumes)), n
 }
 
-// file stores the release under the post's id; a dry run stores nothing.
+// file stores the release under the post's id; a dry run stores nothing. One post is filed at
+// a time, each in the store's own order: layout, usenet.json, then its removal from
+// easynews.json.
 func (c *converter) file(p usenetstore.Post, rel *usenet.Release, src usenetstore.Source) *failure {
 	if c.dryRun {
 		return nil
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if err := c.store.Convert(p.ID, rel, src, c.now()); err != nil {
 		return &failure{outcome: outError, detail: "store: " + err.Error()}
 	}

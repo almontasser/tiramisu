@@ -104,15 +104,16 @@ func postID(hash string) string {
 // fake serves the members API and Prowlarr. NZB subjects carry what the fake layout returns:
 // "size=N" and "missing".
 type fake struct {
-	t        *testing.T
-	mu       sync.Mutex
-	searches map[string][]map[string]any // gps -> rows
-	nzbs     map[string]string           // hash -> subject
-	answers  []int                       // queued statuses for the next Easynews requests
-	empty    int                         // empty search bodies to send
-	times    []time.Time                 // every Easynews request
-	byKind   map[string][]time.Time      // "search" or "dl-nzb" -> its requests
-	nzbAsked []url.Values
+	t         *testing.T
+	mu        sync.Mutex
+	searches  map[string][]map[string]any // gps -> rows
+	nzbs      map[string]string           // hash -> subject
+	answers   []int                       // queued statuses for the next Easynews requests
+	empty     int                         // empty search bodies to send
+	nzbStatus int                         // every dl-nzb answers this, when set
+	times     []time.Time                 // every Easynews request
+	byKind    map[string][]time.Time      // "search" or "dl-nzb" -> its requests
+	nzbAsked  []url.Values
 	// Prowlarr
 	prResults map[string][]map[string]any // query -> results
 	prNZB     map[string]string           // path -> subject
@@ -176,6 +177,10 @@ func (f *fake) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		json.NewEncoder(w).Encode(map[string]any{"data": f.searches[q.Get("gps")]})
 	case "/2.0/api/dl-nzb":
+		if f.nzbStatus != 0 {
+			w.WriteHeader(f.nzbStatus)
+			return
+		}
 		body, _ := io.ReadAll(r.Body)
 		v, _ := url.ParseQuery(string(body))
 		f.nzbAsked = append(f.nzbAsked, v)
@@ -268,7 +273,7 @@ func testOptions(t *testing.T, f *fake, state string) *options {
 	return &options{state: state, report: filepath.Join(filepath.Dir(state), "report.json"),
 		searchPace: 30 * time.Millisecond, nzbPace: 30 * time.Millisecond, safePace: 30 * time.Millisecond, backoffs: []time.Duration{10 * time.Millisecond}, max429: 2,
 		easynewsURL: f.srv.URL, prowlarrURL: f.srv.URL + "/prowlarr", prowlarrTag: "tiramisu", maxGrabs: 2,
-		checkTries: 2, checkWait: time.Millisecond, skipIPCheck: true,
+		checkTries: 2, checkWait: time.Millisecond, skipIPCheck: true, workers: 3,
 		logger: log.New(io.Discard, "", 0), stdout: io.Discard, httpClient: f.srv.Client(),
 		envUser: "user", envPass: "pass", prowlarrKey: "prkey",
 		layout: fakeLayout, check: func(context.Context, *usenet.Release) error { return nil }}
@@ -402,7 +407,7 @@ func TestRunConvertsUnderTheOldIDs(t *testing.T) {
 	// Each kind paced on its own.
 	for kind, times := range f.byKind {
 		for i := 1; i < len(times); i++ {
-			if d := times[i].Sub(times[i-1]); d < 29*time.Millisecond {
+			if d := times[i].Sub(times[i-1]); d < 20*time.Millisecond { // paced 30 ms when sent; arrival times vary with connection setup
 				t.Errorf("Easynews %s requests %d and %d %s apart", kind, i-1, i, d)
 			}
 		}
@@ -732,11 +737,14 @@ func TestA429SlowsOnlyItsKind(t *testing.T) {
 	}
 	// dl-nzb: 1 ok, 2 429, 3 (the retry) and on at 80 ms at least.
 	for i := 3; i < len(nzbTimes); i++ {
-		if d := nzbTimes[i].Sub(nzbTimes[i-1]); d < 79*time.Millisecond {
+		if d := nzbTimes[i].Sub(nzbTimes[i-1]); d < 65*time.Millisecond { // paced 80 ms when sent; arrival times vary with connection setup
 			t.Errorf("dl-nzb %d after the 429: %s after the one before", i, d)
 		}
 	}
 	ns, ss := en.nzbPace.stats(), en.searchPace.stats()
+	if ns.MinGap < 0.001 {
+		t.Errorf("dl-nzb sent %.4fs apart", ns.MinGap)
+	}
 	if ns.Requests != 5 || ns.Got429 != 1 || ns.First429 != 2 || ns.Final != 0.08 || ns.Spacing != 0.005 {
 		t.Errorf("dl-nzb stats %+v", ns)
 	}
@@ -766,5 +774,209 @@ func TestPacerSpacesCallers(t *testing.T) {
 	}
 	if p.slowTo(10 * time.Millisecond) {
 		t.Error("slowTo lowered the spacing")
+	}
+}
+
+// checkStoreFiles reads the store's files as a restart would and fails on any state a stop
+// could leave that is neither parked nor fully converted: a post gone from easynews.json
+// without its usenet.json entry, or an entry without its layout.
+func checkStoreFiles(state string, posts []fakePost) error {
+	data, err := os.ReadFile(filepath.Join(state, "easynews.json"))
+	if err != nil {
+		return err
+	}
+	var items []map[string]any
+	if err := json.Unmarshal(data, &items); err != nil {
+		return err
+	}
+	parked := map[string]bool{}
+	for _, it := range items {
+		if h, _ := it["hash"].(string); h != "" {
+			parked[h] = true
+		}
+	}
+	entries := map[string]usenetstore.Entry{}
+	if data, err := os.ReadFile(filepath.Join(state, "usenet.json")); err == nil {
+		var list []usenetstore.Entry
+		if err := json.Unmarshal(data, &list); err != nil {
+			return err
+		}
+		for _, e := range list {
+			entries[e.ID] = e
+		}
+	}
+	for _, p := range posts {
+		id := postID(p.hash)
+		e, filed := entries[id]
+		if !parked[p.hash] && (!filed || e.Size != p.size || e.Name != p.name) {
+			return fmt.Errorf("%s left easynews.json, usenet.json lists %+v", p.hash, e)
+		}
+		if filed {
+			data, err := os.ReadFile(filepath.Join(state, "usenet", id+".json"))
+			if err != nil {
+				return fmt.Errorf("%s in usenet.json without its layout: %v", p.hash, err)
+			}
+			var rel usenet.Release
+			if err := json.Unmarshal(data, &rel); err != nil || rel.Size != p.size {
+				return fmt.Errorf("%s layout %d bytes, %v", p.hash, rel.Size, err)
+			}
+		}
+	}
+	return nil
+}
+
+func manyPosts(n int, f *fake) []fakePost {
+	var posts []fakePost
+	for i := 0; i < n; i++ {
+		p := fakePost{fmt.Sprintf("hash%02d", i), fmt.Sprintf("Film.%02d.2020.1080p-GRP", i), ".mkv", int64(1000 + i)}
+		posts = append(posts, p)
+		f.searches[solrClean(p.name)] = []map[string]any{row4(p, p.hash)}
+		f.nzbs[p.hash] = fmt.Sprintf("%s size=%d", p.hash, p.size)
+	}
+	return posts
+}
+
+// With several workers the NNTP work of posts overlaps, and the next posts' Easynews requests
+// go out meanwhile; the store's files are whole at every point a worker looks at them, and
+// every post ends converted.
+func TestPipelineOverlapsAndKeepsTheStoreWhole(t *testing.T) {
+	f := newFake(t)
+	posts := manyPosts(12, f)
+	state := writeState(t, posts)
+	o := testOptions(t, f, state)
+	o.searchPace, o.nzbPace, o.workers = 5*time.Millisecond, 5*time.Millisecond, 4
+	var mu sync.Mutex
+	inLayout, most, requestsDuringLayout := 0, 0, 0
+	o.layout = func(ctx context.Context, files []usenet.NZBFile, name string) (*usenet.Release, error) {
+		if err := checkStoreFiles(state, posts); err != nil {
+			t.Error(err)
+		}
+		f.mu.Lock()
+		before := len(f.times)
+		f.mu.Unlock()
+		mu.Lock()
+		inLayout++
+		most = max(most, inLayout)
+		mu.Unlock()
+		time.Sleep(40 * time.Millisecond)
+		mu.Lock()
+		inLayout--
+		mu.Unlock()
+		f.mu.Lock()
+		requestsDuringLayout = max(requestsDuringLayout, len(f.times)-before)
+		f.mu.Unlock()
+		return fakeLayout(ctx, files, name)
+	}
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkStoreFiles(state, posts); err != nil {
+		t.Error(err)
+	}
+	if most < 2 || requestsDuringLayout == 0 {
+		t.Errorf("at most %d layouts at once, %d Easynews requests during one", most, requestsDuringLayout)
+	}
+	rep := loadTestReport(t, o.report)
+	if rep.Totals[outConverted] != len(posts) || rep.PostsLeft != 0 || rep.Runs[0].Processed != len(posts) {
+		t.Errorf("totals %v, left %d, run %+v", rep.Totals, rep.PostsLeft, rep.Runs[0])
+	}
+	_, s := refsOf(t, state)
+	for _, p := range posts {
+		if s.Parked(postID(p.hash)) {
+			t.Errorf("%s parked", p.hash)
+		}
+	}
+	if pc := rep.Runs[0].Pacing; pc["search"].Requests != len(posts) || pc["dl-nzb"].Requests != len(posts) ||
+		pc["search"].MinGap < 0.005 || pc["dl-nzb"].MinGap < 0.005 {
+		t.Errorf("pacing %+v", pc)
+	}
+}
+
+// A stop while posts wait in the queues: the posts being checked finish and are recorded, the
+// queued ones stay parked and unrecorded, and the next run converts them.
+func TestStopLeavesQueuedPostsParked(t *testing.T) {
+	f := newFake(t)
+	posts := manyPosts(8, f)
+	state := writeState(t, posts)
+	o := testOptions(t, f, state)
+	o.searchPace, o.nzbPace, o.workers = time.Millisecond, time.Millisecond, 1
+	o.stopSignaled = &atomic.Bool{}
+	first := true
+	o.layout = func(ctx context.Context, files []usenet.NZBFile, name string) (*usenet.Release, error) {
+		if first {
+			first = false
+			// Let the Easynews stages fill the queue, then stop mid-post.
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				f.mu.Lock()
+				n := len(f.byKind["dl-nzb"])
+				f.mu.Unlock()
+				if n >= 4 {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			o.stopSignaled.Store(true)
+		}
+		return fakeLayout(ctx, files, name)
+	}
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkStoreFiles(state, posts); err != nil {
+		t.Error(err)
+	}
+	rep := loadTestReport(t, o.report)
+	if r := rep.Runs[0]; r.Stopped != "signal" || r.Processed != 1 || r.PostsLeft != len(posts)-1 {
+		t.Errorf("run %+v", r)
+	}
+	_, s := refsOf(t, state)
+	for i, p := range posts {
+		rec, ok := rep.last(postID(p.hash))
+		if i == 0 && (!ok || rec.Outcome != outConverted || s.Parked(postID(p.hash))) {
+			t.Errorf("first post %+v", rec)
+		}
+		if i > 0 && (ok || !s.Parked(postID(p.hash))) {
+			t.Errorf("queued post %s recorded %v, parked %v", p.hash, ok, s.Parked(postID(p.hash)))
+		}
+	}
+	if err := runMain(context.Background(), testOptions(t, f, state)); err != nil {
+		t.Fatal(err)
+	}
+	rep = loadTestReport(t, o.report)
+	if rep.Totals[outConverted] != len(posts) || rep.PostsLeft != 0 {
+		t.Errorf("resume: totals %v, left %d", rep.Totals, rep.PostsLeft)
+	}
+}
+
+// A refused dl-nzb stops the searches at once, and records the post it was for.
+func TestAbortOnNZBStopsTheSearches(t *testing.T) {
+	f := newFake(t)
+	posts := manyPosts(6, f)
+	state := writeState(t, posts)
+	f.nzbStatus = http.StatusForbidden
+	o := testOptions(t, f, state)
+	o.searchPace, o.nzbPace = 20*time.Millisecond, 20*time.Millisecond
+	if err := runMain(context.Background(), o); err != nil {
+		t.Fatal(err)
+	}
+	rep := loadTestReport(t, o.report)
+	if r := rep.Runs[0]; r.Processed != 1 || !strings.Contains(r.Stopped, "403") {
+		t.Errorf("run %+v", r)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	nzb := f.byKind["dl-nzb"]
+	after := 0
+	for _, s := range f.byKind["search"] {
+		if s.After(nzb[0].Add(5 * time.Millisecond)) {
+			after++
+		}
+	}
+	if len(nzb) != 1 || after > 0 {
+		t.Errorf("%d dl-nzb, %d searches after the 403", len(nzb), after)
+	}
+	if err := checkStoreFiles(state, posts); err != nil {
+		t.Error(err)
 	}
 }
