@@ -256,7 +256,7 @@ func (e *TVGoEngine) feedFileShow(ctx context.Context, show tmdb.TVShow, streams
 		}
 	}
 	known := e.showKnownTitles(ctx, show.ID, details)
-	kept = e.keepShowReleases(kept, showRef{tvdb: ids.TVDB, imdb: imdbNumber(ids.IMDb), tmdb: show.ID, titles: known}, name)
+	kept = e.keepShowReleases(kept, showRef{tvdb: ids.TVDB, imdb: imdbNumber(ids.IMDb), tmdb: show.ID, year: showYear(details), titles: known}, name)
 	airedEps := map[int]int{}
 	for _, sd := range details.Seasons {
 		if sd.SeasonNumber > 0 && sd.EpisodeCount > 0 {

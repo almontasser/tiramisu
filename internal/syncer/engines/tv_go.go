@@ -1256,7 +1256,8 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdb
 	seenHashes := make(map[string]bool)
 	// Only the show's releases count, as candidates and as evidence of what the indexers hold
 	// (coverage, RawSeen): showRef.owns.
-	ref := showRef{tvdb: tvdbID, imdb: imdbNumber(imdbID), tmdb: tmdbID, titles: e.showKnownTitles(ctx, tmdbID, details)}
+	ref := showRef{tvdb: tvdbID, imdb: imdbNumber(imdbID), tmdb: tmdbID, year: showYear(details),
+		titles: e.showKnownTitles(ctx, tmdbID, details), wrongYear: new(atomic.Bool)}
 
 	// Build TMDB episode cap per season — used to reject streams beyond the canonical count
 	tmdbSeasonEps := make(map[int]int)
@@ -1462,6 +1463,17 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdb
 			}
 		}
 		e.logger.Printf("    Torrentio fallback for S%v: %d streams total from %d eps in %v", missing, len(allStreams), epsFetched, time.Since(tt).Round(time.Millisecond))
+	}
+
+	// A release refused only for its year may be the show's own (showRef.wrongYear), as a film's
+	// may (filmRef.inconclusive): no season of the search is Strict, so neither the reaper
+	// (dropReplacedPack) nor the health job (a dead episode dropped to a gap) condemns on it.
+	if ref.wrongYear.Load() {
+		e.logger.Printf("    [ShowMatch] %s: releases were refused for a year other than %d: the search is not conclusive", showName, ref.year)
+		for season, st := range seasonComplete {
+			st.Strict = false
+			seasonComplete[season] = st
+		}
 	}
 
 	return e.classifyAndFilter(allStreams, startSeason, endSeason, airedSeasonEps, nb), seasonComplete

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"tiramisu/internal/catalog/tmdb"
@@ -99,6 +100,79 @@ func TestShowPicksOfTheFirstDryRun(t *testing.T) {
 	tv := p12TVEngine()
 	if c := tv.classifyStream(torrentStream("Cam.Girls.S01E01.1080p.WEB.h264-GRP", "1080p", 200, 2)); c == nil {
 		t.Error("a show named Cam was taken for a CAM")
+	}
+}
+
+// Dark Matter (2024) S02 was planned the pack of Dark Matter (2015), its namesake: a name with
+// the show's title and another year is another show's (Sonarr's FindSeries), unless the year is
+// part of one of its titles; a year after the episode marker is not the name's.
+func TestShowYearOfTheFirstDryRun(t *testing.T) {
+	for _, tc := range []struct {
+		titles    []string
+		year      int
+		name      string
+		want      bool
+		wrongYear bool
+	}{
+		{[]string{"Dark Matter"}, 2024, "Dark Matter (2015) S02 S02 (1080p BluRay x265 HEVC 10bit AAC 5.1 Silence)", false, true},
+		{[]string{"Dark Matter"}, 2024, "Dark.Matter.2015.S02E10.1080p.BluRay.x264-ROVERS", false, true},
+		{[]string{"Dark Matter"}, 2024, "Dark.Matter.2024.S02.Complete.1080p.ATVP.WEB-DL.DDP5.1.H.264-GRP", true, false},
+		{[]string{"Dark Matter"}, 2024, "Dark.Matter.S02.1080p.BluRay.x264-ROVERS", true, false},
+		{[]string{"Dark Matter"}, 2015, "Dark Matter (2015) S02 S02 (1080p BluRay x265 HEVC 10bit AAC 5.1 Silence)", true, false},
+		{[]string{"1923"}, 2022, "1923.S01E01.1080p.WEB.h264-GRP", true, false},
+		{[]string{"1923"}, 2022, "1923.2022.S01E01.1080p.WEB.h264-GRP", false, false}, // as before: Sonarr's first-four-digits title is not ported
+		{[]string{"Class of '07"}, 2023, "Class.of.07.S01E01.1080p.AMZN.WEB-DL.DDP5.1.H.264-GRP", true, false},
+		{[]string{"Space: 1999"}, 1975, "Space.1999.S01E01.1080p.BluRay.x264-GRP", true, false},
+		{[]string{"Space: 1999"}, 1975, "Space.1999.1975.S01E01.1080p.BluRay.x264-GRP", true, false},
+		{[]string{"Chicago P.D."}, 2014, "Chicago.P.D.S08E12.2020.1080p.WEB.h264-GRP", true, false},
+		{[]string{"WWE NXT"}, 2010, "WWE.NXT.2026.11.17.1080p.WEB.h264-HEEL", true, false},
+		{[]string{"Shetland"}, 2013, "Shetland.(2013).S04E02.1080p.AMZN.Webrip.mkv", true, false},
+		// The show's year unknown: years aside, as before.
+		{[]string{"Dark Matter"}, 0, "Dark Matter (2015) S02 S02 (1080p BluRay x265 HEVC 10bit AAC 5.1 Silence)", true, false},
+		{[]string{"Dark Matter"}, 0, "Dark.Matter.2024.S02.Complete.1080p.ATVP.WEB-DL.DDP5.1.H.264-GRP", true, false},
+	} {
+		ref := showRef{year: tc.year, titles: tc.titles, wrongYear: new(atomic.Bool)}
+		if got, by := ref.owns(torrentStream(tc.name, "1080p", 200, 2)); got != tc.want || ref.wrongYear.Load() != tc.wrongYear {
+			t.Errorf("%s for %v (%d, by %s): %v wrongYear %v, want %v %v", tc.name, tc.titles, tc.year, by, got, ref.wrongYear.Load(), tc.want, tc.wrongYear)
+		}
+	}
+	// The feed's ref records nothing.
+	if ok, _ := (showRef{year: 2024, titles: []string{"Dark Matter"}}).owns(torrentStream("Dark.Matter.2015.S02E10.1080p.BluRay.x264-ROVERS", "1080p", 200, 2)); ok {
+		t.Error("the feed took Dark Matter (2015) for Dark Matter (2024)")
+	}
+}
+
+// A refusal for the year alone may be of the show's own release (TMDB's first-air year is not
+// TVDB's), so like a film's (TestDeadFilmKeptWhenOnlyTheYearDiffers) it leaves the season not
+// Strict: the health job does not drop a dead episode to a gap on it. Show first aired in 2020.
+func TestShowSeasonNotStrictWhenOnlyTheYearDiffers(t *testing.T) {
+	for _, tc := range []struct {
+		names  []string
+		strict bool
+	}{
+		{[]string{"Show.S01E02.1080p.WEB.h264-GRP"}, true},
+		{[]string{"Show.S01E02.1080p.WEB.h264-GRP", "Another.Show.2011.S01E01.1080p.WEB.h264-GRP"}, true},
+		{[]string{"Show.S01E02.1080p.WEB.h264-GRP", "Show.2011.S01E01.1080p.WEB.h264-GRP"}, false},
+	} {
+		var items []map[string]any
+		for i, n := range tc.names {
+			items = append(items, torrentItem(10+i, n, 2))
+		}
+		ht, _, key, old, _ := healthTVFixture(t, nil)
+		ht.e.prowlarr = newProwlarrClient(newP12Prowlarr(t, func(ix int, _ map[string][]string) []map[string]any {
+			if ix == 2 {
+				return items
+			}
+			return nil
+		}).cfg())
+		res, err := ht.Season(context.Background(), SeasonRequest{Season: 1, Replace: true, DryRun: true,
+			Entries: []metadb.EpisodeEntry{{EpisodeKey: key, FilePath: old, Hash: usenetID("inc"), ShowIMDB: "tt1"}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Strict != tc.strict || !res.RawSeen || res.Offered[key] {
+			t.Errorf("%v: strict %v raw %v offered %v, want strict %v", tc.names, res.Strict, res.RawSeen, res.Offered[key], tc.strict)
+		}
 	}
 }
 

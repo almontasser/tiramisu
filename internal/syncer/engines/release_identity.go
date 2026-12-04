@@ -123,12 +123,27 @@ func (e *MovieGoEngine) filmRef(ctx context.Context, imdbID, title string, year 
 	return ref
 }
 
-// showRef is the show a search is for: its ids and every title it goes by (showKnownTitles).
+// showRef is the show a search is for: its ids, every title it goes by (showKnownTitles) and
+// the year it first aired (TMDB's first_air_date, 0 when unknown).
 type showRef struct {
 	tvdb   int
 	imdb   int
 	tmdb   int
+	year   int
 	titles []string
+	// wrongYear, when set, records a release refused only for its year (showTitleEnd): it may
+	// be the show's own when TMDB's first-air year differs from the release's (Sonarr reads
+	// TVDB's), so the search cannot condemn a season. Nil where nothing is condemned (the feed).
+	wrongYear *atomic.Bool
+}
+
+// showYear is a show's first-air year, 0 when TMDB lists no date.
+func showYear(details *tmdb.TVDetail) int {
+	if details == nil || len(details.FirstAirDate) < 4 {
+		return 0
+	}
+	y, _ := strconv.Atoi(details.FirstAirDate[:4])
+	return y
 }
 
 // owns reports whether a release is the show's, and by what: "tvdb", "imdb", "tmdb" or "title".
@@ -142,7 +157,11 @@ func (r showRef) owns(s prowlarr.Stream) (bool, string) {
 	case s.TvdbID <= 0 && s.TmdbID > 0 && r.tmdb > 0:
 		return s.TmdbID == r.tmdb, "tmdb"
 	}
-	return namesShowExactly(firstLine(s.Title), r.titles), "title"
+	end, wrongYear := showTitleEnd(firstLine(s.Title), r.titles, r.year)
+	if wrongYear && r.wrongYear != nil {
+		r.wrongYear.Store(true)
+	}
+	return end >= 0, "title"
 }
 
 // keepShowReleases drops the releases that are not the show's (showRef.owns) and logs how many
@@ -221,27 +240,48 @@ func cleanShowTitle(s string, years bool) string {
 
 // showTitleEnd returns where one of the show's titles ends in a release name, or -1 when the
 // name is not the show's: the part before a season, episode, date or quality marker, cleaned,
-// equals a known title, years aside. A title extended with more words ("All American
-// Homecoming") or a word inside another ("Hanazakari" for "NAZA") is no match.
-func showTitleEnd(name string, known []string) int {
-	want := map[string]bool{}
+// equals a known title. A title extended with more words ("All American Homecoming") or a word
+// inside another ("Hanazakari" for "NAZA") is no match.
+//
+// Years follow Sonarr 03f822c782, ParsingService.cs FindSeries (line 517; 591-606): the series
+// title as parsed, year included, is looked up first (FindAllByTitle(SeriesTitle)), so a title
+// that holds a year matches it ("1923", "Space: 1999", "Shetland (2013)"); then, when the name
+// carries a year (Parser.cs:554 YearInTitleRegex, Parser.cs:987-1002 GetSeriesTitleInfo), the
+// title without it and that year: FindAllByTitle(TitleWithoutYear, Year), whose query is
+// "(CleanOriginalTitle == cleanTitle || CleanTitle == cleanTitle) && s.Year == year"
+// (SeriesRepository.cs:53). A name of the show's title with another year is another show's
+// ("Dark Matter (2015)" for Dark Matter, 2024): refused, and wrongYear says so. Sonarr's Year is
+// TVDB's, year here TMDB's first-air year; 0 (unknown) leaves years aside, as before. Only a year
+// before the marker counts: "Chicago.P.D.S08E12.2020" ends its name at S08E12. Unlike Sonarr,
+// which takes the first four digits after the title, every 19xx or 20xx year of the name is
+// tried, as films try every year (library.MovieTitleMatch): "Space.1999.1975" is Space: 1999.
+func showTitleEnd(name string, known []string, year int) (end int, wrongYear bool) {
+	kept, aside := map[string]bool{}, map[string]bool{}
 	for _, k := range known {
-		for _, years := range []bool{true, false} {
-			if c := cleanShowTitle(k, years); c != "" {
-				want[c] = true
-			}
+		if c := cleanShowTitle(k, false); c != "" {
+			kept[c], aside[c] = true, true
+		}
+		if c := cleanShowTitle(k, true); c != "" {
+			aside[c] = true
 		}
 	}
+	y := strconv.Itoa(year)
 	start, cuts := showNameCuts(name)
 	for _, cut := range append(cuts, len(name)) {
 		prefix := name[start:cut]
-		for _, years := range []bool{true, false} {
-			if c := cleanShowTitle(prefix, years); c != "" && want[c] {
-				return cut
-			}
+		if kept[cleanShowTitle(prefix, false)] {
+			return cut, false // the name, its years included, is a title
 		}
+		if c := cleanShowTitle(prefix, true); c == "" || !aside[c] {
+			continue
+		}
+		years := reShowYear.FindAllString(prefix, -1)
+		if len(years) == 0 || year <= 0 || slices.Contains(years, y) {
+			return cut, false
+		}
+		wrongYear = true
 	}
-	return -1
+	return -1, wrongYear
 }
 
 // showTail is the part of a release name after its show name: from the first season, episode,

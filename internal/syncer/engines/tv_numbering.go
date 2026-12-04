@@ -555,9 +555,13 @@ func (e *TVGoEngine) recordDaily(tmdbID int, st *dailyState, gate usenetGate, se
 }
 
 // namesShowExactly reports whether a release's name is one of the show's titles, years aside
-// (fork af3585a, widened to every release: showTitleEnd). The torrent contents check
-// (filesMatchShow) also takes a title extended with more words ("lucky 2026 extended").
-func namesShowExactly(name string, known []string) bool { return showTitleEnd(name, known) >= 0 }
+// (fork af3585a, widened to every release: showTitleEnd, with the show's year unknown). The
+// torrent contents check (filesMatchShow) also takes a title extended with more words ("lucky
+// 2026 extended").
+func namesShowExactly(name string, known []string) bool {
+	end, _ := showTitleEnd(name, known, 0)
+	return end >= 0
+}
 
 // usenetAddFailed is Sonarr's grab loop for a Usenet release the add could not file
 // (ProcessDownloadDecisions.cs, 03f822c782, lines 51-114 and 196-227; fork 3e13757): Usenet
