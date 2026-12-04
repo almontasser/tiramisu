@@ -2531,6 +2531,6 @@ func (e *TVGoEngine) contentsBelongToShow(files []FileStat, knownTitles []string
 		return true
 	}
 	e.logger.Printf("    [ShowMatch] %s: contents do not match (%q) — %s",
-		showName, showPrefixFromFilename(names[0]), releaseTitle[:min(70, len(releaseTitle))])
+		showName, showEvidence(names), releaseTitle[:min(70, len(releaseTitle))])
 	return !tvShowMatchEnforce
 }

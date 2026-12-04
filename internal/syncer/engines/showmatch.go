@@ -3,7 +3,10 @@ package engines
 import (
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
+
+	"tiramisu/internal/library"
 
 	"golang.org/x/text/runes"
 	"golang.org/x/text/transform"
@@ -81,11 +84,57 @@ func titlesMatch(prefix, known string) bool {
 
 func squashSpaces(s string) string { return strings.ReplaceAll(s, " ", "") }
 
+// reAnimeEpisodeNumber is the anime episode number of reShowTitleStop alone ("Show - 05"):
+// the rest of that pattern (resolution, "Complete", "Season") names no episode.
+var reAnimeEpisodeNumber = regexp.MustCompile(`[\s._]+-[\s._]*\d{1,4}\b`)
+
+// fileNamesEpisode reports whether a file's own name carries an episode marker the
+// parsers read: SxxEyy, 1x02, an anime episode number or an air date. Only such a name
+// says which show the file is; "unpack.mkv" or "<hash>.eztv.re.mkv" says nothing, and
+// the release name (checked by showRef.owns) stands for it. Sonarr does the same on
+// import: a file name that does not parse falls back to the release or folder name
+// (AggregateEpisodes.GetBestEpisodeInfo), and MatchesFolderSpecification accepts a file
+// with no parsed info ("No file ParsedEpisodeInfo, skipping check"). The folder is not
+// read here: it is the release name, already checked.
+func fileNamesEpisode(path string) bool {
+	name := path
+	if i := strings.LastIndexByte(name, '/'); i >= 0 {
+		name = name[i+1:]
+	}
+	if reShowMarker.MatchString(name) || reAnimeEpisodeNumber.MatchString(name) {
+		return true
+	}
+	if _, ep := library.ParseSeasonEpisode(name); ep > 0 {
+		return true
+	}
+	if m := reTVAirDate.FindStringSubmatch(name); m != nil {
+		if _, err := time.Parse("2006-01-02", m[1]+"-"+m[2]+"-"+m[3]); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// showEvidence returns the prefix of the first file that is evidence about the show
+// (fileNamesEpisode and a non-empty prefix), "" when none is.
+func showEvidence(filenames []string) string {
+	for _, f := range filenames {
+		if !fileNamesEpisode(f) {
+			continue
+		}
+		if p := showPrefixFromFilename(f); p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
 // filesMatchShow reports whether a torrent's real contents belong to the show we
 // asked for. Release titles are written by whoever uploaded them; the files
 // inside are what ends up in the library, so those are what we check.
-// Files with no usable prefix cannot disagree, so a torrent made only of those
-// is accepted rather than rejected on absent evidence.
+// Only a file whose name carries an episode marker (fileNamesEpisode) and a show
+// prefix is evidence; a torrent with none is accepted rather than rejected on absent
+// evidence, and its release name decides.
 func filesMatchShow(filenames []string, knownTitles []string) (matched, decidable bool) {
 	var normKnown []string
 	for _, k := range knownTitles {
@@ -98,6 +147,9 @@ func filesMatchShow(filenames []string, knownTitles []string) (matched, decidabl
 	}
 
 	for _, f := range filenames {
+		if !fileNamesEpisode(f) {
+			continue
+		}
 		prefix := showPrefixFromFilename(f)
 		if prefix == "" {
 			continue
