@@ -112,3 +112,27 @@ func EpisodeGroupFolders(ctx context.Context) (map[string]bool, error) {
 	}
 	return f(ctx)
 }
+
+// VideoSizesFunc returns the width and height of the video the media server probed for each
+// stub path it holds (mediaserver.Reporter.VideoSizes); a path it holds nothing for is left
+// out, and an error means it did not answer.
+type VideoSizesFunc func(ctx context.Context, paths []string) (map[string][2]int, error)
+
+var videoSizes struct {
+	sync.RWMutex
+	f VideoSizesFunc
+}
+
+// SetVideoSizes installs the lookup the movie engines score a film by when its release name
+// states no resolution; nil (no Jellyfin) knows no size.
+func SetVideoSizes(f VideoSizesFunc) {
+	videoSizes.Lock()
+	videoSizes.f = f
+	videoSizes.Unlock()
+}
+
+func installedVideoSizes() VideoSizesFunc {
+	videoSizes.RLock()
+	defer videoSizes.RUnlock()
+	return videoSizes.f
+}

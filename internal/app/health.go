@@ -56,6 +56,9 @@ func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager], tv *engi
 		// Shows in an episode group's order: never replaced, dropped or upgraded by TMDB's
 		// seasons, by the job or a Library replace.
 		engines.SetEpisodeGroups(jellyfinReporter.EpisodeGroupFolders)
+		// A film whose release name states no resolution is scored at its video's (the movie
+		// sync and the film upgrades).
+		engines.SetVideoSizes(jellyfinReporter.VideoSizes)
 	}
 	engines.SetHealthSource(j.Source())
 	// Without a state DB there is no budget to keep: the syncs change as upstream does.

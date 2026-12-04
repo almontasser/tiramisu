@@ -472,6 +472,7 @@ func (e *MovieGoEngine) searchDiscovered(ctx context.Context) error {
 
 	existingIndex, diskHashes := e.buildExistingMovieIndex()
 	e.logger.Printf("[MovieSync] Existing index: %d movies, %d hashes on disk", len(existingIndex), len(diskHashes))
+	e.sizeUnnamed(ctx, existingIndex)
 
 	e.flagDeadTitles(existingIndex)
 
@@ -566,6 +567,9 @@ type movieFile struct {
 	score int
 	// is4K is stored, not inferred from score: the 4K weight is user-configurable.
 	is4K bool
+	// size is the width and height of the video Jellyfin probed, read only for a film whose
+	// release name states no resolution (sizeUnnamed); zero when unknown.
+	size [2]int
 }
 
 func (e *MovieGoEngine) buildExistingMovieIndex() (map[string]movieFile, map[string]bool) {
@@ -1112,7 +1116,10 @@ func (e *MovieGoEngine) filterMovieStreams(streams []prowlarr.Stream, ref *filmR
 // incumbentScore is the quality the film's current release is compared at: its own release
 // name scored as a candidate is, with no seeders, when it is known (every stub that is not
 // 2160p is named _1080p, whatever the release was), else the stub name's. A CAM, telesync or
-// screener scores 0, so any release replaces it (gap G9).
+// screener scores 0, so any release replaces it (gap G9). A release name that states no
+// resolution is scored at the resolution of the video Jellyfin probed (sizeUnnamed), as the TV
+// backfill scores such rows; without one the stub name's score stands, never 0. So a 1080p
+// incumbent is never upgraded (release-selection.md, "Threshold").
 func (e *MovieGoEngine) incumbentScore(f movieFile) int {
 	if f.path == "" || e.releaseFiles == nil || f.hash == "" {
 		return f.score
@@ -1128,7 +1135,67 @@ func (e *MovieGoEngine) incumbentScore(f movieFile) int {
 	if reMGarbage.MatchString(library.FilmTail(name, []string{title}, year)) || (reSDRes.MatchString(name) && !resolutionStatedHD(name)) {
 		return 0
 	}
+	if !resolutionStated(name) {
+		switch res := sizeResolution(f.size); res {
+		case "":
+			return f.score
+		case "480p":
+			return 0
+		default:
+			return e.movieQuality(name+" "+res, 0, res == "2160p")
+		}
+	}
 	return e.movieQuality(name, 0, is4KName(name))
+}
+
+// sizeResolution reads a video's width and height as release-selection.md reads Jellyfin's
+// sizes (health.is1080): a width of 1,800 or more, or a height of 1,000 or more, is 1080p, crops
+// included; the same margin over 3840x2160 (3,600 or 2,000) is 2160p. Anything smaller is
+// below 1080p ("480p": 720p is not told from SD this way). "" for no size.
+func sizeResolution(size [2]int) string {
+	switch {
+	case size[0] <= 0 && size[1] <= 0:
+		return ""
+	case size[0] >= 3600 || size[1] >= 2000:
+		return "2160p"
+	case size[0] >= 1800 || size[1] >= 1000:
+		return "1080p"
+	}
+	return "480p"
+}
+
+// sizeUnnamed asks Jellyfin, in one batch, for the video size of every film whose release name
+// states no resolution, for incumbentScore. Without Jellyfin, or when it does not answer, the
+// films keep their stub name's score.
+func (e *MovieGoEngine) sizeUnnamed(ctx context.Context, index map[string]movieFile) {
+	sizes := installedVideoSizes()
+	if sizes == nil || e.releaseFiles == nil {
+		return
+	}
+	var paths []string
+	for _, f := range index {
+		if f.hash == "" {
+			continue
+		}
+		if name, _, ok := e.releaseFiles(f.hash); ok && name != "" && !resolutionStated(name) {
+			paths = append(paths, f.path)
+		}
+	}
+	if len(paths) == 0 {
+		return
+	}
+	got, err := sizes(ctx, paths)
+	if err != nil {
+		e.logger.Printf("[MovieSync] Jellyfin did not answer for %d film(s) named with no resolution: they keep their stub's score: %v", len(paths), err)
+		return
+	}
+	for id, f := range index {
+		if sz, ok := got[f.path]; ok {
+			f.size = sz
+			index[id] = f
+		}
+	}
+	e.logger.Printf("[MovieSync] %d film(s) named with no resolution, %d sized by Jellyfin", len(paths), len(got))
 }
 
 // classifyMovieStream is classifyFilmStream for no film in particular: the name is not checked,

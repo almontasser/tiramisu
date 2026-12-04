@@ -316,6 +316,7 @@ func (h *HealthMovies) Begin(ctx context.Context) (end func(), err error) {
 	e.upgrades = 0
 	e.deadTitles = make(map[string]bool)
 	h.index, h.disk = e.buildExistingMovieIndex()
+	e.sizeUnnamed(ctx, h.index)
 	// The movie sync's negative caches are its own: this engine keeps what it learns in memory,
 	// and the job's week between tries does the rest.
 	return func() {
@@ -369,6 +370,7 @@ func (h *HealthMovies) Film(ctx context.Context, req FilmRequest) (FilmResult, e
 	res := FilmResult{Replaced: filed, Strict: e.hp.strict, Offered: e.hp.offered, Planned: e.hp.planned}
 	if filed {
 		h.index, h.disk = e.buildExistingMovieIndex()
+		e.sizeUnnamed(ctx, h.index)
 		if now := h.index[req.IMDB]; now.hash != "" && e.gostorm != nil {
 			res.Usenet = e.gostorm.IsUsenet(now.hash)
 		}
