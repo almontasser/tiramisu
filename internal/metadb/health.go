@@ -22,6 +22,10 @@ func (d *DB) execHealthSchema() error {
 		return err
 	}
 	_, _ = d.db.Exec(`INSERT OR IGNORE INTO schema_version (version, description) VALUES (1003, 'add change_budget, health_owned')`)
+	if _, err := d.db.Exec(healthTriesSchema); err != nil {
+		return err
+	}
+	_, _ = d.db.Exec(`INSERT OR IGNORE INTO schema_version (version, description) VALUES (1004, 'add health_tries, replaced_releases')`)
 	return nil
 }
 
@@ -290,4 +294,101 @@ func (d *DB) OwnedOn(day, hash string) bool {
 	var n int
 	err := d.reader().QueryRow(`SELECT COUNT(*) FROM health_owned WHERE hash = ? AND day = ?`, strings.ToLower(hash), day).Scan(&n)
 	return err == nil && n > 0
+}
+
+// health_tries is what the health job remembers of each thing it searched (an episode key, a
+// film, a season to upgrade, a show with holes): when it last searched it without a result, and
+// the first and last of its Strict searches that found nothing, for the drop rule.
+// replaced_releases keeps the release an episode or film was replaced from, never filed again
+// for it, as episode_gaps.dead_hash does for the reaper.
+const healthTriesSchema = `
+CREATE TABLE IF NOT EXISTS health_tries (
+    key         TEXT PRIMARY KEY,
+    last_try    INTEGER NOT NULL DEFAULT 0,
+    first_empty INTEGER NOT NULL DEFAULT 0,
+    last_empty  INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS replaced_releases (
+    key  TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    at   INTEGER NOT NULL,
+    PRIMARY KEY (key, hash)
+);`
+
+// HealthTry is one row of health_tries (Unix seconds).
+type HealthTry struct {
+	LastTry, FirstEmpty, LastEmpty int64
+}
+
+// HealthTries returns every row of health_tries.
+func (d *DB) HealthTries() (map[string]HealthTry, error) {
+	rows, err := d.reader().Query(`SELECT key, last_try, first_empty, last_empty FROM health_tries`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]HealthTry{}
+	for rows.Next() {
+		var k string
+		var t HealthTry
+		if err := rows.Scan(&k, &t.LastTry, &t.FirstEmpty, &t.LastEmpty); err != nil {
+			return nil, err
+		}
+		out[k] = t
+	}
+	return out, rows.Err()
+}
+
+// StampTry records a search of key that changed nothing; found, that it found something, which
+// ends a run of searches that found nothing.
+func (d *DB) StampTry(key string, at time.Time, found bool) error {
+	_, err := d.db.Exec(`INSERT INTO health_tries (key, last_try) VALUES (?, ?)
+		ON CONFLICT(key) DO UPDATE SET last_try = excluded.last_try,
+			first_empty = CASE WHEN ? THEN 0 ELSE first_empty END,
+			last_empty  = CASE WHEN ? THEN 0 ELSE last_empty END`, key, at.Unix(), found, found)
+	return err
+}
+
+// RecordEmpty records a Strict search of key that found nothing, and returns the first such
+// search not since cleared.
+func (d *DB) RecordEmpty(key string, at time.Time) (first time.Time, err error) {
+	if _, err = d.db.Exec(`INSERT INTO health_tries (key, last_try, first_empty, last_empty) VALUES (?, ?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET last_try = excluded.last_try, last_empty = excluded.last_empty,
+			first_empty = CASE WHEN first_empty = 0 THEN excluded.first_empty ELSE first_empty END`,
+		key, at.Unix(), at.Unix(), at.Unix()); err != nil {
+		return
+	}
+	var f int64
+	err = d.db.QueryRow(`SELECT first_empty FROM health_tries WHERE key = ?`, key).Scan(&f)
+	return time.Unix(f, 0), err
+}
+
+// ClearTry forgets key: it was replaced, or a search found something.
+func (d *DB) ClearTry(key string) error {
+	_, err := d.db.Exec(`DELETE FROM health_tries WHERE key = ?`, key)
+	return err
+}
+
+// RecordReplaced remembers that key was replaced from hash.
+func (d *DB) RecordReplaced(key, hash string, at time.Time) error {
+	_, err := d.db.Exec(`INSERT OR IGNORE INTO replaced_releases (key, hash, at) VALUES (?, ?, ?)`, key, strings.ToLower(hash), at.Unix())
+	return err
+}
+
+// ReplacedFrom returns the releases each key was replaced from.
+func (d *DB) ReplacedFrom() (map[string][]string, error) {
+	rows, err := d.reader().Query(`SELECT key, hash FROM replaced_releases`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string][]string{}
+	for rows.Next() {
+		var k, h string
+		if err := rows.Scan(&k, &h); err != nil {
+			return nil, err
+		}
+		out[k] = append(out[k], h)
+	}
+	return out, rows.Err()
 }

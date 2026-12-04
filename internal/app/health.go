@@ -12,6 +12,7 @@ import (
 	"tiramisu/internal/config"
 	"tiramisu/internal/health"
 	"tiramisu/internal/library"
+	"tiramisu/internal/libraryview"
 	"tiramisu/internal/metadb"
 	"tiramisu/internal/syncer/engines"
 )
@@ -23,7 +24,7 @@ var healthJob *health.Job
 
 // newHealthJob builds the health job over the library manager (set later, at startup) and
 // installs its verdicts where the syncs and the Usenet store read them.
-func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager]) *health.Job {
+func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager], tv *engines.HealthTV, movies *engines.HealthMovies) *health.Job {
 	out := io.Writer(os.Stdout)
 	if f, err := os.OpenFile(filepath.Join(logsDir, "health-sync.log"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); err == nil {
 		out = io.MultiWriter(os.Stdout, f)
@@ -47,6 +48,8 @@ func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager]) *health.
 		Playing:   ttffActiveByHash,
 		Now:       time.Now,
 		Out:       out,
+		TV:        tv,
+		Movies:    movies,
 	})
 	engines.SetHealthSource(j.Source())
 	engines.SetChangeBudget(j.Budget())
@@ -60,5 +63,20 @@ func healthConfig(c config.HealthConfig, b config.ChangeBudgetConfig) health.Con
 		LowReadsPerRun: c.LowReadsPerRun,
 		BadHashesFile:  c.BadHashesFile,
 		Caps:           metadb.BudgetCaps(b),
+	}
+}
+
+// holeShows is the library view's list of shows with holes, as the health job reads it.
+func holeShows(lv *libraryview.View) func() ([]health.HoleShow, error) {
+	return func() ([]health.HoleShow, error) {
+		shows, err := lv.HoleShows()
+		if err != nil {
+			return nil, err
+		}
+		out := make([]health.HoleShow, len(shows))
+		for i, s := range shows {
+			out[i] = health.HoleShow(s)
+		}
+		return out, nil
 	}
 }

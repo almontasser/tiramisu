@@ -210,8 +210,11 @@ func TestScrapeBatchesAndCombines(t *testing.T) {
 	if len(got) != 150 || got[hashes[0]].Seeders != 4 || got[hashes[0]].Leechers != 3 {
 		t.Fatalf("got %d counts, first %+v", len(got), got[hashes[0]])
 	}
-	if fmt.Sprint(ta.batches) != "[70 70 10]" {
-		t.Errorf("batches %v, want 70, 70, 10", ta.batches)
+	ta.mu.Lock()
+	batches := fmt.Sprint(ta.batches)
+	ta.mu.Unlock()
+	if batches != "[70 70 10]" {
+		t.Errorf("batches %s, want 70, 70, 10", batches)
 	}
 	none := scrape(context.Background(), []Tracker{mute.tracker()}, hashes[:3], 50*time.Millisecond, t.Logf)
 	if len(none) != 0 {

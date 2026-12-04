@@ -775,15 +775,9 @@ func Run(version string) {
 				MaxUpgrades:     func() int { return gc().TV.MaxUpgradesPerRun },
 			}
 		}
-		newSeriesSyncer := func(name, logsDir string, mode func() engines.TVSyncMode) scheduler.Syncer {
-			return engines.NewTVSyncer(seriesConfig(name, logsDir, mode))
-		}
-
-		healthJob = newHealthJob(logsDir, &libraryRef)
-		syncers := map[string]scheduler.Syncer{
-			// Daily at 09:00: measures every filed release and replaces the unhealthy (P13b).
-			"health": healthJob,
-			"movies": engines.NewMoviesSyncer(engines.MoviesSyncerConfig{
+		// The movie sync's engine; the health job drives one of its own.
+		moviesConfig := func(logsDir string) engines.MoviesSyncerConfig {
+			return engines.MoviesSyncerConfig{
 				GoStormURL:      gc().GoStormBaseURL,
 				Torrents:        torrentBackend(),
 				TMDBAPIKey:      gc().TMDBAPIKey,
@@ -810,7 +804,18 @@ func Run(version string) {
 				Usenet:       func() bool { return gc().Usenet.Movies },
 				ReleaseFiles: releaseFiles,
 				MaxUpgrades:  func() int { return gc().Movies.MaxUpgradesPerRun },
-			}),
+			}
+		}
+		newSeriesSyncer := func(name, logsDir string, mode func() engines.TVSyncMode) scheduler.Syncer {
+			return engines.NewTVSyncer(seriesConfig(name, logsDir, mode))
+		}
+
+		healthJob = newHealthJob(logsDir, &libraryRef, engines.NewHealthTV(seriesConfig("health", logsDir, nil)),
+			engines.NewHealthMovies(moviesConfig(logsDir)))
+		syncers := map[string]scheduler.Syncer{
+			// Daily at 09:00: measures every filed release and replaces the unhealthy (P13b).
+			"health": healthJob,
+			"movies": engines.NewMoviesSyncer(moviesConfig(logsDir)),
 			// While the anime job is enabled, the TV job leaves anime to it; while it
 			// is not, the TV job covers both, as upstream does. The scheduler never
 			// runs the two at once.
@@ -977,6 +982,7 @@ func Run(version string) {
 		}
 		library.NewHandler(libMgr).Mount(http.DefaultServeMux)
 		lv := libraryview.Register(http.DefaultServeMux, libraryview.Deps{Cache: stateDB, LocalChange: libMgr.LocalChange, Library: libMgr, DB: stateDB, Logf: logger.Printf, MediaServer: func() (string, string) { return gc().MediaServerType, gc().Plex.URL }, TMDBKey: func() string { return gc().TMDBAPIKey }, PosterDir: filepath.Join(GetStateDir(), "posters"), Remove: libMgr.Remove, TV: func() any { return sched.Job("tv") }, TVHeld: func() string { return sched.Held("tv") }, BlacklistHash: func(h string) error { return globalTorrentRemover.BlacklistHash(h) }, Refile: engines.RefileSeasons})
+		healthJob.SetHoles(holeShows(lv))
 		mcp.Register(http.DefaultServeMux, mcp.Deps{
 			Library:   libMgr,
 			Config:    gc,

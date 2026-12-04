@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"tiramisu/internal/library"
@@ -59,6 +60,10 @@ type Deps struct {
 	Now      func() time.Time
 	// Out receives the job's log lines (health-sync.log and stdout); nil discards them.
 	Out io.Writer
+
+	// TV and Movies are the engines' entry points; nil leaves that part out.
+	TV     TVEngine
+	Movies MovieEngine
 }
 
 // Job is the scheduler job "health".
@@ -71,6 +76,9 @@ type Job struct {
 
 	// readsInFlight are the Usenet releases the job is reading now: the store's missing-article
 	// hook must not count the same read twice.
+	// holes lists the library's shows with holes (SetHoles).
+	holes atomic.Pointer[func() ([]HoleShow, error)]
+
 	// scrapeWait is how long a tracker is given to answer (scrapeTimeout; shorter in tests).
 	scrapeWait time.Duration
 
@@ -237,8 +245,11 @@ func (j *Job) runOnce(ctx context.Context, cfg Config) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	return nil
+	return j.act(ctx, cfg, m)
 }
+
+// SetHoles gives the job the library view's shows with holes, built after the job.
+func (j *Job) SetHoles(f func() ([]HoleShow, error)) { j.holes.Store(&f) }
 
 // measure scrapes and reads every filed release, and judges each.
 func (j *Job) measure(ctx context.Context, cfg Config) (*measured, error) {

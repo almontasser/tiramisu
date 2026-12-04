@@ -122,6 +122,8 @@ type TVGoEngine struct {
 	// maxUpgrades is the run's cap on upgrades of live episodes (tv.max_upgrades_per_run); nil
 	// is no cap of its own (the health job, bounded by its seasons per run).
 	maxUpgrades func() int
+	// hp is the health job's pass in progress (health_entry.go); nil for the syncs.
+	hp *tvHealthPass
 	// usenetRefused keeps the Usenet releases an add refused out for usenetRefusedTTL;
 	// usenetDown stops the show's Usenet tries once Usenet was unavailable (reset per show).
 	usenetRefused map[string]time.Time
@@ -983,7 +985,7 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 
 	allTargetComplete := true
 	for s := startSeason; s <= endSeason; s++ {
-		if avgScore, ok := completeSeasons[s]; ok && avgScore >= float64(e.weights.SeasonSkipScore) {
+		if avgScore, ok := completeSeasons[s]; ok && avgScore >= float64(e.weights.SeasonSkipScore) && (e.hp == nil || !e.hp.noSkip) {
 			skippedSeasons[s] = true
 		} else {
 			allTargetComplete = false
@@ -1797,6 +1799,9 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB, ta
 	if stream.Source == "usenet" {
 		return 0 // classifyStream keeps Usenet packs out: one NZB is filed as one video
 	}
+	if e.hp != nil && e.hp.packOffered(e, stream) {
+		return 0 // a dry run: planned, not fetched
+	}
 	magnet, ok := e.pickedMagnet(ctx, stream, stream.Title)
 	if !ok {
 		return 0
@@ -1940,8 +1945,16 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 
 	// Replacing a row costs the day's budget, and an upgrade the run's cap (P13b): decided
 	// before the release is fetched, so a refused one costs no NZB grab.
+	if e.hp != nil {
+		e.hp.offered[key] = true
+	}
 	kind, claimed := e.claimChange(key)
 	if !claimed {
+		e.processedThisRun[key] = true
+		return 0, false
+	}
+	if e.hp != nil && e.hp.dryRun {
+		e.hp.plan(e, key, stream)
 		e.processedThisRun[key] = true
 		return 0, false
 	}

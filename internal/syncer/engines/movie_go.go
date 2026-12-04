@@ -73,6 +73,8 @@ type MovieGoEngine struct {
 	// maxUpgrades caps a run's upgrades (nil: none); upgrades counts them this run.
 	maxUpgrades func() int
 	upgrades    int
+	// hp is the health job's pass in progress (health_entry.go); nil for the sync.
+	hp *movieHealthPass
 
 	reITA         *regexp.Regexp
 	reExclLang    *regexp.Regexp
@@ -316,6 +318,10 @@ func (e *MovieGoEngine) flagDeadTitles(existingIndex map[string]movieFile) {
 // established there is nothing live to replace it with. A search that failed to
 // complete never gets here: it says nothing about the title.
 func (e *MovieGoEngine) dropDeadStub(ctx context.Context, imdbID string, existing movieFile, conclusive, rawSeen bool) bool {
+	if e.hp != nil {
+		e.hp.searched(conclusive)
+		return false // the health job drops on its own rule: two strict empty runs a day apart
+	}
 	if !e.deadTitles[imdbID] || existing.path == "" {
 		return false
 	}
@@ -412,6 +418,15 @@ func titleFromStubName(name string) (string, int) {
 func (e *MovieGoEngine) Name() string { return "movies" }
 
 func (e *MovieGoEngine) Run(ctx context.Context) error {
+	// The health job's film pass works on the same tree (P13b).
+	for !movieTreeMu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
+	defer movieTreeMu.Unlock()
 	// Deferred so an early return still persists what the run learned about dead
 	// candidates. The nominal path saves before the closing phases too: this is the
 	// backstop, not the only write.
@@ -741,7 +756,9 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 	for _, c := range candidates {
 		isUsenet := c.Source == "usenet"
 		usenetSeen = usenetSeen || isUsenet
-		if existingPath != "" {
+		// The health job's replacement of a dead, thin or slow film takes any healthy candidate:
+		// the margin is for upgrades only (design P13b section 3, step 2).
+		if existingPath != "" && (e.hp == nil || !e.hp.replace) {
 			blocked, dropDead := candidateBlocked(e.deadTitles[imdbID], c.QualityScore, existingScore)
 			if dropDead {
 				// The stub cannot play, but the bar still applies: no candidate clears
@@ -770,6 +787,13 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 		}
 		// Replacing the film on disk costs the day's budget, an upgrade the run's cap too:
 		// reserved once, at the first candidate that clears the bar, before anything is fetched.
+		if e.hp != nil {
+			e.hp.offered = true
+			if e.hp.dryRun {
+				e.hp.planned = fmt.Sprintf("%s %s (score %d)", c.Source, firstLine(c.Title), c.QualityScore)
+				return false
+			}
+		}
 		if existingPath != "" && change == "" {
 			k, ok := e.claimFilmChange(imdbID, title)
 			if !ok {
@@ -1007,7 +1031,7 @@ func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title strin
 // listing, blacklisted, known to carry no playable file, or already on disk.
 func (e *MovieGoEngine) skipMovieHash(hash string, tried, diskHashes map[string]bool) bool {
 	hash = strings.ToLower(hash)
-	if len(hash) < 8 || tried[hash] {
+	if len(hash) < 8 || tried[hash] || (e.hp != nil && e.hp.exclude[hash]) {
 		return true
 	}
 	if _, ok := e.blacklist.Hashes[hash]; ok {

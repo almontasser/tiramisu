@@ -66,3 +66,10 @@ func ownedByHealth(hash string) bool {
 	}
 	return false
 }
+
+// GapRetryAfter and GapGroupsPerRun are upstream's gap pacing (tv_reaper.go), which the health
+// job's pass over the holes of shows off the air keeps.
+const (
+	GapRetryAfter   = gapRetryAfter
+	GapGroupsPerRun = gapGroupsPerRun
+)

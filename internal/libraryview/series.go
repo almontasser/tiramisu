@@ -331,3 +331,30 @@ func (v *View) hasAlbum(artist, album string) bool {
 	}
 	return false
 }
+
+// HoleShow is a show with episodes missing between those on disk, or removed for no peers.
+type HoleShow struct {
+	Key     string // the show's folder
+	Name    string
+	Entries []metadb.EpisodeEntry
+	Seasons []int // the seasons with holes
+}
+
+// HoleShows lists the shows Find missing would search, for the health job's pass over the
+// holes of shows the routine sync passes over (P13b section 3, step 5).
+func (v *View) HoleShows() ([]HoleShow, error) {
+	if _, err := v.Overview(); err != nil {
+		return nil, err
+	}
+	v.mu.Lock()
+	idx := v.idx
+	v.mu.Unlock()
+	var out []HoleShow
+	for key, sd := range idx.series {
+		if seasons := codeSeasons(append(append([]string{}, sd.holes...), sd.dead...)); len(seasons) > 0 {
+			out = append(out, HoleShow{Key: key, Name: sd.Name, Entries: entries(sd.items), Seasons: seasons})
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out, nil
+}

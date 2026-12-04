@@ -74,12 +74,18 @@ func (e *TVGoEngine) claimChange(key string) (kind string, ok bool) {
 			return "", false
 		}
 	}
-	if !reserveChange(kind) {
-		e.logger.Printf("    %s deferred: the day's %s budget is spent", key, kind)
-		return "", false
-	}
 	if kind == metadb.BudgetUpgradeEpisodes {
 		e.stats.claimed++
+	}
+	if e.hp != nil && e.hp.dryRun {
+		return "", true // a dry run reserves nothing: it changes nothing
+	}
+	if !reserveChange(kind) {
+		if kind == metadb.BudgetUpgradeEpisodes {
+			e.stats.claimed--
+		}
+		e.logger.Printf("    %s deferred: the day's %s budget is spent", key, kind)
+		return "", false
 	}
 	return kind, true
 }
