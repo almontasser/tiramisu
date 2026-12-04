@@ -83,18 +83,17 @@ func (e *TVGoEngine) runFeed(ctx context.Context) error {
 
 	marks := e.loadFeedMarks()
 	usenet := e.usenet != nil && (e.usenet(false) || e.usenet(true))
-	res, err := e.prowlarr.FetchRecentTV(ctx, marks, usenet, func(id int) bool { return e.feedSkip[id] })
+	if e.feedBackoff == nil {
+		e.feedBackoff = newFeedBackoff(e.feedNow)
+	}
+	e.feedBackoff.begin()
+	res, err := e.prowlarr.FetchRecentTV(ctx, marks, usenet, func(id int) bool { return e.feedBackoff.skip(id, e.logger.Printf) })
 	if err != nil {
 		return err
 	}
-	for _, id := range res.Failed {
-		// An indexer that answers an empty query with an error stays with the daily syncs.
-		if e.feedSkip == nil {
-			e.feedSkip = map[int]bool{}
-		}
-		e.feedSkip[id] = true
-		e.logger.Printf("[Feed] indexer %d failed its recent-releases query: left to the daily syncs", id)
-	}
+	// A failed indexer waits Sonarr's escalating back-off, not the rest of the process: a
+	// saturated link once timed every indexer out at once (2026-12-04).
+	e.feedBackoff.end(res.Failed, e.logger.Printf)
 
 	index := e.feedFolders()
 	byShow := map[int][]prowlarr.Stream{}

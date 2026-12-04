@@ -26,7 +26,7 @@ type FeedResult struct {
 	Streams []Stream
 	// Marks is the new mark of each indexer that answered with releases.
 	Marks map[int]FeedMark
-	// Failed lists the indexers whose empty query failed: they stay with the daily syncs.
+	// Failed lists the indexers whose empty query failed: the feed sets them aside a while.
 	Failed []int
 }
 

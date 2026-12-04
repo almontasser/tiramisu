@@ -145,9 +145,11 @@ type TVGoEngine struct {
 	lockedSeasons map[int]bool
 	absoluteOnly  map[int]int
 
-	// The feed (tv_feed): indexers whose empty query failed, the shows its releases name (by
-	// folder and by TVDB id), and the marks without a DB (tests).
-	feedSkip        map[int]bool
+	// The feed (tv_feed): the back-off of indexers whose empty query failed (feedNow its clock,
+	// for tests), the shows its releases name (by folder and by TVDB id), and the marks without
+	// a DB (tests).
+	feedBackoff     *feedBackoff
+	feedNow         func() time.Time
 	feedFolderShows sync.Map
 	feedMarks       map[int]prowlarr.FeedMark
 	feedTried       map[string]time.Time // releases tried without a filing, kept out usenetRefusedTTL
