@@ -454,11 +454,12 @@ func (c *Client) FindTVByTVDB(ctx context.Context, tvdbID int) (TVShow, error) {
 	return result.TVResults[0], nil
 }
 
-// Episode is one episode of a season as TMDB numbers and dates it.
+// Episode is one episode of a season as TMDB numbers, dates and names it.
 type Episode struct {
 	SeasonNumber  int    `json:"season_number"`
 	EpisodeNumber int    `json:"episode_number"`
 	AirDate       string `json:"air_date"`
+	Name          string `json:"name"`
 }
 
 // TVSeasonEpisodes lists a season's episodes: the numbers TMDB files them under (absolute in

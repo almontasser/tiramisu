@@ -46,6 +46,8 @@ func TestFeedFilesAbsentAiredEpisodesOnly(t *testing.T) {
 			fmt.Fprint(w, `{"tv_results":[{"id":1,"name":"Show","first_air_date":"2020-01-01","original_language":"en"}]}`)
 		case "/find/99":
 			fmt.Fprint(w, `{"tv_results":[]}`)
+		case "/search/tv":
+			fmt.Fprint(w, `{"results":[{"id":1,"name":"Show","first_air_date":"2020-01-01","original_language":"en"}]}`)
 		case "/tv/1/external_ids":
 			fmt.Fprint(w, `{"imdb_id":"tt1","tvdb_id":77}`)
 		case "/tv/1":

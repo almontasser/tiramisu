@@ -135,6 +135,16 @@ type showRef struct {
 	// be the show's own when TMDB's first-air year differs from the release's (Sonarr reads
 	// TVDB's), so the search cannot condemn a season. Nil where nothing is condemned (the feed).
 	wrongYear *atomic.Bool
+	// namesakes, when the show has any on TMDB, checks further what owns accepts
+	// (release_namesakes.go). Nil without TMDB.
+	namesakes *showNamesakes
+}
+
+// showRef builds the show a search is for, its namesakes included.
+func (e *TVGoEngine) showRef(ctx context.Context, tvdbID int, imdbID string, tmdbID int, details *tmdb.TVDetail) showRef {
+	return showRef{tvdb: tvdbID, imdb: imdbNumber(imdbID), tmdb: tmdbID, year: showYear(details),
+		titles: e.showKnownTitles(ctx, tmdbID, details), wrongYear: new(atomic.Bool),
+		namesakes: e.showNamesakes(ctx, tmdbID, details)}
 }
 
 // showYear is a show's first-air year, 0 when TMDB lists no date.
@@ -146,9 +156,18 @@ func showYear(details *tmdb.TVDetail) int {
 	return y
 }
 
-// owns reports whether a release is the show's, and by what: "tvdb", "imdb", "tmdb" or "title".
+// owns reports whether a release is the show's, and by what: "tvdb", "imdb", "tmdb" or "title";
+// "namesake" when it was refused as another show's of the same name (showNamesakes.accepts).
 // A season pack is checked the same way before any of its files is numbered.
 func (r showRef) owns(s prowlarr.Stream) (bool, string) {
+	ok, by := r.ownsByIDOrName(s)
+	if ok && !r.namesakes.accepts(firstLine(s.Title), r.year) {
+		return false, "namesake"
+	}
+	return ok, by
+}
+
+func (r showRef) ownsByIDOrName(s prowlarr.Stream) (bool, string) {
 	switch {
 	case s.TvdbID > 0 && r.tvdb > 0:
 		return s.TvdbID == r.tvdb, "tvdb"
@@ -165,12 +184,16 @@ func (r showRef) owns(s prowlarr.Stream) (bool, string) {
 }
 
 // keepShowReleases drops the releases that are not the show's (showRef.owns) and logs how many
-// went, with one example.
+// went, with one example. The namesake rule's refusals are logged once per search instead
+// (showNamesakes.report).
 func (e *TVGoEngine) keepShowReleases(streams []prowlarr.Stream, ref showRef, showName string) []prowlarr.Stream {
 	out := streams[:0:0]
 	refused, example := 0, ""
 	for _, s := range streams {
-		if ok, _ := ref.owns(s); !ok {
+		if ok, by := ref.owns(s); !ok {
+			if by == "namesake" {
+				continue
+			}
 			if refused == 0 {
 				example = firstLine(s.Title)
 			}

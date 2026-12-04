@@ -255,8 +255,10 @@ func (e *TVGoEngine) feedFileShow(ctx context.Context, show tmdb.TVShow, streams
 			kept = append(kept, s)
 		}
 	}
-	known := e.showKnownTitles(ctx, show.ID, details)
-	kept = e.keepShowReleases(kept, showRef{tvdb: ids.TVDB, imdb: imdbNumber(ids.IMDb), tmdb: show.ID, year: showYear(details), titles: known}, name)
+	ref := e.showRef(ctx, ids.TVDB, ids.IMDb, show.ID, details)
+	ref.wrongYear = nil // the feed condemns nothing
+	kept = e.keepShowReleases(kept, ref, name)
+	ref.namesakes.report(e.logger.Printf, name)
 	airedEps := map[int]int{}
 	for _, sd := range details.Seasons {
 		if sd.SeasonNumber > 0 && sd.EpisodeCount > 0 {
@@ -310,7 +312,7 @@ func (e *TVGoEngine) feedFileShow(ctx context.Context, show tmdb.TVShow, streams
 		if at, ok := e.feedTried[c.Hash]; ok && c.Hash != "" && time.Since(at) < usenetRefusedTTL {
 			continue
 		}
-		n, tried := e.processSingle(ctx, name, ids.IMDb, e.showDir(show), c, show.FirstAirDate, known)
+		n, tried := e.processSingle(ctx, name, ids.IMDb, e.showDir(show), c, show.FirstAirDate, ref.titles)
 		e.stats.EpisodesCreated += n
 		if tried && n == 0 && c.Hash != "" && !e.usenetDown {
 			if e.feedTried == nil {
