@@ -591,10 +591,14 @@ func badHashes(path string) map[string]bool {
 	if err != nil {
 		return out
 	}
+	// One hash per line, then an optional note ("<hash> what the release really holds");
+	// a line starting with # is a comment.
 	for _, l := range strings.Split(string(data), "\n") {
-		if l = strings.ToLower(strings.TrimSpace(l)); l != "" {
-			out[l] = true
+		f := strings.Fields(l)
+		if len(f) == 0 || strings.HasPrefix(f[0], "#") {
+			continue
 		}
+		out[strings.ToLower(f[0])] = true
 	}
 	return out
 }
