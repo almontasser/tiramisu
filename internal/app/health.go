@@ -51,6 +51,9 @@ func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager], tv *engi
 		TV:        tv,
 		Movies:    movies,
 	})
+	if jellyfinReporter != nil {
+		j.SetVideoSizes(jellyfinReporter.VideoSizes)
+	}
 	engines.SetHealthSource(j.Source())
 	engines.SetChangeBudget(j.Budget())
 	usenetStore.SetHealth(j)
@@ -59,10 +62,11 @@ func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager], tv *engi
 
 func healthConfig(c config.HealthConfig, b config.ChangeBudgetConfig) health.Config {
 	return health.Config{
-		DryRun:         c.DryRun,
-		LowReadsPerRun: c.LowReadsPerRun,
-		BadHashesFile:  c.BadHashesFile,
-		Caps:           metadb.BudgetCaps(b),
+		DryRun:               c.DryRun,
+		LowReadsPerRun:       c.LowReadsPerRun,
+		BadHashesFile:        c.BadHashesFile,
+		Caps:                 metadb.BudgetCaps(b),
+		UpgradeSeasonsPerRun: c.UpgradeSeasonsPerRun,
 	}
 }
 

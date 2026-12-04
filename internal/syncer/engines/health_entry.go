@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -111,12 +112,18 @@ type SeasonRequest struct {
 	// hashes and those an episode was replaced from before.
 	Exclude []string
 	DryRun  bool
+	// Scores, in a dry run, are the scores the backfill would store, by key: the upgrade
+	// comparison uses them for this search only.
+	Scores map[string]int
 }
 
 // SeasonResult is what the search did.
 type SeasonResult struct {
 	Show   string // the show's folder
 	Locked string // why the season is left for a hand re-file, "" when it is not
+	// Skipped says why an upgrade was not searched: an excluded-language original, whose
+	// original-language releases the exclusions reject (release-selection.md, gap G3).
+	Skipped string
 	// Strict: every targeted indexer answered; Complete: every source that should have did;
 	// RawSeen: releases naming the season came back at all (upstream's drop conditions).
 	Strict, Complete, RawSeen bool
@@ -143,6 +150,14 @@ func (h *HealthTV) Season(ctx context.Context, req SeasonRequest) (SeasonResult,
 		name = show.OriginalName
 	}
 	res.Show = filepath.Base(library.ShowDir(e.showDir(show), name, show.FirstAirDate))
+	if !req.Replace {
+		if details, err := e.tmdb.TVDetails(ctx, show.ID); err != nil {
+			return res, err
+		} else if e.exclLanguages[details.OriginalLanguage] {
+			res.Skipped = "an excluded-language original (" + details.OriginalLanguage + ")"
+			return res, nil
+		}
+	}
 	e.deadEpisodeKeys = make(map[string]bool)
 	e.deadPackHashes = make(map[string]bool)
 	for _, h := range req.Exclude {
@@ -160,6 +175,18 @@ func (h *HealthTV) Season(ctx context.Context, req SeasonRequest) (SeasonResult,
 	before := map[string]string{}
 	for _, en := range entries {
 		before[en.EpisodeKey] = strings.ToLower(e.registry[en.EpisodeKey].Hash)
+	}
+	for k, score := range req.Scores {
+		if en, ok := e.registry[k]; ok {
+			defer func(k string, was int) {
+				if cur, ok := e.registry[k]; ok && cur.Hash == en.Hash {
+					cur.QualityScore = was
+					e.registry[k] = cur
+				}
+			}(k, en.QualityScore)
+			en.QualityScore = score
+			e.registry[k] = en
+		}
 	}
 	searched := e.processShow(ctx, show, req.Season)
 	st := searched[req.Season]
@@ -396,4 +423,104 @@ func (h *HealthTV) FillHoles(ctx context.Context, entries []metadb.EpisodeEntry,
 		return len(e.hp.planned), false, nil
 	}
 	return e.stats.EpisodesCreated - before, false, nil
+}
+
+// reSDRes is a stated SD resolution or source (Radarr's and Sonarr's SD qualities: DVD, SDTV).
+var reSDRes = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:480[pi]|576[pi]|360p|dvdrip|sdtv)(?:[^a-z0-9]|$)`)
+
+// resolutionStated reports a name that says its resolution.
+func resolutionStated(name string) bool {
+	return is4KName(name) || reRes1080.MatchString(name) || reRes720.MatchString(name) || reSDRes.MatchString(name)
+}
+
+// resolutionStatedHD reports a name that says 720p or more.
+func resolutionStatedHD(name string) bool {
+	return is4KName(name) || reRes1080.MatchString(name) || reRes720.MatchString(name)
+}
+
+// RowScore is a registry row scored from its own names (P13b section 4's backfill).
+type RowScore struct {
+	Score    int
+	Resolved bool   // a name stated the resolution
+	Readable bool   // the release could be read
+	SourceSE string // the number its file carries (sourceNumber): "S01E05", an air date, or ""
+}
+
+// stubNames returns the names a stub's release gives its file: the file's own, then the
+// release's.
+func (e *TVGoEngine) stubNames(path string) ([]string, bool) {
+	hash, index := stubTarget(path)
+	if hash == "" || e.releaseFiles == nil {
+		return nil, false
+	}
+	rel := e.cachedRelease(hash)
+	for _, f := range rel.files {
+		if f.ID == index {
+			names := []string{filepath.Base(f.Path)}
+			if rel.name != "" {
+				names = append(names, rel.name)
+			}
+			return names, true
+		}
+	}
+	return nil, false
+}
+
+// ScoreRow scores a row from the first of its file's and release's names that states a
+// resolution, with the TV profile's quality alone; Resolved false when neither does. The caller
+// holds Begin.
+func (h *HealthTV) ScoreRow(path string) RowScore {
+	e := h.e
+	var rs RowScore
+	s, n, day, known := e.sourceNumber(path)
+	switch {
+	case !known:
+	case day != "":
+		rs.SourceSE = day
+	case n > 0:
+		rs.SourceSE = fmt.Sprintf("S%02dE%02d", s, n)
+	}
+	names, ok := e.stubNames(path)
+	rs.Readable = ok
+	for _, name := range names {
+		if resolutionStated(name) {
+			rs.Score, _ = e.tvQuality(name)
+			rs.Resolved = true
+			break
+		}
+	}
+	return rs
+}
+
+// ScoreAt scores a row whose names state no resolution as a release of res ("1080p", "480p"),
+// read from elsewhere (Jellyfin's video height); the names give the rest.
+func (h *HealthTV) ScoreAt(path, res string) int {
+	names, _ := h.e.stubNames(path)
+	score, _ := h.e.tvQuality(strings.Join(append(names, res), " "))
+	return score
+}
+
+// UpgradeBar is the highest stored score an upgrade can still beat: the best quality the TV
+// profile gives over the upgrade margin.
+func (h *HealthTV) UpgradeBar() float64 {
+	w := h.e.weights
+	best := max(w.Res4K, w.Res1080p, w.Res720p) + max(w.DolbyVision, w.HDR, 0) + max(w.Atmos, w.Audio51, 0) + max(w.PreferredLanguage, 0)
+	return float64(best) / tvUpgradeThreshold
+}
+
+// UpgradeBar is the highest stored score a film upgrade can still beat.
+func (h *HealthMovies) UpgradeBar() float64 {
+	w := h.e.weights
+	best := max(w.Res4K, w.Res1080p, w.Res720p) + max(w.DolbyVision, w.HDR, 0) + max(w.Atmos, w.Audio51, 0) +
+		max(w.Remux, 0) + max(w.PreferredLanguage, 0)
+	return float64(best) / mMovieUpgradePct
+}
+
+// Films lists the films of the index by IMDb id with their stub paths and hashes.
+func (h *HealthMovies) Films() map[string][2]string {
+	out := make(map[string][2]string, len(h.index))
+	for id, f := range h.index {
+		out[id] = [2]string{f.path, f.hash}
+	}
+	return out
 }

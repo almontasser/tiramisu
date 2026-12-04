@@ -305,22 +305,7 @@ func (e *TVGoEngine) sourceNumber(stubPath string) (season, n int, day string, k
 	if hash == "" {
 		return 0, 0, "", false
 	}
-	e.numbersMu.Lock()
-	rel, cached := e.sourceFiles[hash]
-	e.numbersMu.Unlock()
-	if !cached {
-		name, files, ok := e.releaseFiles(hash)
-		if !ok {
-			files = nil
-		}
-		rel = releaseFilesOf{name: name, files: files}
-		e.numbersMu.Lock()
-		if e.sourceFiles == nil {
-			e.sourceFiles = map[string]releaseFilesOf{}
-		}
-		e.sourceFiles[hash] = rel
-		e.numbersMu.Unlock()
-	}
+	rel := e.cachedRelease(hash)
 	videos := 0
 	for _, f := range rel.files {
 		if library.IsVideoFile(f.Path) {
@@ -349,6 +334,28 @@ func (e *TVGoEngine) sourceNumber(stubPath string) (season, n int, day string, k
 		return 0, 0, "", true
 	}
 	return 0, 0, "", false
+}
+
+// cachedRelease reads a release's name and files once a run; the caller checked releaseFiles.
+func (e *TVGoEngine) cachedRelease(hash string) releaseFilesOf {
+	e.numbersMu.Lock()
+	rel, cached := e.sourceFiles[hash]
+	e.numbersMu.Unlock()
+	if cached {
+		return rel
+	}
+	name, files, ok := e.releaseFiles(hash)
+	if !ok {
+		files = nil
+	}
+	rel = releaseFilesOf{name: name, files: files}
+	e.numbersMu.Lock()
+	if e.sourceFiles == nil {
+		e.sourceFiles = map[string]releaseFilesOf{}
+	}
+	e.sourceFiles[hash] = rel
+	e.numbersMu.Unlock()
+	return rel
 }
 
 // releaseFilesOf is a release's own name and files, as releaseFiles reads them.

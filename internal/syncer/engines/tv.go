@@ -153,6 +153,16 @@ func (s *TVSyncer) Run(ctx context.Context) error {
 // so it is not queried again on every run.
 const apiEpisodeScore = 1 << 30
 
+// comparedScore is what replacements and upgrades compare a row at (P13b section 4): its stored
+// score once the health job scored it from its release, file names or Jellyfin's video height;
+// until then, or with no resolution anywhere, a Library API row keeps the protected score.
+func comparedScore(e metadb.EpisodeEntry) int {
+	if e.ScoreSrc == "" || e.ScoreSrc == "none" {
+		return protectedScore(e.QualityScore, e.Source)
+	}
+	return e.QualityScore
+}
+
 // protectedScore is the score a registry row is compared at. Only the copy the
 // engine holds in memory is raised; the database keeps the real score.
 func protectedScore(score int, source string) int {

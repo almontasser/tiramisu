@@ -26,13 +26,13 @@ type Config struct {
 	// DryRun writes the measurements and verdicts and logs every planned replacement, drop
 	// and upgrade, and changes nothing else (health.dry_run, default true).
 	DryRun bool
-	// UpgradeSeasonsPerRun bounds the seasons the upgrade pass searches a run.
-	UpgradeSeasonsPerRun int
 	// LowReadsPerRun bounds the middle reads of low releases a run, a third of them films
 	// (refile-dead.py --check-low, default 60).
 	LowReadsPerRun int
 	// BadHashesFile lists releases (one hash a line) never replaced or filed; "" for none.
 	BadHashesFile string
+	// UpgradeSeasonsPerRun bounds the seasons the upgrade pass searches a run.
+	UpgradeSeasonsPerRun int
 	// Caps are the daily caps of change_budget, shared with the syncs.
 	Caps metadb.BudgetCaps
 }
@@ -64,6 +64,9 @@ type Deps struct {
 	// TV and Movies are the engines' entry points; nil leaves that part out.
 	TV     TVEngine
 	Movies MovieEngine
+	// VideoSizes reads Jellyfin's video width and height of stubs, for the backfill of rows whose
+	// names state no resolution (mediaserver.Reporter.VideoSizes); nil when there is none.
+	VideoSizes func(ctx context.Context, paths []string) (map[string][2]int, error)
 }
 
 // Job is the scheduler job "health".
@@ -246,6 +249,11 @@ func (j *Job) runOnce(ctx context.Context, cfg Config) error {
 		return ctx.Err()
 	}
 	return j.act(ctx, cfg, m)
+}
+
+// SetVideoSizes gives the job Jellyfin's video sizes for the backfill.
+func (j *Job) SetVideoSizes(f func(ctx context.Context, paths []string) (map[string][2]int, error)) {
+	j.d.VideoSizes = f
 }
 
 // SetHoles gives the job the library view's shows with holes, built after the job.

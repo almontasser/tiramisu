@@ -1126,7 +1126,9 @@ func (e *MovieGoEngine) incumbentScore(f movieFile) int {
 	if !ok || name == "" {
 		return f.score
 	}
-	if reMGarbage.MatchString(name) {
+	// A CAM, telesync or screener, and an SD release (480p, 576p, DVDRip, SDTV), score 0: any
+	// 1080p release upgrades them (release-selection.md, upgrades from the release name).
+	if reMGarbage.MatchString(name) || (reSDRes.MatchString(name) && !resolutionStatedHD(name)) {
 		return 0
 	}
 	return e.movieQuality(name, 0, is4KName(name))

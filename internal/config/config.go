@@ -606,7 +606,7 @@ func defaults() Config {
 
 		Usenet: UsenetConfig{Movies: true, TV: true, Anime: true},
 
-		Health: HealthConfig{DryRun: true, LowReadsPerRun: 60},
+		Health: HealthConfig{DryRun: true, LowReadsPerRun: 60, UpgradeSeasonsPerRun: 200},
 		// Owner decision 9 and release-selection.md, "Caps": guards against a bug or bad data
 		// swapping the library, not a pace.
 		ChangeBudget: ChangeBudgetConfig{Episodes: 2000, Films: 200, UpgradeEpisodes: 2000, UpgradeFilms: 200},
@@ -837,6 +837,9 @@ type HealthConfig struct {
 	// BadHashesFile lists releases, one info hash a line, that the job never replaces, files
 	// or upgrades (the stack's bridge-state/bad-hashes.txt). Empty: none.
 	BadHashesFile string `json:"bad_hashes_file"`
+	// UpgradeSeasonsPerRun is how many seasons the upgrade pass searches a run, the lowest
+	// average stored score first (release-selection.md, "Caps": 200). 0 searches none.
+	UpgradeSeasonsPerRun int `json:"upgrade_seasons_per_run"`
 }
 
 // ChangeBudgetConfig is the daily change_budget's caps. 0 allows no change of that kind.

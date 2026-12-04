@@ -187,7 +187,7 @@ func TestDryRunWritesNothing(t *testing.T) {
 		t.Errorf("a dry run wrote: tries %v, replaced %v, budget %v", tries, replaced, used)
 	}
 	lr, _ := f.j.Last()
-	if !lr.DryRun || lr.Summary[len(lr.Summary)-1] != "refile: episodes 1 replaced (1 from Usenet) of 2 tried; films 0 replaced of 0 tried (dry run)" {
+	if !lr.DryRun || len(lr.Summary) != 3 || lr.Summary[1] != "refile: episodes 1 replaced (1 from Usenet) of 2 tried; films 0 replaced of 0 tried (dry run)" {
 		t.Errorf("last run %+v", lr)
 	}
 	if len(f.tv.dropped) != 0 {

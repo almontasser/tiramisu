@@ -644,7 +644,7 @@ func (e *TVGoEngine) loadRegistry() (map[string]TVEpisodeEntry, error) {
 
 func tvEntryOf(e metadb.EpisodeEntry) TVEpisodeEntry {
 	return TVEpisodeEntry{
-		QualityScore: protectedScore(e.QualityScore, e.Source),
+		QualityScore: comparedScore(e),
 		Hash:         e.Hash,
 		FilePath:     e.FilePath,
 		Source:       e.Source,
@@ -799,6 +799,7 @@ func (e *TVGoEngine) registerEpisode(key string, score int, hash, path, source, 
 			Source:       source,
 			Created:      created,
 			ShowIMDB:     showIMDB,
+			ScoreSrc:     "sync",
 		}); err != nil {
 			e.logger.Printf("[TVSync] Warning: failed to save episode to DB: %v", err)
 		}
@@ -1086,7 +1087,7 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 		}
 		// Pre-check: if season is already complete in registry at equal/lower quality, skip
 		// without fetching torrent info (AddTorrent + GetTorrentInfo can take up to 90s).
-		if avgScore, isComplete := completeSeasons[stream.Season]; isComplete {
+		if avgScore, isComplete := completeSeasons[stream.Season]; isComplete && (e.hp == nil || !e.hp.noSkip) {
 			if float64(stream.QualityScore) <= avgScore*tvUpgradeThreshold {
 				e.logger.Printf("    fullpack S%02d: already complete (registry avg=%.0f, stream=%d) — skipped", stream.Season, avgScore, stream.QualityScore)
 				continue
@@ -2088,8 +2089,10 @@ func (e *TVGoEngine) getCompleteSeasons(showName, firstAirDate string, details *
 			// A dead episode does not count towards its season: leaving it in would keep
 			// the season "complete", and the cascade below would skip the very search
 			// meant to replace it.
+			// The season skip keeps the protected score (P13b section 4): the routine sync
+			// searches exactly what it searched before the backfill.
 			if !e.isDeadEpisode(key) {
-				scores = append(scores, entry.QualityScore)
+				scores = append(scores, protectedScore(entry.QualityScore, entry.Source))
 			}
 		}
 		// A season numbered absolutely (ONE PIECE's S23E1156) used to be skipped here, since

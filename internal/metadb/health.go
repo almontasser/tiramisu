@@ -26,6 +26,14 @@ func (d *DB) execHealthSchema() error {
 		return err
 	}
 	_, _ = d.db.Exec(`INSERT OR IGNORE INTO schema_version (version, description) VALUES (1004, 'add health_tries, replaced_releases')`)
+	// Additive: where a row's score comes from, and the number its own file carries.
+	if err := d.addColumn("tv_episodes", "score_src", `ALTER TABLE tv_episodes ADD COLUMN score_src TEXT DEFAULT ''`); err != nil {
+		return err
+	}
+	if err := d.addColumn("tv_episodes", "source_se", `ALTER TABLE tv_episodes ADD COLUMN source_se TEXT`); err != nil {
+		return err
+	}
+	_, _ = d.db.Exec(`INSERT OR IGNORE INTO schema_version (version, description) VALUES (1005, 'add tv_episodes.score_src, source_se')`)
 	return nil
 }
 

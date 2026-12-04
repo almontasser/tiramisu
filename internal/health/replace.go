@@ -57,6 +57,8 @@ type refile struct {
 	epReplaced, epUsenet, epTried int
 	filmReplaced, filmTried       int
 	dropped, filmsDropped         int
+	upSeasons, upEpisodes         int
+	upFilms, upFilmsTried         int
 }
 
 // work is what replacement and upgrades share in a run.
@@ -129,8 +131,11 @@ func (j *Job) act(ctx context.Context, cfg Config, m *measured) error {
 		if err != nil {
 			return fmt.Errorf("take the series trees: %w", err)
 		}
+		scores := j.backfill(ctx, w)
 		j.replaceEpisodes(ctx, w)
 		j.fillHoles(ctx, w)
+		// Upgrades after replacements, from what the day's upgrade budget has left.
+		j.upgradeEpisodes(ctx, w, scores)
 		end()
 	}
 	if j.d.Movies != nil && ctx.Err() == nil {
@@ -139,6 +144,7 @@ func (j *Job) act(ctx context.Context, cfg Config, m *measured) error {
 			return fmt.Errorf("take the movies tree: %w", err)
 		}
 		j.replaceFilms(ctx, w)
+		j.upgradeFilms(ctx, w)
 		end()
 	}
 	dry := ""
@@ -148,6 +154,8 @@ func (j *Job) act(ctx context.Context, cfg Config, m *measured) error {
 	// refile-dead.py's line, which swarm-health.sh sends to Telegram.
 	j.summary("refile: episodes %d replaced (%d from Usenet) of %d tried; films %d replaced of %d tried%s",
 		w.stats.epReplaced, w.stats.epUsenet, w.stats.epTried, w.stats.filmReplaced, w.stats.filmTried, dry)
+	j.summary("upgrade: episodes %d in %d season(s) searched; films %d of %d tried%s",
+		w.stats.upEpisodes, w.stats.upSeasons, w.stats.upFilms, w.stats.upFilmsTried, dry)
 	if w.stats.dropped+w.stats.filmsDropped > 0 {
 		j.logf("dropped with no replacement: %d episodes, %d films%s", w.stats.dropped, w.stats.filmsDropped, dry)
 	}

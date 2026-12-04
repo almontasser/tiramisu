@@ -22,15 +22,22 @@ type EpisodeEntry struct {
 	// ShowIMDB is the show's id, not the episode's: it is what lets a stub be traced
 	// back to TMDB when the discovery feed no longer returns the show.
 	ShowIMDB string
+	// ScoreSrc says where QualityScore comes from (P13b): "" never scored (a Library API row
+	// keeps its protected score), "sync" a sync filing, "name" the release and file names,
+	// "height" Jellyfin's video height, "none" no resolution anywhere (protected too).
+	ScoreSrc string
+	// SourceSE is the number the row's own file name carries ("S01E05", or a daily show's air
+	// date 2026-11-17); "" when it carries none or cannot be read.
+	SourceSE string
 }
 
 // UpsertEpisode inserts or updates an episode entry.
 func (d *DB) UpsertEpisode(key string, entry EpisodeEntry) error {
 	_, err := d.db.Exec(
 		`INSERT OR REPLACE INTO tv_episodes
-		 (episode_key, quality_score, hash, file_path, source, created, show_imdb)
-		 VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		key, entry.QualityScore, entry.Hash, entry.FilePath, entry.Source, entry.Created, entry.ShowIMDB,
+		 (episode_key, quality_score, hash, file_path, source, created, show_imdb, score_src, source_se)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''))`,
+		key, entry.QualityScore, entry.Hash, entry.FilePath, entry.Source, entry.Created, entry.ShowIMDB, entry.ScoreSrc, entry.SourceSE,
 	)
 	return err
 }
@@ -53,9 +60,9 @@ func (d *DB) SetEpisodeShowIMDB(key, imdbID string) error {
 func (d *DB) GetEpisode(key string) (*EpisodeEntry, bool, error) {
 	var e EpisodeEntry
 	err := d.db.QueryRow(
-		"SELECT episode_key, quality_score, hash, file_path, source, created, COALESCE(show_imdb, '') FROM tv_episodes WHERE episode_key = ?",
+		"SELECT episode_key, quality_score, hash, file_path, source, created, COALESCE(show_imdb, ''), COALESCE(score_src, ''), COALESCE(source_se, '') FROM tv_episodes WHERE episode_key = ?",
 		key,
-	).Scan(&e.EpisodeKey, &e.QualityScore, &e.Hash, &e.FilePath, &e.Source, &e.Created, &e.ShowIMDB)
+	).Scan(&e.EpisodeKey, &e.QualityScore, &e.Hash, &e.FilePath, &e.Source, &e.Created, &e.ShowIMDB, &e.ScoreSrc, &e.SourceSE)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, false, nil
@@ -74,7 +81,7 @@ func (d *DB) DeleteEpisode(key string) error {
 // AllEpisodes returns all episode entries.
 func (d *DB) AllEpisodes() ([]EpisodeEntry, error) {
 	rows, err := d.db.Query(
-		"SELECT episode_key, quality_score, hash, file_path, source, created, COALESCE(show_imdb, '') FROM tv_episodes",
+		"SELECT episode_key, quality_score, hash, file_path, source, created, COALESCE(show_imdb, ''), COALESCE(score_src, ''), COALESCE(source_se, '') FROM tv_episodes",
 	)
 	if err != nil {
 		return nil, err
@@ -84,7 +91,7 @@ func (d *DB) AllEpisodes() ([]EpisodeEntry, error) {
 	var entries []EpisodeEntry
 	for rows.Next() {
 		var e EpisodeEntry
-		if err := rows.Scan(&e.EpisodeKey, &e.QualityScore, &e.Hash, &e.FilePath, &e.Source, &e.Created, &e.ShowIMDB); err != nil {
+		if err := rows.Scan(&e.EpisodeKey, &e.QualityScore, &e.Hash, &e.FilePath, &e.Source, &e.Created, &e.ShowIMDB, &e.ScoreSrc, &e.SourceSE); err != nil {
 			return nil, err
 		}
 		entries = append(entries, e)
@@ -97,7 +104,7 @@ func (d *DB) AllEpisodes() ([]EpisodeEntry, error) {
 // Used for cleanup by file existence.
 func (d *DB) EpisodesByFilePath(filePath string) ([]EpisodeEntry, error) {
 	rows, err := d.db.Query(
-		"SELECT episode_key, quality_score, hash, file_path, source, created, COALESCE(show_imdb, '') FROM tv_episodes WHERE file_path = ?",
+		"SELECT episode_key, quality_score, hash, file_path, source, created, COALESCE(show_imdb, ''), COALESCE(score_src, ''), COALESCE(source_se, '') FROM tv_episodes WHERE file_path = ?",
 		filePath,
 	)
 	if err != nil {
@@ -108,7 +115,7 @@ func (d *DB) EpisodesByFilePath(filePath string) ([]EpisodeEntry, error) {
 	var entries []EpisodeEntry
 	for rows.Next() {
 		var e EpisodeEntry
-		if err := rows.Scan(&e.EpisodeKey, &e.QualityScore, &e.Hash, &e.FilePath, &e.Source, &e.Created, &e.ShowIMDB); err != nil {
+		if err := rows.Scan(&e.EpisodeKey, &e.QualityScore, &e.Hash, &e.FilePath, &e.Source, &e.Created, &e.ShowIMDB, &e.ScoreSrc, &e.SourceSE); err != nil {
 			return nil, err
 		}
 		entries = append(entries, e)
@@ -122,7 +129,7 @@ func (d *DB) EpisodesByFilePath(filePath string) ([]EpisodeEntry, error) {
 // makes this the cheap way to ask.
 func (d *DB) EpisodesByHash(hash string) ([]EpisodeEntry, error) {
 	rows, err := d.db.Query(
-		`SELECT episode_key, quality_score, hash, file_path, source, created, COALESCE(show_imdb, '')
+		`SELECT episode_key, quality_score, hash, file_path, source, created, COALESCE(show_imdb, ''), COALESCE(score_src, ''), COALESCE(source_se, '')
 		 FROM tv_episodes WHERE hash = ? ORDER BY episode_key`, hash)
 	if err != nil {
 		return nil, err
@@ -131,7 +138,7 @@ func (d *DB) EpisodesByHash(hash string) ([]EpisodeEntry, error) {
 	var out []EpisodeEntry
 	for rows.Next() {
 		var e EpisodeEntry
-		if err := rows.Scan(&e.EpisodeKey, &e.QualityScore, &e.Hash, &e.FilePath, &e.Source, &e.Created, &e.ShowIMDB); err != nil {
+		if err := rows.Scan(&e.EpisodeKey, &e.QualityScore, &e.Hash, &e.FilePath, &e.Source, &e.Created, &e.ShowIMDB, &e.ScoreSrc, &e.SourceSE); err != nil {
 			return nil, err
 		}
 		out = append(out, e)
@@ -220,4 +227,12 @@ func (d *DB) rekeyEpisodes() error {
 		d.logger.Printf("[StateDB] Rekeyed %d TV episode entries by show folder", moved)
 	}
 	return nil
+}
+
+// SetEpisodeScore stores a row's backfilled score, its source and the number its file carries
+// (P13b), and touches nothing else: an UPDATE, so a row replaced or removed since is left as it is.
+func (d *DB) SetEpisodeScore(key, hash string, score int, src, sourceSE string) error {
+	_, err := d.db.Exec(`UPDATE tv_episodes SET quality_score = ?, score_src = ?, source_se = NULLIF(?, ''),
+		updated_at = datetime('now') WHERE episode_key = ? AND hash = ?`, score, src, sourceSE, key, hash)
+	return err
 }
