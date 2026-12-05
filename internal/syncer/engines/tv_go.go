@@ -1375,6 +1375,7 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdb
 
 	// Prowlarr primary
 	prowlarrComplete, prowlarrStrict := true, false
+	prowlarrAsked := false // Prowlarr answered this search: it is configured and did not fail
 	if e.prowlarr != nil {
 		tp := time.Now()
 		var targetSeasons []int
@@ -1395,7 +1396,10 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdb
 			e.logger.Printf("Prowlarr search failed for %s: %v", showName, err)
 			streams = nil
 			prowlarrComplete = false
-		} else if !complete {
+		} else {
+			prowlarrAsked = true
+		}
+		if err == nil && !complete {
 			e.logger.Printf("Prowlarr answered partially for %s: seasons are not conclusively searched", showName)
 			prowlarrComplete = false
 		}
@@ -1440,6 +1444,9 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdb
 	sort.SliceStable(classified, func(i, j int) bool { return classified[i].Priority > classified[j].Priority })
 	coverTries := make(map[int]int)
 	failedLinks := make(map[string]bool)
+	// A release of any source, Usenet too, names the season. One whose link failed is dropped
+	// below but still names its season: the season has a release, so it is not empty.
+	named := make(map[int]bool)
 	for _, c := range classified {
 		if covered[c.Season] || c.Hash != "" || c.Source == "usenet" || coverTries[c.Season] >= tvCoverResolveTries {
 			continue
@@ -1448,6 +1455,7 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdb
 		h, _, ok := fetchRelease(ctx, e.prowlarr, "", c.Title, c.DownloadURL, e.logger.Printf)
 		if !ok {
 			failedLinks[c.DownloadURL] = true
+			named[c.Season] = true
 			continue
 		}
 		for i := range allStreams {
@@ -1484,19 +1492,21 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdb
 	// even if classifyStream would discard it.
 	rawSeen := make(map[int]bool)
 	for _, st := range allStreams {
-		if st.IsUsenet() {
-			continue // a Usenet answer never says a season exists (design Q2, rule 2)
-		}
+		var seasons []int
 		if span := e.extractSeasonSpan(st.Title); span != nil {
 			for season := span[0]; season <= span[1]; season++ {
+				seasons = append(seasons, season)
+			}
+		} else if season := e.extractSeason(st.Title); season > 0 {
+			// extractSeason falls back to 1 when the title names no season, so a release
+			// that mentions none is attributed there rather than to a phantom season 0.
+			seasons = append(seasons, season)
+		}
+		for _, season := range seasons {
+			named[season] = true
+			if !st.IsUsenet() { // a Usenet answer never says a season exists (design Q2, rule 2)
 				rawSeen[season] = true
 			}
-			continue
-		}
-		// extractSeason falls back to 1 when the title names no season, so a release
-		// that mentions none is attributed there rather than to a phantom season 0.
-		if season := e.extractSeason(st.Title); season > 0 {
-			rawSeen[season] = true
 		}
 	}
 
@@ -1506,9 +1516,28 @@ func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdb
 	}
 
 	if len(missing) > 0 && !e.torrentio.On() {
-		// torrentio_url is empty. The seasons Prowlarr left keep Complete false, so nothing
-		// reads them as searched, as after a 429.
-		e.logger.Printf("    Torrentio off: S%v not searched for torrents", missing)
+		// torrentio_url is empty, so Prowlarr is the only source. A season with aired episodes
+		// that Prowlarr answered in full and that no release of any source names was searched
+		// and has nothing, as Torrentio's empty answer meant when it was on: it reads as
+		// searched, so a request for it backs off instead of asking again every hour. A
+		// season some release names but none covers (unresolved, dead, refused, or Usenet
+		// only: design Q2, rule 2) keeps Complete false, as after a 429. RawSeen stays false
+		// on an empty season, so neither the reaper nor the health job drops anything on it.
+		var empty, left []int
+		for _, s := range missing {
+			if prowlarrAsked && prowlarrComplete && !named[s] && airedSeasonEps[s] > 0 {
+				seasonComplete[s] = seasonSearch{Complete: true, RawSeen: false, Strict: prowlarrStrict}
+				empty = append(empty, s)
+			} else {
+				left = append(left, s)
+			}
+		}
+		if len(empty) > 0 {
+			e.logger.Printf("    Torrentio off: S%v searched, no release names them", empty)
+		}
+		if len(left) > 0 {
+			e.logger.Printf("    Torrentio off: S%v not searched for torrents", left)
+		}
 	}
 	if len(missing) > 0 && e.torrentio.On() && imdbID != "" {
 		tt := time.Now()
