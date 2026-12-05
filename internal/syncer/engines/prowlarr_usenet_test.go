@@ -51,7 +51,7 @@ func TestOverridesDecodeTheBridgeBody(t *testing.T) {
 // season 1 when they name none; a single episode keeps its number. The 720p one is refused by
 // the quality gate, not the parser: the 720p tier is the release-selection profile's (P12).
 func TestSukebeiBatchNamesParseAsSeasonPacks(t *testing.T) {
-	e := &TVGoEngine{weights: config.DefaultTVWeights(), reITA: CompileLanguageRegex(nil, nil), reExclLang: CompileLanguageRegex(nil, nil)}
+	e := &TVGoEngine{weights: config.DefaultTVWeights(), reITA: CompileLanguageRegex(nil, nil)}
 	for _, tc := range []struct {
 		name            string
 		season, episode int
@@ -111,7 +111,7 @@ func TestSearchNeverFetchesAnNZB(t *testing.T) {
 	srv := fakeUsenetProwlarr(t, &downloads)
 	cfg := SearchConfig{ProwlarrCfg: prowlarr.ConfigProwlarr{Enabled: true, URL: srv.URL, APIKey: "k", Usenet: true},
 		MovieWeights: config.DefaultMovieWeights(), TVWeights: config.DefaultTVWeights()}
-	res, err := NewMovieSearcher(cfg).Search(context.Background(), "tt50613830", "Christmas with Snoop", 2026)
+	res, err := NewMovieSearcher(cfg).Search(context.Background(), "tt50613830", "Christmas with Snoop", 2026, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

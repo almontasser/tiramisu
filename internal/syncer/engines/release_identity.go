@@ -50,6 +50,7 @@ type filmRef struct {
 	tmdb   int
 	year   int
 	titles []string
+	orig   string // TMDB's original language, "" when unknown
 	// lookupFailed: TMDB did not answer, so titles holds the searched title alone. wrongYear: a
 	// release was refused only for its year (Radarr's SecondaryYear, not ported, may take it).
 	// Either way a refusal may be a release of the film: the search cannot condemn it.
@@ -75,6 +76,14 @@ func (f *filmRef) owns(s prowlarr.Stream) (bool, string) {
 // inconclusive reports a search whose name refusals may have refused the film's own releases.
 func (f *filmRef) inconclusive() bool { return f.lookupFailed || f.wrongYear.Load() }
 
+// origLanguage is the film's original language, "" for no film or when unknown.
+func (f *filmRef) origLanguage() string {
+	if f == nil {
+		return ""
+	}
+	return f.orig
+}
+
 // tail is the part of a release name after the film's title and year (library.FilmTail).
 func (f *filmRef) tail(name string) string {
 	if f == nil {
@@ -90,21 +99,41 @@ var filmTitleCache sync.Map // imdb id -> filmTitles
 type filmTitles struct {
 	tmdb   int
 	titles []string
+	orig   string
 }
 
 // filmRef builds the film a search is for. Its titles are TMDB's (MovieTitles) with the title
-// searched first; without TMDB, the title searched alone.
-func (e *MovieGoEngine) filmRef(ctx context.Context, imdbID, title string, year int) *filmRef {
+// searched first; without TMDB, the title searched alone. tmdbID, for a search with no IMDb id,
+// gives the film's original language only.
+func (e *MovieGoEngine) filmRef(ctx context.Context, imdbID, title string, year, tmdbID int) *filmRef {
 	ref := &filmRef{imdb: imdbNumber(imdbID), year: year, titles: []string{title}}
 	if v, ok := filmTitleCache.Load(imdbID); ok {
 		ft := v.(filmTitles)
-		ref.tmdb, ref.titles = ft.tmdb, append(ref.titles, ft.titles...)
+		ref.tmdb, ref.titles, ref.orig = ft.tmdb, append(ref.titles, ft.titles...), ft.orig
+		return ref
+	}
+	if e.tmdb != nil && imdbID == "" && tmdbID > 0 {
+		d, err := e.tmdb.MovieDetails(ctx, tmdbID)
+		if err == nil && d.OriginalLanguage == "" {
+			err = errors.New("no original language") // MovieDetails reads any answer, a 404 too
+		}
+		if err != nil {
+			// The original language is unknown: no dub may be filed on this search.
+			ref.lookupFailed = true
+			e.logger.Printf("[TitleMatch] %s: TMDB did not answer (%v): its original language is unknown", title, err)
+			return ref
+		}
+		ref.orig = d.OriginalLanguage
 		return ref
 	}
 	if e.tmdb == nil || imdbID == "" {
 		return ref
 	}
-	id, _, err := e.tmdb.FindMovie(ctx, imdbID)
+	// The /find answer FindMovie reads, with the original language.
+	found, _, err := e.tmdb.FindByIMDB(ctx, imdbID)
+	if err == nil && len(found) == 0 {
+		err = tmdb.ErrNotFound
+	}
 	if err != nil {
 		if !errors.Is(err, tmdb.ErrNotFound) {
 			ref.lookupFailed = true
@@ -112,13 +141,15 @@ func (e *MovieGoEngine) filmRef(ctx context.Context, imdbID, title string, year 
 		}
 		return ref
 	}
+	id := found[0].ID
+	ref.orig = found[0].Language
 	titles, err := e.tmdb.MovieTitles(ctx, id)
 	if err != nil {
 		e.logger.Printf("[TitleMatch] %s: TMDB titles unavailable (%v): matched by its title alone", title, err)
 		ref.tmdb, ref.lookupFailed = id, true
 		return ref
 	}
-	filmTitleCache.Store(imdbID, filmTitles{tmdb: id, titles: titles})
+	filmTitleCache.Store(imdbID, filmTitles{tmdb: id, titles: titles, orig: ref.orig})
 	ref.tmdb, ref.titles = id, append(ref.titles, titles...)
 	return ref
 }

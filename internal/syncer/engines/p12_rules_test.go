@@ -19,13 +19,13 @@ import (
 
 func p12TVEngine() *TVGoEngine {
 	return &TVGoEngine{weights: config.DefaultTVWeights(), reITA: CompileLanguageRegex(nil, nil),
-		reExclLang: CompileLanguageRegex(nil, nil), logger: log.New(io.Discard, "", 0), registry: map[string]TVEpisodeEntry{},
+		logger: log.New(io.Discard, "", 0), registry: map[string]TVEpisodeEntry{},
 		knownTitles: map[int][]string{}, processedThisRun: map[string]bool{}}
 }
 
 func p12MovieEngine() *MovieGoEngine {
 	return &MovieGoEngine{weights: config.DefaultMovieWeights(), reITA: CompileLanguageRegex(nil, nil),
-		reExclLang: CompileLanguageRegex(nil, nil), logger: log.New(io.Discard, "", 0)}
+		logger: log.New(io.Discard, "", 0)}
 }
 
 // torrentStream is a Prowlarr torrent result as toStream builds it, with the Name line that

@@ -38,7 +38,7 @@ type Backend interface {
 	SearchTV(ctx context.Context, query, year string) ([]tmdb.TVShow, error)
 	MovieIMDB(ctx context.Context, tmdbID int) (string, error)
 	ShowIMDB(ctx context.Context, tmdbID int) (string, error)
-	SearchMovie(ctx context.Context, cfg engines.SearchConfig, imdb, title string, year int) (engines.SearchResult, error)
+	SearchMovie(ctx context.Context, cfg engines.SearchConfig, imdb, title string, year, tmdbID int) (engines.SearchResult, error)
 	SearchShow(ctx context.Context, cfg engines.SearchConfig, imdb string, tmdbID int, seasons ...int) (engines.SearchResult, error)
 	ShowTitles(ctx context.Context, cfg engines.SearchConfig, tmdbID int) (name, firstAirDate string, known []string, err error)
 	ShowMatcher(cfg engines.SearchConfig, showName string, known []string, releaseTitle string) func([]string) error

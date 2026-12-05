@@ -77,7 +77,6 @@ type MovieGoEngine struct {
 	hp *movieHealthPass
 
 	reITA         *regexp.Regexp
-	reExclLang    stringMatcher
 	exclLanguages map[string]bool
 
 	weights config.MovieWeights
@@ -213,7 +212,6 @@ func NewMovieGoEngine(cfg MovieEngineConfig) *MovieGoEngine {
 		maxUpgrades:    cfg.MaxUpgrades,
 
 		reITA:         CompileLanguageRegex(cfg.Language.PreferredTerms, cfg.Language.PreferredFlags),
-		reExclLang:    ExcludedLanguageMatcher(cfg.Language.ExcludedFlags),
 		exclLanguages: ExcludedLanguageSet(cfg.Language.ExcludedFlags),
 
 		weights: cfg.Weights,
@@ -688,8 +686,9 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 
 	// Check negative caches. A title flagged dead this run skips them: its stub is
 	// unplayable, so a cached "nothing better" from a healthy release no longer applies,
-	// and honouring it would make the reaper log a search it never ran.
-	if !e.deadTitles[imdbID] {
+	// and honouring it would make the reaper log a search it never ran. An undub request skips
+	// them too: a cached "nothing better" says nothing of a non-dubbed release at equal quality.
+	if !e.deadTitles[imdbID] && (e.hp == nil || !e.hp.undub) {
 		if e.isInCache(e.noStreamsCache, imdbID, noStreamsCacheTTL) {
 			return false
 		}
@@ -707,7 +706,7 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 
 	// Get streams
 	e.logger.Printf("[MovieSync] Processing: %s (%s)", title, imdbID)
-	candidates, search, err := e.getMovieStreams(ctx, imdbID, title, year, usenetOK)
+	candidates, search, err := e.getMovieStreams(ctx, imdbID, title, year, 0, usenetOK)
 	if err != nil {
 		// A search that never completed says nothing about the title. Caching it would
 		// hide the film for a day over a transient indexer timeout.
@@ -765,9 +764,13 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 			continue
 		}
 		usenetSeen = usenetSeen || isUsenet
+		if c.Dubbed && !e.dubAllowed(imdbID, existingPath != "", search.Strict) {
+			continue
+		}
 		// The health job's replacement of a dead, thin or slow film takes any healthy candidate:
-		// the margin is for upgrades only (design P13b section 3, step 2).
-		if existingPath != "" && (e.hp == nil || !e.hp.replace) {
+		// the margin is for upgrades only (design P13b section 3, step 2), and an undub request
+		// replaces a dub at any quality.
+		if existingPath != "" && (e.hp == nil || !e.hp.replace && !e.hp.undub) {
 			blocked, dropDead := candidateBlocked(e.deadTitles[imdbID], c.QualityScore, existingScore)
 			if dropDead {
 				// The stub cannot play, but the bar still applies: no candidate clears
@@ -902,6 +905,9 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 				diskHashes[strings.ToLower(hash[len(hash)-8:])] = true
 			}
 			e.logger.Printf("[MovieSync] Created: %s (%s, %.1fGB, score:%d)", filename, res, float64(bestFile.Length)/1024/1024/1024, c.QualityScore)
+			if c.Dubbed {
+				e.logger.Printf("[MovieSync] %s: filed a dub (%s): no healthy non-dubbed release (search Strict)", title, strings.Join(c.Audio, ","))
+			}
 			e.setCache(e.recheckCache, imdbID, CacheEntry{Title: title, Reason: "processed", TS: time.Now().Unix()})
 			return true
 		}
@@ -934,6 +940,25 @@ type MovieStream struct {
 	SizeGB       float64
 	DownloadURL  string // the indexer's link, for the .torrent of the release picked
 	Source       string // "torrent" or "usenet"
+	// Audio is what the name says of its audio languages; Dubbed and OrigEnglish its classes
+	// (language_audio.go). They order the candidates, outside every score.
+	Audio       []string
+	Dubbed      bool
+	OrigEnglish bool
+}
+
+// dubAllowed reports whether a dubbed candidate may be filed: only after a Strict search, for a
+// film absent, or dead with the dub allowed (the health job allows it for a dead release only);
+// never over a live release, never in an undub request. The candidates come sorted dubbed last,
+// so every other has failed by then.
+func (e *MovieGoEngine) dubAllowed(imdbID string, present, strict bool) bool {
+	switch {
+	case !strict || e.hp != nil && e.hp.undub:
+		return false
+	case !present:
+		return true
+	}
+	return e.deadTitles[imdbID] && (e.hp == nil || e.hp.dubAllowed)
 }
 
 // getMovieStreams asks both indexers and scores their releases together. Stopping at the
@@ -951,7 +976,8 @@ type streamSearch struct {
 	Raw      int            // distinct releases the indexers returned, before the gates
 	RawBy    map[string]int // releases each source returned (before dedup); absent when it failed
 	Complete bool
-	Strict   bool // every targeted indexer answered (prowlarr.Status.Strict)
+	Strict   bool   // every targeted indexer answered (prowlarr.Status.Strict)
+	Orig     string // the film's original language, "" when unknown
 }
 
 // errNoTorrentIndexer is the search error when Prowlarr is off and torrentio_url is empty.
@@ -962,7 +988,7 @@ var errNoTorrentIndexer = errors.New("no torrent indexer is on (Prowlarr is off 
 // torrentIndexerOn reports whether the film search has a torrent indexer to ask.
 func (e *MovieGoEngine) torrentIndexerOn() bool { return e.prowlarr != nil || e.torrentio.On() }
 
-func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title string, year int, usenet bool) ([]MovieStream, streamSearch, error) {
+func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title string, year, tmdbID int, usenet bool) ([]MovieStream, streamSearch, error) {
 	if !e.torrentIndexerOn() {
 		return nil, streamSearch{}, errNoTorrentIndexer
 	}
@@ -971,7 +997,7 @@ func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title strin
 	rawBy := map[string]int{}
 	// Only the film's releases count, as candidates and as evidence of what the indexers hold
 	// (HadRaw): filmRef.owns, in classifyFilmStream.
-	ref := e.filmRef(ctx, imdbID, title, year)
+	ref := e.filmRef(ctx, imdbID, title, year, tmdbID)
 
 	if e.prowlarr != nil {
 		// Releases listed without a hash keep it empty: only the one the loop picks is
@@ -1046,6 +1072,7 @@ func (e *MovieGoEngine) getMovieStreams(ctx context.Context, imdbID, title strin
 		RawBy:    rawBy,
 		Complete: prowlarrOK && torrentioOK,
 		Strict:   e.prowlarr != nil && prowlarrStrict && prowlarrOK && torrentioOK && !inconclusive,
+		Orig:     NormalizeLanguage(ref.orig),
 	}, nil
 }
 
@@ -1110,8 +1137,12 @@ func (e *MovieGoEngine) filterMovieStreams(streams []prowlarr.Stream, ref *filmR
 			len(streams), n4K, len(passed)-n4K, rejectCounts)
 	}
 
-	// Priority decides; 4K only breaks ties, so custom weights stay in control.
+	// Dubbed releases last, then original-plus-English first; then Priority decides, and 4K only
+	// breaks ties, so custom weights stay in control.
 	sort.SliceStable(passed, func(i, j int) bool {
+		if c := languageOrder(passed[i].Dubbed, passed[i].OrigEnglish, passed[j].Dubbed, passed[j].OrigEnglish); c != 0 {
+			return c < 0
+		}
 		if passed[i].Priority != passed[j].Priority {
 			return passed[i].Priority > passed[j].Priority
 		}
@@ -1212,8 +1243,8 @@ func (e *MovieGoEngine) classifyMovieStream(s prowlarr.Stream) (*MovieStream, st
 }
 
 // classifyFilmStream gates and scores a release for the film ref (nil: no film). A release of
-// another film is refused first (filmRef.owns). CAM and the other low-quality sources, and an
-// excluded language, are read after the title and year (filmRef.tail): Radarr reads the
+// another film is refused first (filmRef.owns). CAM and the other low-quality sources, and the
+// audio languages, are read after the title and year (filmRef.tail): Radarr reads the
 // languages of a name with the title replaced (Parser.cs, ParseMovieTitle: simpleReleaseTitle,
 // "A Movie"), and the film Cam is no CAM.
 func (e *MovieGoEngine) classifyFilmStream(s prowlarr.Stream, ref *filmRef) (*MovieStream, string) {
@@ -1228,9 +1259,6 @@ func (e *MovieGoEngine) classifyFilmStream(s prowlarr.Stream, ref *filmRef) (*Mo
 
 	if reMGarbage.MatchString(tagText) {
 		return nil, "garbage"
-	}
-	if e.reExclLang.MatchString(tagText) {
-		return nil, "excl_lang"
 	}
 	if e.isBlacklisted(title) {
 		return nil, "blacklist_title"
@@ -1279,7 +1307,11 @@ func (e *MovieGoEngine) classifyFilmStream(s prowlarr.Stream, ref *filmRef) (*Mo
 		return nil, "zero_score"
 	}
 
+	audio := releaseAudio(tagText, ref.origLanguage())
 	return &MovieStream{
+		Audio:        audio.langs,
+		Dubbed:       audio.dubbed(ref.origLanguage()),
+		OrigEnglish:  audio.origEnglish(ref.origLanguage()),
 		Title:        title,
 		Hash:         strings.ToLower(s.InfoHash),
 		Is4K:         is4K,

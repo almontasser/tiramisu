@@ -246,7 +246,7 @@ func (e *TVGoEngine) feedFileShow(ctx context.Context, show tmdb.TVShow, streams
 	if name == "" {
 		name = show.OriginalName
 	}
-	e.showMinutes = details.RuntimeMinutes()
+	e.showMinutes, e.showOrig = details.RuntimeMinutes(), details.OriginalLanguage
 	usenet := e.usenet != nil && e.usenet(e.isAnimeShow(show))
 	var kept []prowlarr.Stream
 	for _, s := range streams {
@@ -280,7 +280,7 @@ func (e *TVGoEngine) feedFileShow(ctx context.Context, show tmdb.TVShow, streams
 	nb := tvNumbering{details: details, showKey: library.ShowKey(name, show.FirstAirDate),
 		numbering: func(season int) *seasonNumbers { return e.seasonNumbering(ctx, show.ID, season) }}
 	cands := e.classifyAndFilter(kept, 1, numSeasons, airedEps, nb)
-	sort.SliceStable(cands, func(i, j int) bool { return cands[i].Priority > cands[j].Priority })
+	sort.SliceStable(cands, func(i, j int) bool { return lessTVStream(cands[i], cands[j]) })
 
 	e.lockedSeasons, e.absoluteOnly = map[int]bool{}, map[int]int{}
 	e.triedHashes = map[string]bool{}
@@ -293,6 +293,9 @@ func (e *TVGoEngine) feedFileShow(ctx context.Context, show tmdb.TVShow, streams
 		}
 		if c.IsFullpack || c.EpisodeNum <= 0 || c.Season <= 0 {
 			continue // the feed files single new episodes; packs are the daily syncs'
+		}
+		if c.Dubbed {
+			continue // never a dub: the daily sync files one after a full search, if nothing else
 		}
 		if !checked[c.Season] {
 			checked[c.Season] = true

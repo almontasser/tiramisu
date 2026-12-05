@@ -32,6 +32,10 @@ type tvHealthPass struct {
 	// planned is what a dry run would file, by episode key; usenet the planned Usenet ones.
 	planned map[string]string
 	usenet  map[string]bool
+	// undub: an undub request, which never files a dub. dubAllowed: the dead rows a
+	// replacement may file a dub over (nil outside Season: every dead row).
+	undub      bool
+	dubAllowed map[string]bool
 }
 
 func (p *tvHealthPass) plan(e *TVGoEngine, key string, s TVStream) {
@@ -121,15 +125,18 @@ type SeasonRequest struct {
 	// Scores are the entries' scores to compare at for this search, by key: the backfill's,
 	// stored after Begin loaded the registry, or in a dry run computed and not stored.
 	Scores map[string]int
+	// Undub counts the entries absent, as Replace does, but spends the upgrade budget and never
+	// files a dub: they are filed dubs, replaced by any non-dubbed release.
+	Undub bool
+	// DubAllowed lets a replacement file a dub over an entry when no other release is healthy:
+	// true for the entries whose release is dead.
+	DubAllowed map[string]bool
 }
 
 // SeasonResult is what the search did.
 type SeasonResult struct {
 	Show   string // the show's folder
 	Locked string // why the season is left for a hand re-file, "" when it is not
-	// Skipped says why an upgrade was not searched: an excluded-language original, whose
-	// original-language releases the exclusions reject (release-selection.md, gap G3).
-	Skipped string
 	// Strict: every targeted indexer answered; Complete: every source that should have did;
 	// RawSeen: releases naming the season came back at all (upstream's drop conditions).
 	Strict, Complete, RawSeen bool
@@ -156,15 +163,8 @@ func (h *HealthTV) Season(ctx context.Context, req SeasonRequest) (SeasonResult,
 		name = show.OriginalName
 	}
 	res.Show = filepath.Base(library.ShowDir(e.showDir(show), name, show.FirstAirDate))
-	if !req.Replace {
-		if details, err := e.tmdb.TVDetails(ctx, show.ID); err != nil {
-			return res, err
-		} else if e.exclLanguages[details.OriginalLanguage] {
-			res.Skipped = "an excluded-language original (" + details.OriginalLanguage + ")"
-			return res, nil
-		}
-	}
 	e.deadEpisodeKeys = make(map[string]bool)
+	e.undubKeys = make(map[string]bool)
 	e.deadPackHashes = make(map[string]bool)
 	for _, h := range req.Exclude {
 		e.deadPackHashes[strings.ToLower(h)] = true
@@ -173,14 +173,21 @@ func (h *HealthTV) Season(ctx context.Context, req SeasonRequest) (SeasonResult,
 		if req.Replace && en.EpisodeKey != "" {
 			e.deadEpisodeKeys[en.EpisodeKey] = true
 		}
+		if req.Undub && en.EpisodeKey != "" {
+			e.undubKeys[en.EpisodeKey] = true
+		}
 		e.deadPackHashes[strings.ToLower(en.Hash)] = true
 	}
 	// Every health search is searched: the season skip is the routine sync's (protectedScore),
 	// and a season with more rows than TMDB counts stays "complete" with its dead rows out.
 	e.processedThisRun = make(map[string]bool)
 	e.hp = &tvHealthPass{dryRun: req.DryRun, noSkip: true, offered: map[string]bool{},
-		offeredSeasons: map[int]bool{}, planned: map[string]string{}, usenet: map[string]bool{}}
-	defer func() { e.hp = nil }()
+		offeredSeasons: map[int]bool{}, planned: map[string]string{}, usenet: map[string]bool{},
+		undub: req.Undub, dubAllowed: map[string]bool{}}
+	for k, ok := range req.DubAllowed {
+		e.hp.dubAllowed[k] = ok
+	}
+	defer func() { e.hp, e.undubKeys = nil, nil }()
 	before := map[string]string{}
 	for _, en := range entries {
 		before[en.EpisodeKey] = strings.ToLower(e.registry[en.EpisodeKey].Hash)
@@ -279,6 +286,10 @@ type movieHealthPass struct {
 	offered bool            // a candidate reached the add
 	strict  bool            // the search was conclusive
 	planned string
+
+	// undub: a dubbed film, replaced by any non-dubbed candidate, no margin, never a dub.
+	// dubAllowed lets a replacement file a dub when nothing else is healthy: a dead film only.
+	undub, dubAllowed bool
 }
 
 func (p *movieHealthPass) searched(conclusive bool) { p.strict = p.strict || conclusive }
@@ -331,6 +342,10 @@ type FilmRequest struct {
 	Replace bool     // dead, thin or slow: any healthy candidate; false: an upgrade, with the margin
 	Exclude []string // as SeasonRequest.Exclude
 	DryRun  bool
+	// Undub replaces a filed dub with any non-dubbed release, spending the upgrade budget.
+	Undub bool
+	// DubAllowed lets a replacement file a dub when no other release is healthy: a dead film.
+	DubAllowed bool
 }
 
 // FilmResult is what the search did.
@@ -357,7 +372,8 @@ func (h *HealthMovies) Film(ctx context.Context, req FilmRequest) (FilmResult, e
 	if year > 0 {
 		releaseDate = fmt.Sprint(year)
 	}
-	e.hp = &movieHealthPass{dryRun: req.DryRun, replace: req.Replace, exclude: map[string]bool{}}
+	e.hp = &movieHealthPass{dryRun: req.DryRun, replace: req.Replace, undub: req.Undub, dubAllowed: req.DubAllowed,
+		exclude: map[string]bool{}}
 	defer func() { e.hp = nil }()
 	for _, x := range append(req.Exclude, cur.hash) {
 		e.hp.exclude[strings.ToLower(x)] = true

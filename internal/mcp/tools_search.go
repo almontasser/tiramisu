@@ -93,8 +93,8 @@ func (b *realBackend) ShowIMDB(ctx context.Context, id int) (string, error) {
 	return b.tmdb().TVExternalIDs(ctx, id)
 }
 
-func (b *realBackend) SearchMovie(ctx context.Context, cfg engines.SearchConfig, imdb, title string, year int) (engines.SearchResult, error) {
-	return engines.NewMovieSearcher(cfg).Search(ctx, imdb, title, year)
+func (b *realBackend) SearchMovie(ctx context.Context, cfg engines.SearchConfig, imdb, title string, year, tmdbID int) (engines.SearchResult, error) {
+	return engines.NewMovieSearcher(cfg).Search(ctx, imdb, title, year, tmdbID)
 }
 
 func (b *realBackend) SearchShow(ctx context.Context, cfg engines.SearchConfig, imdb string, tmdbID int, seasons ...int) (engines.SearchResult, error) {
@@ -260,7 +260,7 @@ type SearchInput struct {
 	Type      string         `json:"type" jsonschema:"movie or tv"`
 	Title     string         `json:"title,omitempty" jsonschema:"movie: required, from resolve_title; becomes the file name"`
 	Year      int            `json:"year,omitempty" jsonschema:"movie: required, from resolve_title"`
-	TMDBID    int            `json:"tmdb_id,omitempty" jsonschema:"required for tv"`
+	TMDBID    int            `json:"tmdb_id,omitempty" jsonschema:"required for tv; for a movie, gives its original language when it has no IMDb id"`
 	Seasons   []int          `json:"seasons,omitempty" jsonschema:"tv: seasons to search; default the last two"`
 	Overrides map[string]any `json:"overrides,omitempty" jsonschema:"ONLY when the user explicitly asked to change the scoring profile. Partial {movies:{...},tv:{...},language:{...},prowlarr:{extra_tags:[...]}} with config.json field names; applies to this search only"`
 }
@@ -291,6 +291,7 @@ type SearchView struct {
 	RawBy            map[string]int                  `json:"raw_by,omitempty"` // movies: what each source returned
 	Seasons          map[string]engines.SeasonStatus `json:"seasons,omitempty"`
 	Show             string                          `json:"show,omitempty"`
+	OrigLanguage     string                          `json:"orig_language,omitempty"` // the title's original language
 	OverridesApplied map[string]any                  `json:"overrides_applied,omitempty"`
 }
 
@@ -356,7 +357,7 @@ func (s *server) searchReleases(_ context.Context, _ *sdk.CallToolRequest, in Se
 		ctx = fetchcache.With(ctx)
 		var err error
 		if in.Type == "movie" {
-			sj.Result, err = s.deps.Backend.SearchMovie(ctx, cfg, in.IMDB, in.Title, in.Year)
+			sj.Result, err = s.deps.Backend.SearchMovie(ctx, cfg, in.IMDB, in.Title, in.Year, in.TMDBID)
 		} else {
 			sj.Result, err = s.deps.Backend.SearchShow(ctx, cfg, in.IMDB, in.TMDBID, in.Seasons...)
 		}
@@ -386,6 +387,7 @@ func (s *server) getJob(ctx context.Context, _ *sdk.CallToolRequest, in JobInput
 		view := &SearchView{
 			Type: r.Type, Candidates: r.Result.Candidates, Complete: r.Result.Complete, Strict: r.Result.Strict,
 			HadRaw: r.Result.HadRaw, Raw: r.Result.Raw, RawBy: r.Result.RawBy, Show: r.Result.ShowName, OverridesApplied: r.Applied,
+			OrigLanguage: r.Result.OrigLanguage,
 		}
 		if len(r.Result.Seasons) > 0 {
 			view.Seasons = map[string]engines.SeasonStatus{}

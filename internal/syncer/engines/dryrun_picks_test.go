@@ -271,7 +271,7 @@ func TestFilmRefTakesTMDBTitles(t *testing.T) {
 	filmTitleCache.Delete("tt9")
 	m := p12MovieEngine()
 	m.tmdb = tmdb.NewClient("k")
-	ref := m.filmRef(context.Background(), "tt9", "The Child", 2026)
+	ref := m.filmRef(context.Background(), "tt9", "The Child", 2026, 0)
 	if ref.tmdb != 5 || ref.imdb != 9 {
 		t.Errorf("ids %d %d", ref.tmdb, ref.imdb)
 	}
@@ -283,7 +283,7 @@ func TestFilmRefTakesTMDBTitles(t *testing.T) {
 	}
 	// TMDB not answering leaves the title alone, and the search unable to condemn the film.
 	filmTitleCache.Delete("tt8")
-	if ref := m.filmRef(context.Background(), "tt8", "The Child", 2026); !ref.inconclusive() {
+	if ref := m.filmRef(context.Background(), "tt8", "The Child", 2026, 0); !ref.inconclusive() {
 		t.Error("a search without TMDB's titles is conclusive")
 	}
 }

@@ -89,10 +89,16 @@ type TVGoEngine struct {
 	showMinutes int
 	runWaiting  atomic.Bool // a scheduled Run waits for the engine
 
+	// showOrig is the original language (TMDB's) of the show being searched, which the audio
+	// classes are read against. undubKeys are the rows a health undub request replaces: absent
+	// at every comparison, yet live for the budget. dubPass: processShow's dubbed pass.
+	showOrig  string
+	undubKeys map[string]bool
+	dubPass   bool
+
 	invalidatePath func(string)
 
 	reITA         *regexp.Regexp
-	reExclLang    stringMatcher
 	exclLanguages map[string]bool
 
 	weights config.TVWeights
@@ -409,7 +415,6 @@ func NewTVGoEngine(cfg TVEngineConfig, db *metadb.DB) *TVGoEngine {
 		knownTitles:      make(map[int][]string),
 		invalidatePath:   cfg.InvalidatePath,
 		reITA:            CompileLanguageRegex(cfg.Language.PreferredTerms, cfg.Language.PreferredFlags),
-		reExclLang:       ExcludedLanguageMatcher(cfg.Language.ExcludedFlags),
 		exclLanguages:    ExcludedLanguageSet(cfg.Language.ExcludedFlags),
 		weights:          cfg.Weights,
 		maxSeasons:       cfg.MaxSeasons,
@@ -782,6 +787,39 @@ func (e *TVGoEngine) isDeadEpisode(key string) bool {
 	return e.deadEpisodeKeys[key]
 }
 
+// dubSeason reports whether the dubbed pass may try a pack for a season: it was searched Strict
+// and some episode of it (TMDB's count, when known) may take a dub. A pack is fetched before its
+// files are known, so this keeps it from fetching one only to file nothing.
+func (e *TVGoEngine) dubSeason(showName, firstAirDate string, season, episodes int) bool {
+	if episodes <= 0 {
+		return true
+	}
+	for ep := 1; ep <= episodes; ep++ {
+		if e.dubKeyAllowed(e.episodeKey(showName, firstAirDate, season, ep)) {
+			return true
+		}
+	}
+	return false
+}
+
+// countsAbsent: a dead row, or a dub a health undub request replaces, wins no comparison.
+func (e *TVGoEngine) countsAbsent(key string) bool {
+	return e.deadEpisodeKeys[key] || e.undubKeys[key]
+}
+
+// dubKeyAllowed reports whether processShow's dubbed pass may file over key: an absent
+// episode, or a dead one with the dub allowed (the health job allows it for a dead release
+// only). Never a live row, never a dub an undub request replaces.
+func (e *TVGoEngine) dubKeyAllowed(key string) bool {
+	if _, ok := e.registry[key]; !ok {
+		return true
+	}
+	if e.undubKeys[key] || !e.isDeadEpisode(key) {
+		return false
+	}
+	return e.hp == nil || e.hp.dubAllowed == nil || e.hp.dubAllowed[key]
+}
+
 func (e *TVGoEngine) episodeKey(show, firstAirDate string, season, episode int) string {
 	return library.EpisodeKey(show, firstAirDate, season, episode)
 }
@@ -791,6 +829,7 @@ func (e *TVGoEngine) registerEpisode(key string, score int, hash, path, source, 
 	// The episode has a live release again: it must stop being treated as absent in
 	// the comparisons for the rest of the run.
 	delete(e.deadEpisodeKeys, key)
+	delete(e.undubKeys, key)
 	e.registry[key] = TVEpisodeEntry{
 		QualityScore: score,
 		Hash:         hash,
@@ -1057,9 +1096,7 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 		return searched
 	}
 
-	sort.SliceStable(streams, func(i, j int) bool {
-		return streams[i].Priority > streams[j].Priority
-	})
+	sort.SliceStable(streams, func(i, j int) bool { return lessTVStream(streams[i], streams[j]) })
 
 	created := 0
 	seasonsComplete := make(map[int]bool)
@@ -1089,66 +1126,87 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 	}
 	e.logger.Printf("  %d fullpacks, %d singles, skippedSeasons=%v", fpCount, len(streams)-fpCount, skippedSeasons)
 
-	for _, stream := range streams {
-		if !stream.IsFullpack {
-			continue
-		}
-		if skippedSeasons[stream.Season] {
-			continue
-		}
-		if seasonsComplete[stream.Season] {
-			continue
-		}
-		// Pre-check: if season is already complete in registry at equal/lower quality, skip
-		// without fetching torrent info (AddTorrent + GetTorrentInfo can take up to 90s).
-		if avgScore, isComplete := completeSeasons[stream.Season]; isComplete && (e.hp == nil || !e.hp.noSkip) {
-			if float64(stream.QualityScore) <= avgScore*tvUpgradeThreshold {
-				e.logger.Printf("    fullpack S%02d: already complete (registry avg=%.0f, stream=%d) — skipped", stream.Season, avgScore, stream.QualityScore)
-				continue
-			}
-		}
-
-		t2 := time.Now()
-		count := e.processFullpack(ctx, showName, imdbID, e.showDir(show), stream, show.FirstAirDate, knownTitles)
-		e.logger.Printf("    fullpack S%02d: %d created in %v (%s)", stream.Season, count, time.Since(t2).Round(time.Millisecond), stream.Title[:min(60, len(stream.Title))])
-		if count > 0 {
-			created += count
-			seasonsEpCount[stream.Season] += count
-			expected := tmdbSeasonEps[stream.Season]
-			total := seasonsEpCount[stream.Season]
-			if expected > 0 && total >= expected {
-				seasonsComplete[stream.Season] = true
-			} else if !stream.IsPartialPack && expected == 0 && count >= 5 {
-				seasonsComplete[stream.Season] = true
-			}
-		}
-	}
-
-	// Process singles
+	// Two passes (the language rules): every release but the dubbed ones, packs then singles;
+	// then the dubbed ones, only for seasons searched Strict and only where no healthy release
+	// was filed (dubKeyAllowed). An undub request never files a dub. The singles limit counts
+	// tries across both passes.
 	singlesProcessed := 0
-	for _, stream := range streams {
-		if stream.IsFullpack {
-			continue
-		}
-		if singlesProcessed >= tvSinglesLimit {
+	for _, dubs := range []bool{false, true} {
+		if dubs && e.hp != nil && e.hp.undub {
 			break
 		}
-		if skippedSeasons[stream.Season] {
-			continue
-		}
-		if seasonsComplete[stream.Season] {
-			continue
+		e.dubPass = dubs
+		before := created
+		for _, stream := range streams {
+			if !stream.IsFullpack || stream.Dubbed != dubs {
+				continue
+			}
+			if dubs && (!searched[stream.Season].Strict || !e.dubSeason(showName, show.FirstAirDate, stream.Season, tmdbSeasonEps[stream.Season])) {
+				continue
+			}
+			if skippedSeasons[stream.Season] {
+				continue
+			}
+			if seasonsComplete[stream.Season] {
+				continue
+			}
+			// Pre-check: if season is already complete in registry at equal/lower quality, skip
+			// without fetching torrent info (AddTorrent + GetTorrentInfo can take up to 90s).
+			if avgScore, isComplete := completeSeasons[stream.Season]; isComplete && (e.hp == nil || !e.hp.noSkip) {
+				if float64(stream.QualityScore) <= avgScore*tvUpgradeThreshold {
+					e.logger.Printf("    fullpack S%02d: already complete (registry avg=%.0f, stream=%d) — skipped", stream.Season, avgScore, stream.QualityScore)
+					continue
+				}
+			}
+
+			t2 := time.Now()
+			count := e.processFullpack(ctx, showName, imdbID, e.showDir(show), stream, show.FirstAirDate, knownTitles)
+			e.logger.Printf("    fullpack S%02d: %d created in %v (%s)", stream.Season, count, time.Since(t2).Round(time.Millisecond), stream.Title[:min(60, len(stream.Title))])
+			if count > 0 {
+				created += count
+				seasonsEpCount[stream.Season] += count
+				expected := tmdbSeasonEps[stream.Season]
+				total := seasonsEpCount[stream.Season]
+				if expected > 0 && total >= expected {
+					seasonsComplete[stream.Season] = true
+				} else if !stream.IsPartialPack && expected == 0 && count >= 5 {
+					seasonsComplete[stream.Season] = true
+				}
+			}
 		}
 
-		count, tried := e.processSingle(ctx, showName, imdbID, e.showDir(show), stream, show.FirstAirDate, knownTitles)
-		created += count
-		// Only a release that reached the swarm counts: one skipped because its episode is
-		// already on disk costs nothing, and counting it let the episodes on disk use up the
-		// limit before any missing one was tried.
-		if tried {
-			singlesProcessed++
+		// Process singles
+		for _, stream := range streams {
+			if stream.IsFullpack || stream.Dubbed != dubs {
+				continue
+			}
+			if dubs && !searched[stream.Season].Strict {
+				continue
+			}
+			if singlesProcessed >= tvSinglesLimit {
+				break
+			}
+			if skippedSeasons[stream.Season] {
+				continue
+			}
+			if seasonsComplete[stream.Season] {
+				continue
+			}
+
+			count, tried := e.processSingle(ctx, showName, imdbID, e.showDir(show), stream, show.FirstAirDate, knownTitles)
+			created += count
+			// Only a release that reached the swarm counts: one skipped because its episode is
+			// already on disk costs nothing, and counting it let the episodes on disk use up the
+			// limit before any missing one was tried.
+			if tried {
+				singlesProcessed++
+			}
+		}
+		if dubs && created > before {
+			e.logger.Printf("  %s: filed %d dubbed episode(s): no healthy non-dubbed release (search Strict)", showName, created-before)
 		}
 	}
+	e.dubPass = false
 
 	// A season whose only releases gave no hash was not searched to the end: the reaper
 	// must not read it as "nothing replaces it". One failing link among releases that
@@ -1186,6 +1244,10 @@ type TVStream struct {
 	Source       string // "torrent" or "usenet"
 	ByID         bool   // an id search returned it; one found by text is checked by name
 	AirDate      string // a daily show's release named by date (2006-01-02) instead of SxxEyy
+	// Audio, Dubbed and OrigEnglish: as MovieStream's, outside every score.
+	Audio       []string
+	Dubbed      bool
+	OrigEnglish bool
 }
 
 // seasonWindow returns how many trailing seasons to consider. A configured
@@ -1231,6 +1293,7 @@ type usenetGate struct {
 }
 
 func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdbID int, showName string, details *tmdb.TVDetail, gate usenetGate, seasons ...int) ([]TVStream, map[int]seasonSearch) {
+	e.showOrig = details.OriginalLanguage
 	numSeasons := details.NumberOfSeasons
 	if numSeasons == 0 {
 		numSeasons = 5
@@ -1584,7 +1647,7 @@ func (e *TVGoEngine) classifyStream(s prowlarr.Stream) *TVStream {
 	}
 
 	// CAM, telesync, screener and workprint, as the movie filter (gap G9): Torrentio's
-	// qualityfilter kept them out before. They, and an excluded language, are read after the
+	// qualityfilter kept them out before. They, and the audio languages, are read after the
 	// show's name (showTail), as the film filter reads them after the title.
 	tagText := releaseText(s, showTail)
 	if reMGarbage.MatchString(tagText) {
@@ -1612,10 +1675,6 @@ func (e *TVGoEngine) classifyStream(s prowlarr.Stream) *TVStream {
 		minReq = e.weights.MinSeeders
 	}
 	if !usenet && seeders < minReq {
-		return nil
-	}
-
-	if e.reExclLang.MatchString(tagText) {
 		return nil
 	}
 
@@ -1649,7 +1708,11 @@ func (e *TVGoEngine) classifyStream(s prowlarr.Stream) *TVStream {
 		}
 	}
 
+	audio := releaseAudio(tagText, e.showOrig)
 	return &TVStream{
+		Audio:         audio.langs,
+		Dubbed:        audio.dubbed(e.showOrig),
+		OrigEnglish:   audio.origEnglish(e.showOrig),
 		Title:         title,
 		Hash:          strings.ToLower(s.InfoHash),
 		IsFullpack:    isFullpack,
@@ -1905,8 +1968,12 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB, ta
 		if e.processedThisRun[key] || replacedFrom("ep:"+key, hash) {
 			continue
 		}
+		// A dubbed pack never passes a live row, whatever its score.
+		if e.dubPass && !e.dubKeyAllowed(key) {
+			continue
+		}
 
-		if existing, ok := e.registry[key]; ok && !e.isDeadEpisode(key) {
+		if existing, ok := e.registry[key]; ok && !e.countsAbsent(key) {
 			if float64(stream.QualityScore) <= float64(existing.QualityScore)*tvUpgradeThreshold {
 				e.stats.EpisodesSkipped++
 				skipped++
@@ -1982,8 +2049,12 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 	if e.processedThisRun[key] || replacedFrom("ep:"+key, stream.Hash) {
 		return 0, false
 	}
+	// A dubbed release never passes a live row, whatever its score.
+	if e.dubPass && !e.dubKeyAllowed(key) {
+		return 0, false
+	}
 
-	if existing, ok := e.registry[key]; ok && !e.isDeadEpisode(key) {
+	if existing, ok := e.registry[key]; ok && !e.countsAbsent(key) {
 		if float64(stream.QualityScore) <= float64(existing.QualityScore)*tvUpgradeThreshold {
 			e.stats.EpisodesSkipped++
 			e.processedThisRun[key] = true

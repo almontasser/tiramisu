@@ -566,6 +566,8 @@ type MovieDetail struct {
 	ReleaseDate    string                 `json:"release_date"`
 	Runtime        int                    `json:"runtime"`
 	WatchProviders map[string]interface{} `json:"watch/providers"`
+	// OriginalLanguage is the film's original language (the fork's language rules).
+	OriginalLanguage string `json:"original_language"`
 }
 
 // TVShow is a minimal TV show entry from TMDB.

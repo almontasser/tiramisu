@@ -83,6 +83,19 @@ type Candidate struct {
 	Episode      int     `json:"episode,omitempty"` // TV: 0 = season pack
 	Score        int     `json:"score"`             // TV: Priority, the sort key
 	QualityScore int     `json:"-"`                 // TV: registry score, no pack bonus
+	// Audio is what the name says of its audio languages; Dubbed, that none of them is the
+	// original, English or Arabic. Dubbed candidates sort last; file one only when nothing else
+	// is healthy and the search was strict.
+	Audio  []string `json:"audio"`
+	Dubbed bool     `json:"dubbed"`
+}
+
+// audioList is a candidate's audio for JSON: an empty list, never null.
+func audioList(langs []string) []string {
+	if langs == nil {
+		return []string{}
+	}
+	return langs
 }
 
 type SeasonStatus struct {
@@ -100,6 +113,7 @@ type SearchResult struct {
 	RawBy        map[string]int       `json:"raw_by,omitempty"` // movies: what each source returned
 	Seasons      map[int]SeasonStatus `json:"seasons,omitempty"`
 	ShowName     string               `json:"show_name,omitempty"`
+	OrigLanguage string               `json:"orig_language,omitempty"` // the title's original language, "" when unknown
 	FirstAirDate string               `json:"first_air_date,omitempty"`
 	KnownTitles  []string             `json:"-"`
 }
@@ -201,7 +215,6 @@ func NewMovieSearcher(cfg SearchConfig) *MovieSearcher {
 		limiter:       rate.NewLimiter(rate.Every(250*time.Millisecond), 1),
 		logger:        searchLogger(cfg),
 		reITA:         CompileLanguageRegex(cfg.Language.PreferredTerms, cfg.Language.PreferredFlags),
-		reExclLang:    ExcludedLanguageMatcher(cfg.Language.ExcludedFlags),
 		exclLanguages: ExcludedLanguageSet(cfg.Language.ExcludedFlags),
 		weights:       cfg.MovieWeights,
 	}
@@ -214,16 +227,19 @@ func NewMovieSearcher(cfg SearchConfig) *MovieSearcher {
 	return &MovieSearcher{engine: e}
 }
 
-func (s *MovieSearcher) Search(ctx context.Context, imdb, title string, year int) (SearchResult, error) {
-	streams, search, err := s.engine.getMovieStreams(ctx, imdb, title, year, true)
+// Search searches a film; tmdbID gives its original language when imdb is empty.
+func (s *MovieSearcher) Search(ctx context.Context, imdb, title string, year, tmdbID int) (SearchResult, error) {
+	streams, search, err := s.engine.getMovieStreams(ctx, imdb, title, year, tmdbID, true)
 	if err != nil {
 		return SearchResult{}, err
 	}
-	out := SearchResult{Complete: search.Complete, Strict: search.Strict, HadRaw: search.HadRaw, Raw: search.Raw, RawBy: search.RawBy, Candidates: []Candidate{}}
+	out := SearchResult{Complete: search.Complete, Strict: search.Strict, HadRaw: search.HadRaw, Raw: search.Raw, RawBy: search.RawBy,
+		Candidates: []Candidate{}, OrigLanguage: search.Orig}
 	for _, m := range streams {
 		out.Candidates = append(out.Candidates, Candidate{
 			Hash: m.Hash, Name: firstLine(m.Title), ReleaseTitle: m.Title, DownloadURL: m.DownloadURL, Source: m.Source,
 			SizeGB: m.SizeGB, Seeders: m.Seeders, Is4K: m.Is4K, Score: m.Priority, QualityScore: m.QualityScore,
+			Audio: audioList(m.Audio), Dubbed: m.Dubbed,
 		})
 	}
 	finishCandidates(ctx, s.engine.prowlarr, &out, func(h string) bool {
@@ -245,7 +261,6 @@ func NewShowSearcher(cfg SearchConfig) *ShowSearcher {
 		logger:        searchLogger(cfg),
 		knownTitles:   make(map[int][]string),
 		reITA:         CompileLanguageRegex(cfg.Language.PreferredTerms, cfg.Language.PreferredFlags),
-		reExclLang:    ExcludedLanguageMatcher(cfg.Language.ExcludedFlags),
 		exclLanguages: ExcludedLanguageSet(cfg.Language.ExcludedFlags),
 		weights:       cfg.TVWeights,
 		tmdbLangs:     TMDBEpisodeLanguages(cfg.Language.PreferredFlags),
@@ -287,11 +302,11 @@ func (s *ShowSearcher) Search(ctx context.Context, imdb string, tmdbID int, seas
 	// any day: the syncs' gating and no-backfill rule are theirs alone.
 	s.engine.usenetDatedAfter = time.Unix(0, 0)
 	streams, searched := s.engine.getStreams(ctx, imdb, tvdb, tmdbID, name, details, usenetGate{}, seasons...)
-	sort.SliceStable(streams, func(i, j int) bool { return streams[i].Priority > streams[j].Priority })
+	sort.SliceStable(streams, func(i, j int) bool { return lessTVStream(streams[i], streams[j]) })
 
 	out := SearchResult{
 		Candidates: []Candidate{}, Seasons: map[int]SeasonStatus{}, Complete: len(searched) > 0, Strict: len(searched) > 0,
-		ShowName: name, FirstAirDate: details.FirstAirDate, KnownTitles: known,
+		ShowName: name, FirstAirDate: details.FirstAirDate, KnownTitles: known, OrigLanguage: NormalizeLanguage(details.OriginalLanguage),
 	}
 	for season, st := range searched {
 		out.Seasons[season] = SeasonStatus{Complete: st.Complete, RawSeen: st.RawSeen, Strict: st.Strict}
@@ -304,6 +319,7 @@ func (s *ShowSearcher) Search(ctx context.Context, imdb string, tmdbID int, seas
 			Hash: t.Hash, Name: firstLine(t.Title), ReleaseTitle: t.Title, DownloadURL: t.DownloadURL, Source: t.Source,
 			SizeGB: t.SizeGB, Seeders: t.Seeders, Is4K: is4KName(t.Title),
 			Season: t.Season, Episode: t.EpisodeNum, Score: t.Priority, QualityScore: t.QualityScore,
+			Audio: audioList(t.Audio), Dubbed: t.Dubbed,
 		})
 	}
 	finishCandidates(ctx, s.engine.prowlarr, &out, func(h string) bool {

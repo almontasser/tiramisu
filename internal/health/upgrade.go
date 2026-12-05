@@ -142,7 +142,7 @@ type upSeason struct {
 // upgradeEpisodes searches the seasons with the lowest average stored score first, at most
 // health.upgrade_seasons_per_run and within the day's upgrade_episodes budget, for releases
 // that beat each row's score by the margin (TV 1.2, quality only). Kept out: range stubs, rows
-// the numbering rule locks, excluded-language originals (the engine says), anything playing,
+// the numbering rule locks, anything playing,
 // unhealthy releases (the replacement pass's), bad hashes, and seasons searched without an
 // upgrade in the last 7 days.
 func (j *Job) upgradeEpisodes(ctx context.Context, w *work, dryScores map[string]int) {
@@ -245,8 +245,6 @@ func (j *Job) upgradeEpisodes(ctx context.Context, w *work, dryScores map[string
 		switch {
 		case err != nil:
 			j.logf("  ! upgrade %s S%02d: %s", s.folder, s.season, errString(err))
-		case res.Skipped != "":
-			j.logf("  upgrade %s S%02d: left out, %s", s.folder, s.season, res.Skipped)
 		default:
 			got := len(res.Replaced) + len(res.Planned)
 			upgraded += got
