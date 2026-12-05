@@ -34,6 +34,10 @@ func (d *DB) execHealthSchema() error {
 		return err
 	}
 	_, _ = d.db.Exec(`INSERT OR IGNORE INTO schema_version (version, description) VALUES (1005, 'add tv_episodes.score_src, source_se')`)
+	if _, err := d.db.Exec(audioTracksSchema); err != nil {
+		return err
+	}
+	_, _ = d.db.Exec(`INSERT OR IGNORE INTO schema_version (version, description) VALUES (1006, 'add audio_tracks')`)
 	return nil
 }
 
@@ -406,4 +410,83 @@ func (d *DB) WasReplaced(key, hash string) bool {
 	var n int
 	err := d.reader().QueryRow(`SELECT COUNT(*) FROM replaced_releases WHERE key = ? AND hash = ?`, key, strings.ToLower(hash)).Scan(&n)
 	return err == nil && n > 0
+}
+
+// audio_tracks keeps what Jellyfin said of a filed file's audio (the health job's undub pass),
+// keyed by release and file: a file's tracks never change, so an answer never expires. tracks
+// is the answer as the job stores it (JSON).
+const audioTracksSchema = `
+CREATE TABLE IF NOT EXISTS audio_tracks (
+    hash       TEXT    NOT NULL,
+    file_index INTEGER NOT NULL,
+    tracks     TEXT    NOT NULL,
+    read_at    INTEGER NOT NULL,
+    PRIMARY KEY (hash, file_index)
+);`
+
+// AudioKey is a filed file: its release and its index in it.
+type AudioKey struct {
+	Hash      string
+	FileIndex int
+}
+
+// AudioTracks returns every stored answer.
+func (d *DB) AudioTracks() (map[AudioKey]string, error) {
+	rows, err := d.reader().Query(`SELECT hash, file_index, tracks FROM audio_tracks`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[AudioKey]string{}
+	for rows.Next() {
+		var k AudioKey
+		var t string
+		if err := rows.Scan(&k.Hash, &k.FileIndex, &t); err != nil {
+			return nil, err
+		}
+		out[k] = t
+	}
+	return out, rows.Err()
+}
+
+// PutAudioTracks stores the answer for one file.
+func (d *DB) PutAudioTracks(hash string, fileIndex int, tracks string, at time.Time) error {
+	_, err := d.db.Exec(`INSERT INTO audio_tracks (hash, file_index, tracks, read_at) VALUES (?, ?, ?, ?)
+		ON CONFLICT(hash, file_index) DO UPDATE SET tracks = excluded.tracks, read_at = excluded.read_at`,
+		strings.ToLower(hash), fileIndex, tracks, at.Unix())
+	return err
+}
+
+// PruneAudioTracks drops the answers of releases not in keep, as PruneHealth does.
+func (d *DB) PruneAudioTracks(keep map[string]bool) (int, error) {
+	rows, err := d.reader().Query(`SELECT DISTINCT hash FROM audio_tracks`)
+	if err != nil {
+		return 0, err
+	}
+	var gone []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if !keep[h] {
+			gone = append(gone, h)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	tx, err := d.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	for _, h := range gone {
+		if _, err := tx.Exec(`DELETE FROM audio_tracks WHERE hash = ?`, h); err != nil {
+			return 0, err
+		}
+	}
+	return len(gone), tx.Commit()
 }
