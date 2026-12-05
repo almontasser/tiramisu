@@ -26,6 +26,7 @@ type Job struct {
 	result   any
 	err      error
 	finished time.Time
+	used     time.Time // last read by id (get_job, or an add reading the search it picks from)
 	done     chan struct{}
 	cancel   context.CancelFunc
 }
@@ -64,7 +65,7 @@ func (j *Jobs) Start(kind string, fn func(ctx context.Context) (any, error)) (*J
 		return nil, fmt.Errorf("%w (%d): wait for one to finish", ErrTooManyJobs, j.max)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), j.timeout)
-	job := &Job{ID: newID(), Kind: kind, status: StatusRunning, done: make(chan struct{}), cancel: cancel}
+	job := &Job{ID: newID(), Kind: kind, status: StatusRunning, done: make(chan struct{}), cancel: cancel, used: time.Now()}
 	j.jobs[job.ID] = job
 	j.mu.Unlock()
 
@@ -142,6 +143,9 @@ func (j *Jobs) Wait(ctx context.Context, id string, d time.Duration) (Snapshot, 
 	j.mu.Lock()
 	j.purgeLocked()
 	job, ok := j.jobs[id]
+	if ok {
+		job.used = time.Now()
+	}
 	j.mu.Unlock()
 	if !ok {
 		return Snapshot{}, fmt.Errorf("unknown job_id %q: it expired or tiramisu restarted, start it again", id)
@@ -173,20 +177,33 @@ func finished(snap Snapshot, want string) error {
 	return nil
 }
 
+// lastUse is when a finished job last mattered: its end, or a later read by id.
+func (job *Job) lastUse() time.Time {
+	if job.used.After(job.finished) {
+		return job.used
+	}
+	return job.finished
+}
+
+// purgeLocked drops finished jobs nobody has read for ttl. A search a caller is still
+// filing from is read by every add that picks from it, so it stays.
 func (j *Jobs) purgeLocked() {
 	now := time.Now()
 	for id, job := range j.jobs {
-		if job.status != StatusRunning && now.Sub(job.finished) > j.ttl {
+		if job.status != StatusRunning && now.Sub(job.lastUse()) > j.ttl {
 			delete(j.jobs, id)
 		}
 	}
 }
 
-// evictOldestFinishedLocked frees one slot: only running jobs may hold the cap.
+// evictOldestFinishedLocked frees one slot: only running jobs may hold the cap. It drops the
+// finished job read least recently, not the one that finished first: every add is a job of its
+// own, so filing a season's episodes one by one dropped the search they were picked from after
+// twenty adds (the Seerr bridge's "unknown job_id", 2026-12-05: X-Files, Scrubs).
 func (j *Jobs) evictOldestFinishedLocked() {
 	var oldest *Job
 	for _, job := range j.jobs {
-		if job.status != StatusRunning && (oldest == nil || job.finished.Before(oldest.finished)) {
+		if job.status != StatusRunning && (oldest == nil || job.lastUse().Before(oldest.lastUse())) {
 			oldest = job
 		}
 	}
