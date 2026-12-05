@@ -439,15 +439,25 @@ func TracksDubbed(tags []string, orig string) (dubbed, known bool) {
 	return dubbed && known, known
 }
 
-// nameDubbed judges a stub by its names, the first that says anything of its audio (named);
-// tail cuts each to what follows the title. A name that says nothing reads as the original.
+// nameDubbed judges a filed release by its names (the file's, its folders', the release's):
+// dubbed when the languages they name, all together, hold none of orig, English or Arabic. A
+// folder often says what its files hold: Star Trek Voyager's "...Third.Season.rus-eng..."
+// over files named only "... - Babylon5.ru-LostFilm.tv.avi" (2026-12-05). Names that say
+// nothing don't count, and nothing named is never dubbed.
 func nameDubbed(names []string, tail func(string) string, orig string) bool {
+	var all audioSet
 	for _, n := range names {
-		if a := releaseAudio(tail(n), orig); a.named {
-			return a.dubbed(orig)
+		a := releaseAudio(tail(n), orig)
+		if !a.named {
+			continue
+		}
+		for _, l := range a.langs {
+			if !all.has(l) {
+				all.langs = append(all.langs, l)
+			}
 		}
 	}
-	return false
+	return all.dubbed(orig)
 }
 
 // languageOrder orders two candidates by their language classes alone: a dubbed one last, then

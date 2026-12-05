@@ -570,8 +570,31 @@ func (h *HealthMovies) Films() map[string][2]string {
 // NameDubbed judges a stub by its names when Jellyfin's tracks cannot: the file's name, then
 // its release's (stubNames), the first that says anything of its audio. The caller holds Begin.
 func (h *HealthTV) NameDubbed(path, orig string) bool {
-	names, _ := h.e.stubNames(path)
-	return nameDubbed(names, showTail, orig)
+	return nameDubbed(h.e.stubPathNames(path), showTail, orig)
+}
+
+// stubPathNames is stubNames with the file's folders between its name and the release's,
+// innermost first: a season folder often names the audio of its files.
+func (e *TVGoEngine) stubPathNames(path string) []string {
+	hash, index := stubTarget(path)
+	if hash == "" || e.releaseFiles == nil {
+		return nil
+	}
+	rel := e.cachedRelease(hash)
+	for _, f := range rel.files {
+		if f.ID != index {
+			continue
+		}
+		names := []string{filepath.Base(f.Path)}
+		for d := filepath.Dir(f.Path); d != "." && d != "/" && d != ""; d = filepath.Dir(d) {
+			names = append(names, filepath.Base(d))
+		}
+		if rel.name != "" {
+			names = append(names, rel.name)
+		}
+		return names
+	}
+	return nil
 }
 
 // NameDubbed judges a film's stub by its release's name (releaseFiles), read after the title

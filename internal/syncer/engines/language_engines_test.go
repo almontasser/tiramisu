@@ -400,8 +400,8 @@ func TestHealthUpgradeSearchesExcludedLanguageOriginals(t *testing.T) {
 	}
 }
 
-// A stub's names judge it when Jellyfin's tracks cannot: the file's name first, then its
-// release's, the first that says anything of its audio.
+// A stub's names judge it when Jellyfin's tracks cannot: the languages its file's name, its
+// folders and its release's name say, all together.
 func TestHealthNameDubbed(t *testing.T) {
 	e := p12TVEngine()
 	dir := t.TempDir()
@@ -409,13 +409,16 @@ func TestHealthNameDubbed(t *testing.T) {
 		torrentHash(1): {"Show.S01.iTALiAN.1080p.WEB.h264-GRP", "Show.S01E01.1080p.WEB.h264-GRP.mkv"},
 		torrentHash(2): {"Show.S01.iTALiAN.1080p.WEB.h264-GRP", "Show.S01E01.ENG.1080p.WEB.h264-GRP.mkv"},
 		torrentHash(3): {"Show.S01.1080p.WEB.h264-GRP", "Show.S01E01.1080p.WEB.h264-GRP.mkv"},
+		// The folder names the English track the file's name leaves out (Star Trek Voyager, 2026-12-05).
+		torrentHash(4): {"Star Trek: Voyager", "StarTrek - Voyager/Star.Trek.Voyager.The.Complete.Third.Season.rus-eng.Babylon5.ru-LostFilm.TV/Star Trek Voyager [3x01] Basics - Babylon5.ru-LostFilm.tv.avi"},
+		torrentHash(5): {"Star Trek: Voyager", "StarTrek - Voyager/Star Trek Voyager - Season 2 - RUS/Star Trek Voyager [2x01] The 37s.avi"},
 	}
 	e.releaseFiles = func(h string) (string, []FileStat, bool) {
 		r, ok := rel[h]
 		return r[0], []FileStat{{ID: 1, Path: r[1]}}, ok
 	}
 	h := &HealthTV{e: e}
-	for n, want := range map[int]bool{1: true, 2: false, 3: false} {
+	for n, want := range map[int]bool{1: true, 2: false, 3: false, 4: false, 5: true} {
 		p := filepath.Join(dir, fmt.Sprint(n), "x.mkv")
 		os.MkdirAll(filepath.Dir(p), 0o755)
 		os.WriteFile(p, []byte(fmt.Sprintf(`{"url":"http://x/stream?link=%s&index=1&play"}`, torrentHash(n))), 0o644)
