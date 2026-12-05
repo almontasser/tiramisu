@@ -40,6 +40,9 @@ type undubState struct {
 	on     bool                             // Jellyfin's tracks could be asked for
 	audio  map[string]mediaserver.AudioInfo // by stub path, stored or just read
 	series map[string]string                // a show folder's original language
+	// unread: stubs Jellyfin was asked for and did not answer. Their tags are unknown, not
+	// absent, so their names must not judge them: they wait for the next run.
+	unread map[string]bool
 	// searched: the seasons ("folder:S01") and films ("film:tt1") searched this run, which
 	// the upgrade pass leaves out.
 	searched map[string]bool
@@ -53,7 +56,8 @@ type undubState struct {
 // without one, by id in batches. A stub with no audio stream is not stored and is asked again
 // next run. Done before the trees are taken: the first run asks for every stub.
 func (j *Job) readAudio(ctx context.Context, w *work) {
-	u := &undubState{audio: map[string]mediaserver.AudioInfo{}, series: map[string]string{}, searched: map[string]bool{}}
+	u := &undubState{audio: map[string]mediaserver.AudioInfo{}, series: map[string]string{}, unread: map[string]bool{},
+		searched: map[string]bool{}}
 	w.undub = u
 	if j.d.AudioTracks == nil {
 		return
@@ -88,7 +92,10 @@ func (j *Job) readAudio(ctx context.Context, w *work) {
 	if len(ask) > 0 {
 		got, err := j.d.AudioTracks(ctx, ask)
 		if err != nil {
-			j.logf("audio: Jellyfin did not answer for %d stub(s): %s; their names judge them", len(ask), errString(err))
+			j.logf("audio: Jellyfin did not answer for %d stub(s): %s; they are judged next run", len(ask), errString(err))
+			for _, p := range ask {
+				u.unread[p] = true
+			}
 		}
 		for p, info := range got {
 			u.audio[p] = info
@@ -112,6 +119,9 @@ func (j *Job) readAudio(ctx context.Context, w *work) {
 // isDubbed judges one stub: Jellyfin's known tags first, else its names. judged is false when
 // its original language is unknown.
 func (u *undubState) isDubbed(r row, judge dubJudge) (dubbed, judged bool) {
+	if u.unread[r.Path] {
+		return false, false
+	}
 	info, have := u.audio[r.Path]
 	orig := u.series[r.folder]
 	if r.kind == "movie" {
@@ -152,6 +162,18 @@ func (j *Job) undubEpisodes(ctx context.Context, w *work) {
 	for _, e := range entries {
 		byPath[e.FilePath] = e
 	}
+	// A row stored under another root (an older mount) is found by its release and file name.
+	entryOf := func(r row) (metadb.EpisodeEntry, bool) {
+		if en, ok := byPath[r.Path]; ok {
+			return en, true
+		}
+		for _, en := range w.episodes[r.Hash] {
+			if filepath.Base(en.FilePath) == filepath.Base(r.Path) {
+				return en, true
+			}
+		}
+		return metadb.EpisodeEntry{}, false
+	}
 	skipped := map[string]int{}
 	byGroup := map[[2]string]*group{}
 	dubbedSeasons := map[[2]string]bool{}
@@ -159,21 +181,22 @@ func (j *Job) undubEpisodes(ctx context.Context, w *work) {
 		if r.kind == "movie" || r.Hash == "" {
 			continue
 		}
-		en, ok := byPath[r.Path]
-		if !ok {
-			continue // not a registry row: nothing to replace it by
-		}
 		dubbed, judged := u.isDubbed(r, judge)
 		if !judged {
-			skipped["original language unknown"]++
+			skipped["not judged"]++
 			continue
 		}
 		if !dubbed {
 			continue
 		}
+		u.episodes++
+		en, ok := entryOf(r)
+		if !ok {
+			skipped["no registry row"]++
+			continue
+		}
 		season := seasonOfKey(en.EpisodeKey)
 		k := [2]string{r.folder, fmt.Sprint(season)}
-		u.episodes++
 		dubbedSeasons[k] = true
 		switch {
 		case w.m.findings[r.Hash].Verdict.unhealthy():
@@ -284,7 +307,7 @@ func (j *Job) undubFilms(ctx context.Context, w *work) {
 		}
 		dubbed, judged := u.isDubbed(r, judge)
 		if !judged {
-			skipped["original language unknown"]++
+			skipped["not judged"]++
 			continue
 		}
 		if !dubbed {

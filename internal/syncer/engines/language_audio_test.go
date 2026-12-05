@@ -64,6 +64,8 @@ func TestReleaseAudio(t *testing.T) {
 		// A word glued to SUB names no audio; a language before "subbed" is subtitles.
 		{"Movie.2024.1080p.UKRSUB.x264", "en", film("Movie", 2024), []string{"en"}, false, false, false},
 		{"Movie.2024.1080p.Italian.Subbed.x264", "en", film("Movie", 2024), []string{"en"}, false, false, false},
+		// Letters whose capitals take other bytes before a code ("ı" is 2 bytes, "I" 1).
+		{"Show.S01E01.ııııı.EN.1080p", "en", showTail, []string{"en"}, false, false, false},
 		// TRaSH: JA+EN is the original and English.
 		{"Show S01 1080p JA+EN", "ja", showTail, []string{"ja", "en"}, false, true, false},
 	} {

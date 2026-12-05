@@ -302,3 +302,22 @@ func TestReplacementAllowsDubsOverDeadRowsOnly(t *testing.T) {
 		t.Errorf("DubAllowed %v", da)
 	}
 }
+
+// Jellyfin not answering leaves the stubs it was asked for unjudged: their names must not stand
+// in for tags that may exist.
+func TestUndubWaitsForJellyfin(t *testing.T) {
+	f := newUndubFixture(t)
+	f.cfg.UpgradeSeasonsPerRun = 5
+	path := f.add(t, "Show", "en", 1, 1, 1000)
+	f.tv.names[path] = true
+	f.j.SetAudio(func(context.Context, []string) (map[string]mediaserver.AudioInfo, error) {
+		return nil, fmt.Errorf("jellyfin: status 503")
+	}, func(context.Context) (map[string]string, error) { return f.series, nil })
+	f.j.Run(context.Background())
+	if got := f.requests(true); len(got) != 0 {
+		t.Errorf("searched %v", got)
+	}
+	if !strings.Contains(f.out.String(), "they are judged next run") || !strings.Contains(f.out.String(), "not judged:1") {
+		t.Errorf("log:\n%s", f.out.String())
+	}
+}

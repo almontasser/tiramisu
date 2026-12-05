@@ -245,14 +245,14 @@ var Groups = []Group{
 		{
 			Method: "POST", Path: "/api/library/search", Summary: "Search the releases of a film or a show",
 			Desc: "Starts a job that searches Prowlarr and Torrentio with the deployment's Release Selection profile, the same gates and score as the sync. " +
-				"The job's search holds the candidates, best score first; complete=false means an indexer failed or timed out. MCP: search_releases.",
+				"The job's search holds the candidates, best score first and dubbed ones last; complete=false means an indexer failed or timed out. MCP: search_releases.",
 			ParamsIn: "body",
 			Params: []Param{
 				{"type", "string", true, "movie or tv"},
 				{"imdb", "string", true, "IMDb id from resolve-title"},
 				{"title", "string", false, "movie: required, from resolve-title; it names the file"},
 				{"year", "int", false, "movie: required, from resolve-title"},
-				{"tmdb_id", "int", false, "tv: required"},
+				{"tmdb_id", "int", false, "tv: required; movie: gives its original language when it has no IMDb id"},
 				{"seasons", "int[]", false, "tv: seasons to search; default the last two"},
 				{"overrides", "object", false, "Partial {movies, tv, language} profile for this search only"},
 			},
@@ -268,7 +268,7 @@ var Groups = []Group{
 			ParamsIn: "query",
 			Params:   []Param{{"wait", "int", false, "Seconds to wait for the job to end, max 25"}},
 			Example:  "curl -H 'Authorization: Bearer tmr_…' '{{ORIGIN}}/api/library/jobs/3d1adec27a9bed24?wait=20'",
-			Response: "{\n  \"job_id\": \"3d1adec27a9bed24\",\n  \"kind\": \"search\",\n  \"status\": \"done\",\n  \"search\": {\n    \"type\": \"movie\",\n    \"complete\": true,\n    \"had_raw\": true,\n    \"candidates\": [\n      {\"hash\": \"5c6d…\", \"name\": \"Dune.1984.2160p.UHD.BluRay.REMUX.DV.HDR\", \"size_gb\": 78.3, \"seeders\": 41, \"is_4k\": true, \"score\": 1660}\n    ]\n  }\n}",
+			Response: "{\n  \"job_id\": \"3d1adec27a9bed24\",\n  \"kind\": \"search\",\n  \"status\": \"done\",\n  \"search\": {\n    \"type\": \"movie\",\n    \"complete\": true,\n    \"had_raw\": true,\n    \"orig_language\": \"en\",\n    \"candidates\": [\n      {\"hash\": \"5c6d…\", \"name\": \"Dune.1984.2160p.UHD.BluRay.REMUX.DV.HDR\", \"size_gb\": 78.3, \"seeders\": 41, \"is_4k\": true, \"score\": 1660, \"audio\": [\"en\"], \"dubbed\": false}\n    ]\n  }\n}",
 			OK:       200,
 			Errors:   []Status{{404, "unknown job: it expired or tiramisu restarted"}},
 		},

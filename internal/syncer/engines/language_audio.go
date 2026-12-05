@@ -229,11 +229,10 @@ func releaseAudio(text, orig string) audioSet {
 	for _, loc := range reAudioEngDub.FindAllStringIndex(line, -1) {
 		found = append(found, audioMatch{loc[0], loc[1], []string{"en"}})
 	}
-	upper := strings.ToUpper(line)
 	for _, loc := range reAudioCaseCodes.FindAllStringIndex(line, -1) {
 		// Radarr: (?<!SUB[\W|_|^]) and (?![\W|_|^]SUB); ES after "DTS" and a separator is the
 		// DTS-ES sound format. RE2 has no lookaround, so these are checked here.
-		before, after := upper[:loc[0]], upper[loc[1]:]
+		before, after := strings.ToUpper(line[:loc[0]]), strings.ToUpper(line[loc[1]:])
 		if len(before) >= 4 && !isAlnum(before[len(before)-1]) && strings.HasSuffix(before[:len(before)-1], "SUB") {
 			continue
 		}

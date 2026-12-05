@@ -435,3 +435,26 @@ func TestHealthNameDubbed(t *testing.T) {
 		t.Error("the film's release name does not judge it")
 	}
 }
+
+// The discovery gate is unchanged: an Arabic original (SA) is still left out of both
+// discovery lists.
+func TestDiscoveryStillDropsExcludedOriginals(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"page":1,"total_pages":1,"results":[{"id":1,"title":"A","original_language":"ar"},{"id":2,"title":"B","original_language":"en"}]}`)
+	}))
+	defer srv.Close()
+	old := tmdb.SetBaseURLForTest(srv.URL)
+	defer tmdb.SetBaseURLForTest(old)
+	m := p12MovieEngine()
+	m.tmdb = tmdb.NewClient("k")
+	m.exclLanguages = ExcludedLanguageSet([]string{"SA"})
+	movies, err := m.discoverMovies(context.Background())
+	if err != nil || len(movies) != 1 || movies[0].ID != 2 {
+		t.Errorf("movies %+v %v", movies, err)
+	}
+	tv := p12TVEngine()
+	tv.exclLanguages = ExcludedLanguageSet([]string{"SA"})
+	if tv.passesShowFilters(tmdb.TVShow{ID: 1, Name: "A", Language: "ar"}) {
+		t.Error("an Arabic-original show passed discovery")
+	}
+}
