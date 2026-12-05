@@ -7,8 +7,13 @@ import (
 	"tiramisu/internal/usenet"
 )
 
-// usenetRateWindow is the span the Usenet rates are measured over.
-const usenetRateWindow = 5 * time.Second
+// usenetRateWindow is the span the Usenet rates are measured over; a sample up to
+// usenetRateSlack short of it still counts, so a tick that lands a little early does not
+// stretch the window by a whole tick.
+const (
+	usenetRateWindow = 5 * time.Second
+	usenetRateSlack  = 500 * time.Millisecond
+)
 
 // UsenetStatus is the /api/usenet answer: the NNTP servers, the traffic and the releases read
 // now. Rates and sizes are bytes per second and bytes; it never carries a login.
@@ -122,7 +127,7 @@ func (c *Collector) applyUsenet(snap usenet.Snapshot, counts func() (filed, park
 	defer u.mu.Unlock()
 	var base *usenetSample
 	for i := range u.samples {
-		if !u.samples[i].t.After(cur.t.Add(-usenetRateWindow)) {
+		if !u.samples[i].t.After(cur.t.Add(-usenetRateWindow + usenetRateSlack)) {
 			base = &u.samples[i]
 		}
 	}
@@ -152,7 +157,7 @@ func (c *Collector) applyUsenet(snap usenet.Snapshot, counts func() (filed, park
 	// Keep the samples the next window needs: the newest one at least a window old, and after.
 	keep := 0
 	for i := range u.samples {
-		if !u.samples[i].t.After(cur.t.Add(-usenetRateWindow)) {
+		if !u.samples[i].t.After(cur.t.Add(-usenetRateWindow + usenetRateSlack)) {
 			keep = i
 		}
 	}

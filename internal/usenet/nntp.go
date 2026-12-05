@@ -126,6 +126,11 @@ func (s *Server) connect(ctx context.Context) (*conn, error) {
 			code, msg, err = c.cmd("AUTHINFO PASS %s", s.pass)
 		}
 		if err != nil || code != 281 {
+			// The answer goes to logs and the dashboard: never with the login in it.
+			msg = strings.ReplaceAll(msg, s.user, "[user]")
+			if s.pass != "" {
+				msg = strings.ReplaceAll(msg, s.pass, "[pass]")
+			}
 			return fail(fmt.Errorf("%w: %d %s %v", errLogin, code, msg, err))
 		}
 	}

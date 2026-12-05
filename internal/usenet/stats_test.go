@@ -340,3 +340,29 @@ func TestStatsConcurrent(t *testing.T) {
 		t.Errorf("total %d, in use %d", snap.Total, snap.Servers[0].InUse)
 	}
 }
+
+// A refused login's answer reaches logs and the dashboard without the login in it.
+func TestLoginRefusalHidesTheLogin(t *testing.T) {
+	s := NewServer("news.example.com:563", "alice-user", "s3cret-pass", 1)
+	s.dial = func(ctx context.Context) (net.Conn, error) {
+		client, srv := net.Pipe()
+		go func() {
+			defer srv.Close()
+			fmt.Fprint(srv, "200 ready\r\n")
+			r := bufio.NewReader(srv)
+			r.ReadString('\n')
+			fmt.Fprint(srv, "381 password please\r\n")
+			r.ReadString('\n')
+			fmt.Fprint(srv, "481 alice-user: s3cret-pass is wrong\r\n")
+			r.ReadString('\n')
+		}()
+		return client, nil
+	}
+	_, err := (Servers{s}).Part(context.Background(), "a@x")
+	if err == nil || Reason(err) != "login refused" {
+		t.Fatalf("%v; want a refused login", err)
+	}
+	if strings.Contains(err.Error(), "alice-user") || strings.Contains(err.Error(), "s3cret-pass") {
+		t.Errorf("the error carries the login: %v", err)
+	}
+}

@@ -58,3 +58,19 @@ func TestUsenetDisabledWithoutServers(t *testing.T) {
 		t.Fatalf("no servers: %+v", s)
 	}
 }
+
+// A tick a little early still measures over the sample 5 s back, not the one before it.
+func TestUsenetRateToleratesTickJitter(t *testing.T) {
+	c := New(nil, "", "", "", "", "", 0, 0, "")
+	t0 := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	for i, total := range []int64{0, 10_000_000, 20_000_000, 30_000_000} {
+		dt := time.Duration(i) * 2500 * time.Millisecond
+		if i == 3 {
+			dt -= 3 * time.Millisecond // 7.497 s: the 2.5 s sample is 4.997 s back
+		}
+		c.applyUsenet(usenet.Snapshot{Time: t0.Add(dt), Total: total}, nil)
+	}
+	if got := c.Usenet().RateBps; got < 3_990_000 || got > 4_010_000 {
+		t.Errorf("rate %d; want ~4 MB/s over the last ~5 s", got)
+	}
+}
