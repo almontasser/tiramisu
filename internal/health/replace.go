@@ -75,6 +75,7 @@ type work struct {
 	// default seasons (refile-dead.py's "episode group order").
 	groups map[string]bool
 	stats  refile
+	undub  *undubState
 }
 
 func (w *work) triedRecently(key string) bool {
@@ -135,6 +136,7 @@ func (j *Job) act(ctx context.Context, cfg Config, m *measured) error {
 		// Without it a show in an episode group's order could be searched by TMDB's seasons.
 		j.logf("WARNING: the episode order of the shows is unknown (%s): no episode replaced, dropped or upgraded this run", errString(gerr))
 	}
+	j.readAudio(ctx, w)
 	if j.d.TV != nil && gerr == nil {
 		end, err := j.d.TV.Begin(ctx)
 		if err != nil {
@@ -143,7 +145,8 @@ func (j *Job) act(ctx context.Context, cfg Config, m *measured) error {
 		scores := j.backfill(ctx, w)
 		j.replaceEpisodes(ctx, w)
 		j.fillHoles(ctx, w)
-		// Upgrades after replacements, from what the day's upgrade budget has left.
+		// Dubs and upgrades after replacements, from what the day's upgrade budget has left.
+		j.undubEpisodes(ctx, w)
 		j.upgradeEpisodes(ctx, w, scores)
 		end()
 	}
@@ -153,6 +156,7 @@ func (j *Job) act(ctx context.Context, cfg Config, m *measured) error {
 			return fmt.Errorf("take the movies tree: %w", err)
 		}
 		j.replaceFilms(ctx, w)
+		j.undubFilms(ctx, w)
 		j.upgradeFilms(ctx, w)
 		end()
 	}
@@ -165,6 +169,10 @@ func (j *Job) act(ctx context.Context, cfg Config, m *measured) error {
 		w.stats.epReplaced, w.stats.epUsenet, w.stats.epTried, w.stats.filmReplaced, w.stats.filmTried, dry)
 	j.summary("upgrade: episodes %d in %d season(s) searched; films %d of %d tried%s",
 		w.stats.upEpisodes, w.stats.upSeasons, w.stats.upFilms, w.stats.upFilmsTried, dry)
+	if u := w.undub; u.on {
+		j.summary("language: dubbed %d episodes in %d seasons, %d films; replaced %d; no non-dubbed release %d%s",
+			u.episodes, u.inSeasons, u.films, u.replaced, u.none, dry)
+	}
 	if w.stats.dropped+w.stats.filmsDropped > 0 {
 		j.logf("dropped with no replacement: %d episodes, %d films%s", w.stats.dropped, w.stats.filmsDropped, dry)
 	}
@@ -329,10 +337,13 @@ func (j *Job) replaceSeason(ctx context.Context, w *work, g group) {
 	for h := range w.unusable {
 		req.Exclude = append(req.Exclude, h)
 	}
+	req.DubAllowed = map[string]bool{}
 	for _, it := range g.items {
 		req.Entries = append(req.Entries, it.entry)
 		req.Exclude = append(req.Exclude, w.replaced["ep:"+it.entry.EpisodeKey]...)
 		verdicts[it.entry.EpisodeKey] = it.verdict
+		// A thin or slow release still plays: only a dead one gives way to a dub.
+		req.DubAllowed[it.entry.EpisodeKey] = it.verdict == Dead
 	}
 	w.stats.epTried += len(g.items)
 	res, err := j.d.TV.Season(ctx, req)
@@ -478,7 +489,7 @@ func (j *Job) replaceFilms(ctx context.Context, w *work) {
 		w.stats.filmTried++
 		key := "film:" + it.r.IMDB
 		name := filepath.Base(it.r.Path)
-		res, err := j.d.Movies.Film(ctx, engines.FilmRequest{IMDB: it.r.IMDB, Replace: true, DryRun: w.cfg.DryRun,
+		res, err := j.d.Movies.Film(ctx, engines.FilmRequest{IMDB: it.r.IMDB, Replace: true, DryRun: w.cfg.DryRun, DubAllowed: it.verdict == Dead,
 			Exclude: append(append([]string{}, exclude...), w.replaced[key]...)})
 		switch {
 		case err != nil:

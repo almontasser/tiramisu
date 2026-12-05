@@ -53,6 +53,8 @@ func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager], tv *engi
 	})
 	if jellyfinReporter != nil {
 		j.SetVideoSizes(jellyfinReporter.VideoSizes)
+		// Audio tracks and the series' original languages, for the undub pass.
+		j.SetAudio(jellyfinReporter.AudioTracks, jellyfinReporter.SeriesLanguages)
 		// Shows in an episode group's order: never replaced, dropped or upgraded by TMDB's
 		// seasons, by the job or a Library replace.
 		engines.SetEpisodeGroups(jellyfinReporter.EpisodeGroupFolders)

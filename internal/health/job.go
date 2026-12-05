@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"tiramisu/internal/catalog/mediaserver"
 	"tiramisu/internal/library"
 	"tiramisu/internal/metadb"
 	"tiramisu/internal/syncer/engines"
@@ -67,6 +68,11 @@ type Deps struct {
 	// VideoSizes reads Jellyfin's video width and height of stubs, for the backfill of rows whose
 	// names state no resolution (mediaserver.Reporter.VideoSizes); nil when there is none.
 	VideoSizes func(ctx context.Context, paths []string) (map[string][2]int, error)
+	// AudioTracks reads Jellyfin's audio tracks of stubs and SeriesLanguages its series'
+	// original languages by folder, for the undub pass (mediaserver.Reporter); nil leaves the
+	// pass out.
+	AudioTracks     func(ctx context.Context, paths []string) (map[string]mediaserver.AudioInfo, error)
+	SeriesLanguages func(ctx context.Context) (map[string]string, error)
 }
 
 // Job is the scheduler job "health".

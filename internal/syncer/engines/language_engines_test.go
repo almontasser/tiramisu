@@ -386,3 +386,52 @@ func TestSearchCandidatesCarryAudio(t *testing.T) {
 		t.Errorf("an unknown original language was reported: %s", data)
 	}
 }
+
+// The health upgrade pass searches excluded-language originals now: their original-language
+// releases are no longer refused by name.
+func TestHealthUpgradeSearchesExcludedLanguageOriginals(t *testing.T) {
+	h, store, key, old, _ := healthTVFixture(t, []map[string]any{usenetItem("good", "Show.S01E01.1080p.WEB.h264-GOOD", 2)})
+	// The fake show's TMDB answer names no original language: exclude that too.
+	h.e.exclLanguages = map[string]bool{"en": true, "": true}
+	res, err := h.Season(context.Background(), SeasonRequest{Season: 1, Scores: map[string]int{key: 0},
+		Entries: []metadb.EpisodeEntry{{EpisodeKey: key, FilePath: old, Hash: usenetID("inc"), ShowIMDB: "tt1"}}})
+	if err != nil || res.Replaced[key] != usenetID("good") {
+		t.Fatalf("not searched: %+v %v (tries %v)", res, err, store.tries)
+	}
+}
+
+// A stub's names judge it when Jellyfin's tracks cannot: the file's name first, then its
+// release's, the first that says anything of its audio.
+func TestHealthNameDubbed(t *testing.T) {
+	e := p12TVEngine()
+	dir := t.TempDir()
+	rel := map[string][2]string{
+		torrentHash(1): {"Show.S01.iTALiAN.1080p.WEB.h264-GRP", "Show.S01E01.1080p.WEB.h264-GRP.mkv"},
+		torrentHash(2): {"Show.S01.iTALiAN.1080p.WEB.h264-GRP", "Show.S01E01.ENG.1080p.WEB.h264-GRP.mkv"},
+		torrentHash(3): {"Show.S01.1080p.WEB.h264-GRP", "Show.S01E01.1080p.WEB.h264-GRP.mkv"},
+	}
+	e.releaseFiles = func(h string) (string, []FileStat, bool) {
+		r, ok := rel[h]
+		return r[0], []FileStat{{ID: 1, Path: r[1]}}, ok
+	}
+	h := &HealthTV{e: e}
+	for n, want := range map[int]bool{1: true, 2: false, 3: false} {
+		p := filepath.Join(dir, fmt.Sprint(n), "x.mkv")
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte(fmt.Sprintf(`{"url":"http://x/stream?link=%s&index=1&play"}`, torrentHash(n))), 0o644)
+		if got := h.NameDubbed(p, "en"); got != want {
+			t.Errorf("%v: dubbed %v", rel[torrentHash(n)], got)
+		}
+	}
+
+	m := p12MovieEngine()
+	m.releaseFiles = func(string) (string, []FileStat, bool) { return "Film.2020.1080p.POLISH.WEB-DL.x264-GRP", nil, true }
+	stub := filepath.Join(dir, "Film_2020_1080p_abcdef12.mkv")
+	os.WriteFile(stub, []byte(`{"url":"http://stub/stream?link=abcdef1200000000000000000000000000000000&index=1&play","imdb":"tt1"}`), 0o644)
+	m.moviesDir = dir
+	hm := &HealthMovies{e: m}
+	hm.index, hm.disk = m.buildExistingMovieIndex()
+	if !hm.NameDubbed(stub, "en") || hm.NameDubbed(stub, "pl") {
+		t.Error("the film's release name does not judge it")
+	}
+}

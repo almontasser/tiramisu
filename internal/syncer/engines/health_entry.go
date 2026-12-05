@@ -566,3 +566,31 @@ func (h *HealthMovies) Films() map[string][2]string {
 	}
 	return out
 }
+
+// NameDubbed judges a stub by its names when Jellyfin's tracks cannot: the file's name, then
+// its release's (stubNames), the first that says anything of its audio. The caller holds Begin.
+func (h *HealthTV) NameDubbed(path, orig string) bool {
+	names, _ := h.e.stubNames(path)
+	return nameDubbed(names, showTail, orig)
+}
+
+// NameDubbed judges a film's stub by its release's name (releaseFiles), read after the title
+// and year; the caller holds Begin.
+func (h *HealthMovies) NameDubbed(path, orig string) bool {
+	e := h.e
+	if e.releaseFiles == nil {
+		return false
+	}
+	for _, f := range h.index {
+		if f.path != path || f.hash == "" {
+			continue
+		}
+		name, _, ok := e.releaseFiles(f.hash)
+		if !ok {
+			return false
+		}
+		title, year := titleFromStubName(filepath.Base(path))
+		return nameDubbed([]string{name}, func(n string) string { return library.FilmTail(n, []string{title}, year) }, orig)
+	}
+	return false
+}

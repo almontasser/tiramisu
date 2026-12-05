@@ -191,6 +191,8 @@ func (j *Job) upgradeEpisodes(ctx context.Context, w *work, dryScores map[string
 			skipped["playing"]++
 		case j.d.TV.RowLocked(r.EpisodeKey) != "":
 			skipped["numbering locked"]++
+		case w.undub != nil && w.undub.searched[fmt.Sprintf("%s:S%02d", k.folder, k.season)]:
+			skipped["searched for dubs this run"]++
 		default:
 			s := seasons[k]
 			if s == nil {
@@ -226,7 +228,12 @@ func (j *Job) upgradeEpisodes(ctx context.Context, w *work, dryScores map[string
 	for h := range w.unusable {
 		exclude = append(exclude, h)
 	}
-	searched, upgraded := 0, 0
+	// The undub pass's seasons count against the same cap, ahead of these.
+	undubbed := 0
+	if w.undub != nil {
+		undubbed = w.undub.seasons
+	}
+	searched, upgraded := undubbed, 0
 	for _, s := range order {
 		if ctx.Err() != nil || searched >= w.cfg.UpgradeSeasonsPerRun || upgraded >= left ||
 			(!w.cfg.DryRun && j.Budget().left(metadb.BudgetUpgradeEpisodes) <= 0) {
@@ -266,7 +273,7 @@ func (j *Job) upgradeEpisodes(ctx context.Context, w *work, dryScores map[string
 			_ = j.d.DB.StampTry(key, w.now, false)
 		}
 	}
-	w.stats.upSeasons, w.stats.upEpisodes = searched, upgraded
+	w.stats.upSeasons, w.stats.upEpisodes = searched-undubbed, upgraded
 }
 
 func upgradeKey(folder string, season int) string {
@@ -303,6 +310,8 @@ func (j *Job) upgradeFilms(ctx context.Context, w *work) {
 			skipped["playing"]++
 		case w.triedRecently("upgrade:film:" + imdb):
 			skipped["tried this week"]++
+		case w.undub != nil && w.undub.searched["film:"+imdb]:
+			skipped["searched for a dub this run"]++
 		default:
 			films = append(films, film{imdb, ph[0], h, score})
 		}
