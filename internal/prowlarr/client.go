@@ -185,8 +185,8 @@ type requestOutcome struct {
 	cut      bool // the Usenet budget stopped its paging
 }
 
-// search plans the query per indexer and runs every request in parallel, each with its own
-// deadline. partial means a logical query failed while another answered; strict, see Status.
+// search plans the query per indexer and runs it, the indexers in parallel and each one's
+// requests in turn, every request with its own deadline. partial means a logical query failed while another answered; strict, see Status.
 // An error means no search ran: the indexers are unknown, none carries the tags, none can
 // search this, or every query failed.
 func (c *Client) search(ctx context.Context, q Query) (results []ProwlarrResult, partial, strict bool, err error) {
@@ -211,15 +211,35 @@ func (c *Client) search(ctx context.Context, q Query) (results []ProwlarrResult,
 		return nil, false, false, errAllBackedOff(leftOut, till)
 	}
 
-	// All in parallel: a shared cap would fill with a stalled indexer's requests and
-	// starve the others.
+	// The indexers in parallel, each one's requests one after another: Sonarr searches a
+	// series season after season (SeriesSearchService), each season going to every indexer at
+	// once (ReleaseSearchService). Prowlarr runs one indexer's requests in turn under its rate
+	// limit, so 25 seasons sent at once queued there past the request deadline and left the
+	// search partial (Doctor Who, 2026-12-05). After a request the indexer did not answer, its
+	// other requests are not sent, as Sonarr leaves a failing indexer out, rather than each
+	// waiting out its own deadline; they count as failed, as their timeouts would have. A
+	// shared cap would still let a stalled indexer starve the others.
 	outs := make([]requestOutcome, len(reqs))
+	byIndexer := map[int][]int{}
+	for i, r := range reqs {
+		byIndexer[r.indexer] = append(byIndexer[r.indexer], i)
+	}
 	var wg sync.WaitGroup
-	for i := range reqs {
+	for _, idx := range byIndexer {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			outs[i] = c.runRequest(ctx, reqs[i])
+			failed := false
+			for _, i := range idx {
+				if failed {
+					// Counted as failed, as its own timeout would have been: not as a request
+					// that never ran, or a search could end complete without asking for it.
+					outs[i] = requestOutcome{}
+					continue
+				}
+				outs[i] = c.runRequest(ctx, reqs[i])
+				failed = !outs[i].answered && !outs[i].skipped
+			}
 		}()
 	}
 	wg.Wait()

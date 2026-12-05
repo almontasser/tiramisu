@@ -671,3 +671,76 @@ func TestStreamCarriesTheReleaseIDs(t *testing.T) {
 		t.Errorf("ids %d %d %d", s.ImdbID, s.TmdbID, s.TvdbID)
 	}
 }
+
+// One request at a time per indexer, the indexers in parallel (Sonarr's season-by-season
+// series search): Prowlarr queues one indexer's requests, and 25 seasons sent at once waited
+// there past the deadline (Doctor Who, 2026-12-05). An indexer that fails a request is not
+// asked again in that search: its other requests count as failed, without a wait each.
+func TestRequestsRunInTurnPerIndexer(t *testing.T) {
+	f := newFake(t)
+	var mu sync.Mutex
+	inFlight, most := map[int]int{}, map[int]int{}
+	overlap := false
+	f.delay = func(ix int) time.Duration {
+		mu.Lock()
+		inFlight[ix]++
+		most[ix] = max(most[ix], inFlight[ix])
+		if len(inFlight) > 0 {
+			busy := 0
+			for _, n := range inFlight {
+				if n > 0 {
+					busy++
+				}
+			}
+			overlap = overlap || busy > 1
+		}
+		mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+		mu.Lock()
+		inFlight[ix]--
+		mu.Unlock()
+		return 0
+	}
+	seasons := []int{1, 2, 3, 4, 5, 6}
+	c := f.client(true)
+	_, st, err := c.FetchQuery(context.Background(), Query{Type: "series", TVDB: 81189, Title: "Breaking Bad", Seasons: seasons}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !st.Complete || !st.Strict {
+		t.Fatalf("status %+v", st)
+	}
+	for ix, n := range most {
+		if n > 1 {
+			t.Errorf("indexer %d had %d requests in flight at once", ix, n)
+		}
+	}
+	if len(most) < 2 || !overlap {
+		t.Errorf("indexers %v did not run in parallel", most)
+	}
+
+	// Indexer 1 fails its first request: it gets no other, and the search is partial.
+	f2 := newFake(t)
+	f2.answer = func(ix int, q map[string][]string) (int, []ProwlarrResult) {
+		if ix == 1 {
+			return 500, nil
+		}
+		return 200, nil
+	}
+	_, st, err = f2.client(true).FetchQuery(context.Background(), Query{Type: "series", TVDB: 81189, Title: "Breaking Bad", Seasons: seasons}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := map[string]bool{} // the client retries a request on its own: count the queries
+	for _, line := range f2.sent() {
+		if strings.HasPrefix(line, "1 ") {
+			asked[line] = true
+		}
+	}
+	if len(asked) != 1 {
+		t.Errorf("indexer 1 was asked %v after failing; want its first query only", asked)
+	}
+	if st.Strict {
+		t.Errorf("status %+v: a search with an indexer that failed is strict", st)
+	}
+}
