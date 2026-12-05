@@ -246,7 +246,7 @@ func (e *TVGoEngine) feedFileShow(ctx context.Context, show tmdb.TVShow, streams
 	if name == "" {
 		name = show.OriginalName
 	}
-	e.showMinutes, e.showOrig = details.RuntimeMinutes(), details.OriginalLanguage
+	e.showMinutes, e.showOrig, e.showSeasons = details.RuntimeMinutes(), details.OriginalLanguage, tmdbSeasons(details)
 	usenet := e.usenet != nil && e.usenet(e.isAnimeShow(show))
 	var kept []prowlarr.Stream
 	for _, s := range streams {

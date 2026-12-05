@@ -141,6 +141,12 @@ type TVGoEngine struct {
 	// this (the daily show's last search); zero files none (no backfill). Per show.
 	usenetDatedAfter time.Time
 
+	// showSeasons are the season numbers TMDB lists for the show being searched (nil: unknown).
+	// A file numbered in another season is never filed: a pack of Bleach's Thousand-Year Blood
+	// War named S02 held files numbered S17E14-E26 (TVDB's season), and became a Season.17
+	// that TMDB, Jellyfin and Seerr don't have (2026-12-05).
+	showSeasons map[int]bool
+
 	// showNumbers is TMDB's numbering of the seasons of the show being searched, read where in
 	// doubt (nil: TMDB could not say); datedSeen, a release of it was numbered by air date.
 	showNumbers map[int]*seasonNumbers
@@ -1294,6 +1300,7 @@ type usenetGate struct {
 
 func (e *TVGoEngine) getStreams(ctx context.Context, imdbID string, tvdbID, tmdbID int, showName string, details *tmdb.TVDetail, gate usenetGate, seasons ...int) ([]TVStream, map[int]seasonSearch) {
 	e.showOrig = details.OriginalLanguage
+	e.showSeasons = tmdbSeasons(details)
 	numSeasons := details.NumberOfSeasons
 	if numSeasons == 0 {
 		numSeasons = 5
@@ -1945,10 +1952,15 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB, ta
 	created := 0
 	skipped := 0
 	showDir := library.ShowDir(targetDir, showName, firstAirDate)
+	notTMDB := map[int]int{} // files left out, by a season TMDB doesn't list
 
 	for _, vf := range videoFiles {
 		season, episode, last := library.ParseEpisodeRange(filepath.Base(vf.Path))
 		if season == 0 && episode == 0 {
+			continue
+		}
+		if !e.tmdbSeason(season) {
+			notTMDB[season]++
 			continue
 		}
 		// The numbering guard: no file into a season left for a hand re-file, and in a
@@ -2012,6 +2024,9 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB, ta
 			e.logger.Printf("Created: %s", epFilename)
 		}
 	}
+	if len(notTMDB) > 0 {
+		e.logger.Printf("    %s: %v file(s) by season left out, in seasons TMDB doesn't list", stream.Title, notTMDB)
+	}
 
 	if skipped > 0 && created == 0 {
 		e.logger.Printf("  fullpack skipped: %d/%d eps already at sufficient quality (score %d)", skipped, len(videoFiles), stream.QualityScore)
@@ -2028,7 +2043,7 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 	title := stream.Title
 	// The episode classifyStream read (SxxEyy) or the air date mapped to TMDB's.
 	episode, season := stream.EpisodeNum, stream.Season
-	if episode <= 0 || season <= 0 || e.lockedSeasons[season] {
+	if episode <= 0 || season <= 0 || e.lockedSeasons[season] || !e.tmdbSeason(season) {
 		return 0, false
 	}
 	if lim, ok := e.absoluteOnly[season]; ok && episode <= lim {

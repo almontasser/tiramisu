@@ -138,6 +138,25 @@ func numberingSuspect(details *tmdb.TVDetail, season int) bool {
 }
 
 // seasonCount is TMDB's episode count of a season, 0 when it lists none.
+// tmdbSeasons is the set of season numbers TMDB lists for a show, specials included; nil when
+// TMDB lists none, so nothing is refused for want of a list.
+func tmdbSeasons(details *tmdb.TVDetail) map[int]bool {
+	if details == nil || len(details.Seasons) == 0 {
+		return nil
+	}
+	set := make(map[int]bool, len(details.Seasons))
+	for _, s := range details.Seasons {
+		set[s.SeasonNumber] = true
+	}
+	return set
+}
+
+// tmdbSeason reports a season TMDB lists for the show being searched, or any season when the
+// list is unknown.
+func (e *TVGoEngine) tmdbSeason(season int) bool {
+	return e.showSeasons == nil || e.showSeasons[season]
+}
+
 func seasonCount(details *tmdb.TVDetail, season int) int {
 	if details == nil {
 		return 0
