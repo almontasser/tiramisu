@@ -174,6 +174,23 @@
 .lib-preview .e { font-family: var(--mono); font-size: 11px; color: var(--accent-ink); overflow-wrap: anywhere; }
 .lib-preview .r { font-size: 12px; overflow-wrap: anywhere; }
 
+/* Usenet: what the NNTP servers carry, the releases read and the reads that failed. */
+#p-usenet { order: 3; }
+.un-sum { padding: 14px 24px; font-family: var(--mono); font-size: 12px; color: var(--ink2); overflow-wrap: anywhere; }
+.un-row { display: grid; grid-template-columns: minmax(0, 1fr) 96px 48px 72px; gap: 16px; align-items: baseline; padding: 10px 24px; border-top: 1px solid var(--hair); font-size: 12px; }
+.un-row .t { font-size: 13px; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.un-row .n { font-family: var(--mono); text-align: right; white-space: nowrap; }
+.un-row.h { padding-top: 8px; padding-bottom: 8px; }
+.un-row.h .label:not(:first-child) { text-align: right; }
+.un-fail-head { display: flex; align-items: center; gap: 10px; width: 100%; min-height: 43px; padding: 8px 24px; border: 0; border-top: 1px solid var(--hair); background: none; cursor: pointer; text-align: left; }
+.un-fail-head .spacer { flex: 1; }
+.un-fail-head[aria-expanded="true"] .pm-chev svg { transform: rotate(180deg); }
+.un-fail-head:hover .pm-chev { color: var(--ink2); }
+.un-fail { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 12px; align-items: baseline; padding: 8px 24px; border-top: 1px solid var(--hair); font-size: 12px; }
+.un-fail .tm { font-family: var(--mono); font-size: 11px; color: var(--ink3); white-space: nowrap; }
+.un-fail .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.un-fail .why { color: var(--accent-ink); white-space: nowrap; }
+
 .terminal { height: 260px; }
 .foot { display: flex; justify-content: space-between; font-size: 11px; color: var(--ink3); padding-top: 4px; }
 
@@ -201,6 +218,8 @@
   .stream .spd { display: none; }
   .stream .mob-spd { display: block !important; }
   .terminal { height: 220px; }
+  .un-sum, .un-row, .un-fail-head, .un-fail { padding-left: 16px; padding-right: 16px; }
+  .un-row { grid-template-columns: minmax(0, 1fr) 80px 32px 56px; gap: 10px; }
   #p-logs .card-head { flex-wrap: wrap; row-gap: 10px; }
   #p-logs .card-head .spacer { flex-basis: 100%; height: 0; }
   #log-seg { flex: 1 1 100%; display: flex; }
@@ -329,6 +348,17 @@
         <div class="card full" id="p-streams">
           <div class="card-head"><span class="label ink">Active streams</span><span class="num" id="streamCount"></span><span class="spacer"></span><span class="small faint" id="streamSummary"></span></div>
           <div class="card-body flush" id="streams"><div class="empty" style="padding:16px 24px">No active streams</div></div>
+        </div>
+
+        <!-- Usenet -->
+        <div class="card full" id="p-usenet" hidden>
+          <div class="card-head"><span class="label ink">Usenet</span><span class="spacer"></span></div>
+          <div class="card-body flush">
+            <div class="un-sum" id="un-summary"></div>
+            <div id="un-reads"><div class="empty" style="padding:16px 24px">No Usenet reads right now</div></div>
+            <button type="button" class="un-fail-head" id="un-fail-toggle" aria-expanded="false" aria-controls="un-fails"><span class="label">Recent failures</span><span class="small faint" id="un-fail-count"></span><span class="spacer"></span><span class="pm-chev" aria-hidden="true"><svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg></span></button>
+            <div id="un-fails" hidden></div>
+          </div>
         </div>
 
         <div class="half-row">
@@ -871,6 +901,47 @@ async function load() {
   } catch (e) { }
 }
 
+// ---------- Usenet ----------
+// The panel shows only when an NNTP server is set. Speeds as the stream list shows them.
+let unFailOpen = false;
+const unTime = iso => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', numberingSystem: 'latn' });
+function unFor(iso) {
+  const s = Math.max(0, Math.round((Date.now() - new Date(iso)) / 1000));
+  if (s < 60) return s + ' s';
+  const m = Math.floor(s / 60);
+  return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h ' + (m % 60) + ' min';
+}
+const unSpeed = bps => bps > 0 ? fmtMbps(bps / 1048576) : '0 Mbps';
+function renderUsenet(u) {
+  $('p-usenet').hidden = !u.enabled;
+  if (!u.enabled) return;
+  const active = u.active || [], fails = u.failures || [];
+  const parts = ['↓ ' + unSpeed(u.rate_bps), active.length + (active.length === 1 ? ' read' : ' reads')];
+  (u.servers || []).forEach(s => parts.push(`${s.host} ${s.in_use}/${s.limit}`));
+  parts.push('today ' + fmtSize(u.today_bytes));
+  $('un-summary').textContent = parts.join(' · ');
+  $('un-reads').innerHTML = active.length
+    ? `<div class="un-row h"><span class="label">Name</span><span class="label">Speed</span><span class="label">Conns</span><span class="label">For</span></div>` +
+      active.map(a => `<div class="un-row"><span class="t" title="${esc(a.name)}">${esc(a.name)}</span><span class="n">${unSpeed(a.rate_bps)}</span><span class="n">${a.connections}</span><span class="n">${unFor(a.started)}</span></div>`).join('')
+    : '<div class="empty" style="padding:16px 24px">No Usenet reads right now</div>';
+  const hour = fails.filter(f => Date.now() - new Date(f.time) < 3600e3).length;
+  $('un-fail-count').textContent = hour + ' in the last hour';
+  $('un-fails').innerHTML = fails.length
+    ? fails.map(f => `<div class="un-fail" title="${esc(f.error)}"><span class="tm">${unTime(f.time)}</span><span class="nm">${esc(f.name)}</span><span class="why">${esc(f.reason)}</span></div>`).join('')
+    : '<div class="empty" style="padding:12px 24px">No failures</div>';
+}
+async function loadUsenet() {
+  try {
+    const r = await fetch('/api/usenet');
+    if (r.ok) renderUsenet(await r.json());
+  } catch (e) { }
+}
+$('un-fail-toggle').addEventListener('click', () => {
+  unFailOpen = !unFailOpen;
+  $('un-fail-toggle').setAttribute('aria-expanded', unFailOpen);
+  $('un-fails').hidden = !unFailOpen;
+});
+
 const JOB_NAMES = { movies: 'Movies', tv: 'TV', watchlist: 'Watchlist', music: 'Music' };
 let logFile = 'tiramisu', logLines = 80;
 $('log-more').addEventListener('click', () => {
@@ -1133,6 +1204,7 @@ if (window.Swarm) Swarm.mount($('view-network'));
   document.querySelector(`#view-seg button[data-view="${v}"]`)?.click();
 })();
 load();
+loadUsenet();
 loadLogs();
 TiramisuUI.checkUpdate().then(() => {
   const v = document.getElementById('rail-version')?.textContent.split(' · ')[0];
@@ -1142,6 +1214,7 @@ document.addEventListener('keydown', e => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); document.querySelector('.search input')?.focus(); }
 });
 setInterval(load, 2500);
+setInterval(loadUsenet, 2500);
 setInterval(loadLogs, 15000);
 setInterval(() => TiramisuUI.checkUpdate(), 300000);
 </script>
