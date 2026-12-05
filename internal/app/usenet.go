@@ -16,6 +16,9 @@ import (
 // usenetStore holds the filed Usenet releases; set by startUsenet before anything lists them.
 var usenetStore *usenetstore.Store
 
+// usenetStats counts the NNTP traffic and the Usenet reads for the dashboard; set by startUsenet.
+var usenetStats *usenet.Stats
+
 // torrentBackend is the engine's Backend with the filed Usenet releases beside its torrents:
 // the library and every sync must share it, or one of them sees a Usenet stub as a stub
 // without a release and removes it.
@@ -62,6 +65,8 @@ func startUsenet() {
 		config.Fatal(fmt.Errorf("usenet: %w", err))
 	}
 	usenetStore = st
+	usenetStats = usenet.NewStats(servers)
+	st.SetStats(usenetStats)
 	bridge.Direct = st.Serve
 	prowlarr.SetUsenetSink(st)
 	refs, parked := st.Refs(), 0

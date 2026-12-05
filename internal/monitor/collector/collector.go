@@ -197,6 +197,8 @@ type Collector struct {
 	msMu      sync.Mutex
 	msFound   []mediaserver.Discovered
 	msFoundAt time.Time
+
+	usenet usenetState
 }
 
 // New creates a Collector.
@@ -231,12 +233,14 @@ func (c *Collector) DropTorrent(hash string) error {
 func (c *Collector) Run(stop <-chan struct{}) {
 	ticker := time.NewTicker(2500 * time.Millisecond)
 	defer ticker.Stop()
+	c.sampleUsenet()
 	c.collect()
 	for {
 		select {
 		case <-stop:
 			return
 		case <-ticker.C:
+			c.sampleUsenet()
 			c.collect()
 		}
 	}

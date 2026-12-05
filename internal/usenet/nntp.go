@@ -14,6 +14,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -32,6 +33,8 @@ type Server struct {
 	slots      chan struct{} // one per open connection, capacity = the cap
 	idle       chan *conn
 	dial       func(ctx context.Context) (net.Conn, error)
+	stats      atomic.Pointer[Stats] // set by NewStats
+	errs       atomic.Int64
 }
 
 type conn struct {
@@ -123,7 +126,7 @@ func (s *Server) connect(ctx context.Context) (*conn, error) {
 			code, msg, err = c.cmd("AUTHINFO PASS %s", s.pass)
 		}
 		if err != nil || code != 281 {
-			return fail(fmt.Errorf("login refused: %d %s %v", code, msg, err))
+			return fail(fmt.Errorf("%w: %d %s %v", errLogin, code, msg, err))
 		}
 	}
 	nc.SetDeadline(time.Time{})
@@ -144,11 +147,21 @@ func (s *Server) do(ctx context.Context, f func(c *conn) error) error {
 	for attempt := 0; ; attempt++ {
 		c, err := s.get(ctx)
 		if err != nil {
+			if ctx.Err() == nil {
+				s.errs.Add(1)
+			}
 			return err
 		}
 		c.nc.SetDeadline(time.Now().Add(cmdTimeout))
 		stop := context.AfterFunc(ctx, func() { c.nc.SetDeadline(time.Unix(1, 0)) })
+		r := readOf(ctx)
+		if r != nil {
+			r.conns.Add(1)
+		}
 		err = f(c)
+		if r != nil {
+			r.conns.Add(-1)
+		}
 		interrupted := !stop()
 		switch {
 		case interrupted:
@@ -161,6 +174,9 @@ func (s *Server) do(ctx context.Context, f func(c *conn) error) error {
 		}
 		s.drop(c)
 		if attempt > 0 || ctx.Err() != nil {
+			if ctx.Err() == nil {
+				s.errs.Add(1)
+			}
 			return fmt.Errorf("usenet %s: %w", s.Addr, err)
 		}
 	}
@@ -220,6 +236,10 @@ func (ss Servers) Part(ctx context.Context, id string) (Part, error) {
 	for _, s := range ss {
 		body, ferr := s.Body(ctx, id)
 		if ferr == nil {
+			s.stats.Load().addBytes(len(body))
+			if r := readOf(ctx); r != nil {
+				r.bytes.Add(int64(len(body)))
+			}
 			var p Part
 			if p, ferr = decodeYEnc(body); ferr == nil {
 				if count, ok := ctx.Value(meterKey{}).(func(string, int)); ok {
@@ -227,6 +247,7 @@ func (ss Servers) Part(ctx context.Context, id string) (Part, error) {
 				}
 				return p, nil
 			}
+			s.errs.Add(1) // a part that fails its checks
 		}
 		if ctx.Err() != nil {
 			return Part{}, ctx.Err()

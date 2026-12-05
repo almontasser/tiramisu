@@ -103,6 +103,7 @@ type Store struct {
 	cache    *usenet.Cache
 	fetchNZB func(ctx context.Context, url string) ([]byte, error)
 	health   HealthRecorder
+	stats    *usenet.Stats // the dashboard's counters; nil: none
 	// layout and read are usenet's in production; tests replace them to run without servers.
 	layout func(ctx context.Context, files []usenet.NZBFile, name string) (*usenet.Release, error)
 	read   func(ctx context.Context, r *usenet.Release, off, length int64, w io.Writer) error
@@ -198,6 +199,38 @@ func (s *Store) SetHealth(h HealthRecorder) {
 	s.mu.Lock()
 	s.health = h
 	s.mu.Unlock()
+}
+
+// SetStats has the reads report to st (the dashboard's Usenet panel); nil: none.
+func (s *Store) SetStats(st *usenet.Stats) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.stats = st
+	s.mu.Unlock()
+}
+
+// Counts returns the releases served over NNTP and the Easynews posts parked, as Refs and
+// Parked would count them, under one lock.
+func (s *Store) Counts() (filed, parked int) {
+	if s == nil {
+		return 0, 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, rec := range s.legacy {
+		if rec.item.Kind != "set" {
+			parked++
+		}
+	}
+	all := len(s.legacy)
+	for id := range s.filed {
+		if _, dup := s.legacy[id]; !dup {
+			all++
+		}
+	}
+	return all - parked, parked
 }
 
 // SeenUsenet remembers a search result, so an add can file it by its id (prowlarr.UsenetSink).
@@ -500,7 +533,16 @@ func (s *Store) Serve(id string) Reader {
 	if s.Parked(id) {
 		return func(context.Context, int64, int64, io.Writer) error { return ErrNotServed }
 	}
-	return func(ctx context.Context, off, length int64, w io.Writer) error {
+	name := id
+	if ref, ok := s.Info(id); ok && ref.Name != "" {
+		name = ref.Name
+	}
+	s.mu.Lock()
+	st := s.stats
+	s.mu.Unlock()
+	return func(ctx context.Context, off, length int64, w io.Writer) (err error) {
+		ctx, w, done := st.Track(ctx, id, name, w)
+		defer func() { done(err) }()
 		r, err := s.release(id)
 		if err != nil {
 			return err

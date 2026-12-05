@@ -305,3 +305,57 @@ func TestReadOfAMissingArticleCallsTheHealthHook(t *testing.T) {
 		t.Errorf("ErrNotServed text: %v", ErrNotServed)
 	}
 }
+
+// A served read reports to the stats under the release's name; a failed one is recorded.
+// A parked post's read is not: it is no NNTP read.
+func TestServeReportsToStats(t *testing.T) {
+	s, err := Open(copyState(t), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := usenet.NewStats(nil)
+	s.SetStats(st)
+	ref, _ := s.Info(setID)
+	s.read = func(_ context.Context, _ *usenet.Release, _, _ int64, w io.Writer) error {
+		_, err := w.Write([]byte("data"))
+		return err
+	}
+	var buf bytes.Buffer
+	if err := s.Serve(setID)(context.Background(), 0, 4, &buf); err != nil || buf.String() != "data" {
+		t.Fatalf("read: %v %q", err, buf.String())
+	}
+	snap := st.Snapshot()
+	if len(snap.Reads) != 1 || snap.Reads[0].ID != setID || snap.Reads[0].Name != ref.Name || ref.Name == "" {
+		t.Fatalf("reads %+v; want %s named %q", snap.Reads, setID, ref.Name)
+	}
+	s.read = func(context.Context, *usenet.Release, int64, int64, io.Writer) error {
+		return fmt.Errorf("article <x>: %w", usenet.ErrNoArticle)
+	}
+	s.Serve(setID)(context.Background(), 0, 4, io.Discard)
+	s.Serve(postID)(context.Background(), 0, 4, io.Discard)
+	f := st.Snapshot().Failures
+	if len(f) != 1 || f[0].Name != ref.Name || f[0].Reason != "article missing" {
+		t.Fatalf("failures %+v; want one, article missing", f)
+	}
+}
+
+// Counts agrees with Refs and Parked.
+func TestCounts(t *testing.T) {
+	s, err := Open(copyState(t), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	refs, parked := s.Refs(), 0
+	for _, r := range refs {
+		if s.Parked(r.ID) {
+			parked++
+		}
+	}
+	if f, p := s.Counts(); f != len(refs)-parked || p != parked || p == 0 || f == 0 {
+		t.Errorf("Counts %d, %d; want %d, %d", f, p, len(refs)-parked, parked)
+	}
+	var nilStore *Store
+	if f, p := nilStore.Counts(); f != 0 || p != 0 {
+		t.Errorf("nil store: %d, %d", f, p)
+	}
+}

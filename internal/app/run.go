@@ -1008,10 +1008,12 @@ func Run(version string) {
 		gc().MetricsPort,
 		logsDir,
 	)
+	monCollector.SetUsenet(usenetStats, usenetStore.Counts)
 	dashHandler := dashboard.New(monCollector, logsDir)
 	http.HandleFunc("/dashboard", dashHandler.Dashboard)
 	http.HandleFunc("/api/health", dashHandler.Health)
 	http.HandleFunc("/api/torrents", dashHandler.Torrents)
+	http.HandleFunc("/api/usenet", dashHandler.Usenet)
 	http.HandleFunc("/api/speed-history", dashHandler.SpeedHistory)
 	http.HandleFunc("/api/shield-events", dashHandler.ShieldEvents)
 	http.HandleFunc("/api/logs", dashHandler.Logs)

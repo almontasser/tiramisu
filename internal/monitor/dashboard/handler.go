@@ -56,6 +56,12 @@ func (h *Handler) Torrents(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(t)
 }
 
+// Usenet serves the /api/usenet JSON endpoint: the NNTP servers, traffic, reads and failures.
+func (h *Handler) Usenet(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(h.collector.Usenet())
+}
+
 // SpeedHistory serves the /api/speed-history JSON endpoint.
 func (h *Handler) SpeedHistory(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
