@@ -334,10 +334,33 @@ func langSet(langs []string) map[string]bool {
 
 // showDir is the tree a show's stubs belong in.
 func (e *TVGoEngine) showDir(show tmdb.TVShow) string {
+	// A show already filed keeps its tree. TMDB's genres and language can read differently
+	// after filing: Rick and Morty: The Anime, filed as anime, read as TV on 2026-12-05, and
+	// the health job filed its new S01E01 in a tv/ folder the media server doesn't list as
+	// that show, while its other episodes stayed in anime/.
+	if e.animeEnabled && e.animeDir != "" && e.animeDir != e.tvDir {
+		name := show.Name
+		if name == "" {
+			name = show.OriginalName
+		}
+		inTV, inAnime := dirExists(library.ShowDir(e.tvDir, name, show.FirstAirDate)),
+			dirExists(library.ShowDir(e.animeDir, name, show.FirstAirDate))
+		switch {
+		case inAnime && !inTV:
+			return e.animeDir
+		case inTV && !inAnime:
+			return e.tvDir
+		}
+	}
 	if e.isAnimeShow(show) {
 		return e.animeDir
 	}
 	return e.tvDir
+}
+
+func dirExists(p string) bool {
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
 }
 
 // roots is every tree this engine writes into. Walks that reconcile the

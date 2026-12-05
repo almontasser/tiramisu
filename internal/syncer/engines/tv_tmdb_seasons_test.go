@@ -2,9 +2,12 @@ package engines
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"tiramisu/internal/catalog/tmdb"
+	"tiramisu/internal/library"
 )
 
 // A pack named for a TMDB season whose files are numbered in a season TMDB doesn't list
@@ -41,5 +44,30 @@ func TestTMDBSeasonUnknownListRefusesNothing(t *testing.T) {
 	e.showSeasons = tmdbSeasons(&tmdb.TVDetail{Seasons: []tmdb.Season{{SeasonNumber: 0}, {SeasonNumber: 1}}})
 	if !e.tmdbSeason(0) || !e.tmdbSeason(1) || e.tmdbSeason(17) {
 		t.Errorf("seasons %v: want 0 and 1 only", e.showSeasons)
+	}
+}
+
+// A show keeps the tree it was filed in, whatever TMDB's genres and language say now; a show
+// in neither tree, or in both, goes where the anime rule says.
+func TestShowDirKeepsTheTreeAShowWasFiledIn(t *testing.T) {
+	root := t.TempDir()
+	e := &TVGoEngine{tvDir: filepath.Join(root, "tv"), animeDir: filepath.Join(root, "anime"), animeEnabled: true,
+		animeGenreIDs: map[int]bool{16: true}, animeLanguages: map[string]bool{"ja": true}}
+	tvShow := tmdb.TVShow{Name: "Rick and Morty: The Anime", FirstAirDate: "2024-08-15", Language: "en", GenreIDs: []int{16}}
+	animeShow := tmdb.TVShow{Name: "Frieren", FirstAirDate: "2023-09-29", Language: "ja", GenreIDs: []int{16}}
+	if e.showDir(tvShow) != e.tvDir || e.showDir(animeShow) != e.animeDir {
+		t.Fatal("new shows don't follow the anime rule")
+	}
+	os.MkdirAll(library.ShowDir(e.animeDir, tvShow.Name, tvShow.FirstAirDate), 0o755)
+	os.MkdirAll(library.ShowDir(e.tvDir, animeShow.Name, animeShow.FirstAirDate), 0o755)
+	if got := e.showDir(tvShow); got != e.animeDir {
+		t.Errorf("a show filed as anime went to %s", got)
+	}
+	if got := e.showDir(animeShow); got != e.tvDir {
+		t.Errorf("a show filed as TV went to %s", got)
+	}
+	os.MkdirAll(library.ShowDir(e.tvDir, tvShow.Name, tvShow.FirstAirDate), 0o755)
+	if got := e.showDir(tvShow); got != e.tvDir {
+		t.Errorf("a show in both trees went to %s, want the anime rule's", got)
 	}
 }
