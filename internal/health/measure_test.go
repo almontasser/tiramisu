@@ -405,3 +405,89 @@ func TestLowTriggersTheRead(t *testing.T) {
 		t.Errorf("reads %v, want two of %s", reads, want)
 	}
 }
+
+// pickLows: failed releases first (at most half, the most failed first), then the rest by
+// their last read, never read first; slots the rotation leaves go back to the failed ones.
+func TestPickLows(t *testing.T) {
+	last := map[string]int64{"a": 50, "b": 10, "c": 0, "d": 30, "e": 0}
+	lastRead := func(h string) int64 { return last[h] }
+	fails := map[string]int{"f1": 1, "f2": 3, "f3": 2}
+	all := []string{"a", "b", "c", "d", "e", "f1", "f2", "f3"}
+	got := pickLows(all, 6, fails, lastRead)
+	want := []string{"f2", "f3", "f1", "c", "e", "b"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("pick 6 = %v, want %v", got, want)
+	}
+	got = pickLows(all, 4, fails, lastRead)
+	want = []string{"f2", "f3", "c", "e"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("pick 4 = %v, want %v", got, want)
+	}
+	got = pickLows([]string{"f1", "f2", "f3", "a"}, 4, fails, lastRead)
+	want = []string{"f2", "f3", "a", "f1"}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("few healthy: %v, want %v", got, want)
+	}
+	if got := pickLows(all, 0, fails, lastRead); len(got) != 0 {
+		t.Errorf("n=0 picked %v", got)
+	}
+}
+
+// Over successive runs every low release is read, not the same first ones in hash order, and
+// a release whose read failed is read again the next run.
+func TestLowReadsRotate(t *testing.T) {
+	db := testDB(t)
+	var items []library.Item
+	seeds := map[string]int{}
+	for i := 1; i <= 9; i++ {
+		h := hashN(i)
+		seeds[h] = 1
+		items = append(items, library.Item{Path: fmt.Sprintf("/m/tv/S (2020)/Season.01/S_S01E%02d_x.mkv", i), Hash: h, Size: 4 << 30})
+	}
+	dead := hashN(7)
+	tr := newFakeTracker(t, seeds, false)
+	var mu sync.Mutex
+	var run []string
+	clock := time.Unix(1_800_000_000, 0)
+	j := New(Deps{DB: db, Config: func() Config { return Config{LowReadsPerRun: 3} },
+		Library: func(kind string) ([]library.Item, error) {
+			if kind == "tv" {
+				return items, nil
+			}
+			return nil, nil
+		},
+		ReadRange: func(_ context.Context, hash string, _ int, _ int64, _ []byte) (int, error) {
+			mu.Lock()
+			run = append(run, hash)
+			mu.Unlock()
+			if hash == dead {
+				return 0, errors.New("read timed out")
+			}
+			return 8 << 20, nil
+		},
+		Trackers: []Tracker{tr.tracker()}, Now: func() time.Time { return clock }})
+	j.scrapeWait = 100 * time.Millisecond
+	seen := map[string]int{}
+	var deadRuns []int
+	for r := 0; r < 4; r++ {
+		run = nil
+		clock = clock.Add(time.Hour)
+		j.Run(context.Background())
+		if len(run) != 3 {
+			t.Fatalf("run %d read %d releases, want 3", r, len(run))
+		}
+		for _, h := range run {
+			seen[h]++
+			if h == dead {
+				deadRuns = append(deadRuns, r)
+			}
+		}
+	}
+	if len(seen) != 9 {
+		t.Errorf("read %d of 9 low releases in 4 runs: %v", len(seen), seen)
+	}
+	// hashN(7) is read in its turn (run 2), then again in every run after its failure.
+	if fmt.Sprint(deadRuns) != "[2 3]" {
+		t.Errorf("the failing release was read in runs %v, want [2 3]", deadRuns)
+	}
+}

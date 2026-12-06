@@ -101,7 +101,9 @@ func (d *DB) AddScrapes(at time.Time, counts map[string]ScrapeCount) error {
 	return tx.Commit()
 }
 
-// AddRead stores one Usenet read of a release and keeps its last KeepReads.
+// AddRead stores one read of a release and keeps its last KeepReads: a Usenet read, or the
+// health job's middle read of a low torrent (which only orders those reads: a torrent's
+// verdict rests on its scrapes and its failure counter).
 func (d *DB) AddRead(hash string, at time.Time, ok bool) error {
 	tx, err := d.db.Begin()
 	if err != nil {

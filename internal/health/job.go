@@ -238,11 +238,12 @@ func (j *Job) rows() ([]row, error) {
 
 // measured is what a run established about the library.
 type measured struct {
-	rows     []row
-	byHash   map[string][]row
-	findings map[string]Finding
-	played   map[string]bool // played in the last 14 days
-	usenet   map[string]bool
+	rows      []row
+	byHash    map[string][]row
+	findings  map[string]Finding
+	played    map[string]bool // played in the last 14 days
+	usenet    map[string]bool
+	histories map[string]*metadb.HealthHistory
 }
 
 func (j *Job) runOnce(ctx context.Context, cfg Config) error {
@@ -310,6 +311,7 @@ func (j *Job) measure(ctx context.Context, cfg Config) (*measured, error) {
 		return nil, err
 	}
 	m.played = in.played
+	m.histories = in.histories
 	for h := range m.byHash {
 		if f := judge(h, in.verdictInputs); f.Verdict != "" {
 			m.findings[h] = f
@@ -469,6 +471,8 @@ func (j *Job) RecordUsenetFailure(id string) {
 // in the latest scrape only), as refile-dead.py --health did: LowReadsPerRun of them, a third
 // films, 4 at a time, 60 s each. A failed read counts as a failure (metadata_failures), so
 // upstream's threshold condemns a release that keeps failing; a read that arrives clears it.
+// pickLows decides which: every low release gets its turn, and one that failed is read again
+// until it is condemned or answers. Each read is stored (release_health "read") for the order.
 func (j *Job) readLows(ctx context.Context, cfg Config, m *measured) {
 	if j.d.ReadRange == nil || cfg.LowReadsPerRun <= 0 {
 		return
@@ -484,10 +488,28 @@ func (j *Job) readLows(ctx context.Context, cfg Config, m *measured) {
 			others = append(others, h)
 		}
 	}
-	sort.Strings(films)
-	sort.Strings(others)
-	films = films[:min(len(films), max(1, cfg.LowReadsPerRun/3))]
-	picked := append(films, others[:min(len(others), cfg.LowReadsPerRun-len(films))]...)
+	fails, err := j.d.DB.MetadataFailureCounts()
+	if err != nil {
+		j.logf("WARNING: could not read the failure counters: %v", err)
+		fails = map[string]int{}
+	}
+	lastRead := func(h string) int64 {
+		if hh := m.histories[h]; hh != nil && len(hh.Reads) > 0 {
+			return hh.Reads[len(hh.Reads)-1].At
+		}
+		return 0
+	}
+	lows := len(films) + len(others)
+	nFilms := min(len(films), max(1, cfg.LowReadsPerRun/3))
+	films = pickLows(films, nFilms, fails, lastRead)
+	others = pickLows(others, min(len(others), cfg.LowReadsPerRun-len(films)), fails, lastRead)
+	picked := append(films, others...)
+	again := 0
+	for _, h := range picked {
+		if fails[h] > 0 {
+			again++
+		}
+	}
 	work := make(chan string)
 	var wg sync.WaitGroup
 	var mu sync.Mutex
@@ -505,6 +527,7 @@ func (j *Job) readLows(ctx context.Context, cfg Config, m *measured) {
 				if ctx.Err() != nil {
 					return
 				}
+				_ = j.d.DB.AddRead(h, j.d.Now(), err == nil)
 				if err == nil {
 					if !cfg.DryRun {
 						_ = j.d.DB.ClearMetadataFailure(h)
@@ -531,7 +554,51 @@ func (j *Job) readLows(ctx context.Context, cfg Config, m *measured) {
 	}
 	close(work)
 	wg.Wait()
-	j.logf("  low releases read %d, failed %d", len(picked), failed)
+	j.logf("  low releases read %d of %d (%d again after a failure), failed %d",
+		len(picked), lows, again, failed)
+}
+
+// pickLows chooses n of the low releases hashes to read this run. First those with a
+// failure on their counter (a failed read, or a playback or scan that got nothing), the most
+// failed first, so a dying release reaches upstream's threshold (DeadReleaseFailures failures
+// over DeadReleaseSpan) in about a day; they take at most half of n, so the rotation goes on.
+// Then the rest by their last read, never read first: every low release gets its turn. The
+// first version took the first n in hash order, so the same releases were read every run and
+// those further down the order never were (2026-12-06: in six runs no failed read had a hash
+// past 8; a dead film starting d1 was never read).
+func pickLows(hashes []string, n int, fails map[string]int, lastRead func(string) int64) []string {
+	if n <= 0 {
+		return nil
+	}
+	var retry, rest []string
+	for _, h := range hashes {
+		if fails[h] > 0 {
+			retry = append(retry, h)
+		} else {
+			rest = append(rest, h)
+		}
+	}
+	sort.Slice(retry, func(a, b int) bool {
+		if fails[retry[a]] != fails[retry[b]] {
+			return fails[retry[a]] > fails[retry[b]]
+		}
+		return retry[a] < retry[b]
+	})
+	sort.Slice(rest, func(a, b int) bool {
+		x, y := lastRead(rest[a]), lastRead(rest[b])
+		if x != y {
+			return x < y
+		}
+		return rest[a] < rest[b]
+	})
+	nRetry := min(len(retry), max(1, n/2))
+	out := append([]string{}, retry[:nRetry]...)
+	out = append(out, rest[:min(len(rest), n-len(out))]...)
+	// Slots the rotation could not fill go back to the failed ones.
+	if len(out) < n && nRetry < len(retry) {
+		out = append(out, retry[nRetry:min(len(retry), nRetry+n-len(out))]...)
+	}
+	return out
 }
 
 func largest(rows []row) row {

@@ -118,3 +118,22 @@ func (d *DB) MetadataFailures() ([]MetadataFailure, error) {
 		return f, r.Scan(&f.Hash, &f.Count, &f.First, &f.Last)
 	})
 }
+
+// MetadataFailureCounts returns every hash with a stored failure count and the count.
+func (d *DB) MetadataFailureCounts() (map[string]int, error) {
+	rows, err := d.db.Query(`SELECT hash, fail_count FROM metadata_failures`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var h string
+		var n int
+		if err := rows.Scan(&h, &n); err != nil {
+			return nil, err
+		}
+		out[strings.ToLower(h)] = n
+	}
+	return out, rows.Err()
+}
