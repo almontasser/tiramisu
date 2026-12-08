@@ -226,6 +226,17 @@ func (s *Server) Stat(ctx context.Context, id string) (bool, error) {
 
 type meterKey struct{}
 
+type wantKey struct{}
+
+// withWant has Servers.Part, within ctx, check each server's decoded article with want: one
+// that fails it makes way for the next server, as a part that fails to decode does. Servers
+// have been seen to serve another file's article under a release's message-ID (one server
+// answering with the stray article, another with the posted one), so where a part must sit
+// is checked per server, not once after the first answer.
+func withWant(ctx context.Context, want func(Part) error) context.Context {
+	return context.WithValue(ctx, wantKey{}, want)
+}
+
 // WithMeter has the servers report, within ctx, the article bytes each one serves: the
 // dashboard draws a release's servers as its peers.
 func WithMeter(ctx context.Context, count func(server string, n int)) context.Context {
@@ -233,7 +244,8 @@ func WithMeter(ctx context.Context, count func(server string, n int)) context.Co
 }
 
 // Part fetches and decodes an article from the first server that has it whole: a server that
-// lacks it or sends a part that fails its checks makes way for the next one. The error wraps
+// lacks it or sends a part that fails its checks (yEnc's, or the caller's: withWant) makes way
+// for the next one. The error wraps
 // ErrNoArticle only when every server answered that it has no such article.
 func (ss Servers) Part(ctx context.Context, id string) (Part, error) {
 	err := error(ErrNoArticle)
@@ -246,7 +258,21 @@ func (ss Servers) Part(ctx context.Context, id string) (Part, error) {
 				r.bytes.Add(int64(len(body)))
 			}
 			var p Part
-			if p, ferr = decodeYEnc(body); ferr == nil {
+			p, ferr = decodeYEnc(body)
+			if ferr == nil {
+				if want, ok := ctx.Value(wantKey{}).(func(Part) error); ok {
+					if ferr = want(p); ferr != nil {
+						// Another file's article under this ID: the server is fine, the
+						// next one may hold the posted article.
+						if ctx.Err() != nil {
+							return Part{}, ctx.Err()
+						}
+						missing, err = false, ferr
+						continue
+					}
+				}
+			}
+			if ferr == nil {
 				if count, ok := ctx.Value(meterKey{}).(func(string, int)); ok {
 					count(s.Addr, len(body))
 				}

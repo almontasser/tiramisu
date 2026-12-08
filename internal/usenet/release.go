@@ -38,6 +38,15 @@ type Release struct {
 // headSize is what Build reads of each volume to find its RAR headers: they precede the data.
 const headSize = 64 << 10
 
+// firstPart checks that an article is a file's first: a server serving another file's article
+// under the ID makes way for the next server (withWant).
+func firstPart(p Part) error {
+	if p.Begin != 1 {
+		return fmt.Errorf("usenet: a first article holds bytes %d-%d of %d (%w)", p.Begin, p.End, p.Size, ErrStrayArticle)
+	}
+	return nil
+}
+
 // fetcher reads one article; Servers.Part in production, a map in tests.
 type fetcher func(ctx context.Context, id string) (Part, error)
 
@@ -68,7 +77,7 @@ func build(ctx context.Context, fetch fetcher, vols []NZBFile, names []string) (
 				errs[i] = fmt.Errorf("usenet: %s has no articles", names[i])
 				return
 			}
-			p, err := fetch(ctx, vols[i].IDs[0])
+			p, err := fetch(withWant(ctx, firstPart), vols[i].IDs[0])
 			if err != nil {
 				errs[i] = fmt.Errorf("usenet: first article of %s: %w", names[i], err)
 				return
@@ -246,13 +255,21 @@ func (r *Release) copyWith(ctx context.Context, fetch fetcher, off, length int64
 // article returns the decoded data of a volume's article seg, checked against its place.
 func (r *Release) article(ctx context.Context, fetch fetcher, vol, seg int) ([]byte, error) {
 	v := r.Volumes[vol]
-	p, err := fetch(ctx, v.IDs[seg])
+	begin := int64(seg)*v.PartSize + 1
+	placed := func(p Part) error {
+		if p.Begin != begin || p.Size != v.Size || p.End != min(begin+v.PartSize-1, v.Size) {
+			return fmt.Errorf("usenet: article %d of %s holds bytes %d-%d of %d, not from %d (%w)", seg+1, v.Name, p.Begin, p.End, p.Size, begin, ErrStrayArticle)
+		}
+		return nil
+	}
+	// The check goes down to the servers, so a stray article on one makes way for the next;
+	// and again here, for a fetch that does not apply it.
+	p, err := fetch(withWant(ctx, placed), v.IDs[seg])
 	if err != nil {
 		return nil, err
 	}
-	begin := int64(seg)*v.PartSize + 1
-	if p.Begin != begin || p.Size != v.Size || p.End != min(begin+v.PartSize-1, v.Size) {
-		return nil, fmt.Errorf("usenet: article %d of %s holds bytes %d-%d of %d, not from %d", seg+1, v.Name, p.Begin, p.End, p.Size, begin)
+	if err := placed(p); err != nil {
+		return nil, err
 	}
 	return p.Data, nil
 }

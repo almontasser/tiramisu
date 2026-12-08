@@ -548,11 +548,11 @@ func (s *Store) Serve(id string) Reader {
 			return err
 		}
 		err = s.read(ctx, r, off, length, w)
-		if errors.Is(err, usenet.ErrNoArticle) && ctx.Err() == nil {
+		if (errors.Is(err, usenet.ErrNoArticle) || errors.Is(err, usenet.ErrStrayArticle)) && ctx.Err() == nil {
 			s.mu.Lock()
 			h := s.health
 			s.mu.Unlock()
-			log.Printf("[Usenet] %s: an article is on no server: %v", id, err)
+			log.Printf("[Usenet] %s: an article is on no server, or only another file's is: %v", id, err)
 			h.RecordUsenetFailure(id)
 		}
 		return err

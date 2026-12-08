@@ -119,7 +119,7 @@ func fromNZB(ctx context.Context, fetch fetcher, files []NZBFile, name string) (
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			p, err := fetch(ctx, cand[i].file.IDs[0])
+			p, err := fetch(withWant(ctx, firstPart), cand[i].file.IDs[0])
 			if err != nil {
 				errs[i] = fmt.Errorf("usenet: first article of %s: %w", cand[i].subject, err)
 				return

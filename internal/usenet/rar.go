@@ -13,6 +13,10 @@ var (
 
 	// ErrNotStreamable is a RAR set whose file cannot be read in place: compressed or encrypted.
 	ErrNotStreamable = errors.New("usenet: the archive is compressed or encrypted")
+
+	// ErrStrayArticle is an article that holds another place, or another file, than the one
+	// asked for, on every server that answered with one: the posted article is on none of them.
+	ErrStrayArticle = errors.New("usenet: a stray article")
 )
 
 // rarPart is the first file of one volume and where its bytes lie in the volume.

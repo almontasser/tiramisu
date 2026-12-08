@@ -88,7 +88,7 @@ func usenetUnavailable(err error) bool {
 	}
 	var ne net.Error
 	switch {
-	case errors.Is(err, usenet.ErrNoArticle), errors.Is(err, usenet.ErrNotStreamable):
+	case errors.Is(err, usenet.ErrNoArticle), errors.Is(err, usenet.ErrNotStreamable), errors.Is(err, usenet.ErrStrayArticle):
 		return false
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded),
 		errors.Is(err, prowlarr.ErrNZBUnavailable), errors.As(err, &ne):

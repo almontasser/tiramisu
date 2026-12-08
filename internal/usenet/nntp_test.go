@@ -81,3 +81,63 @@ func TestCheckTellsMissingFromUnchecked(t *testing.T) {
 		t.Errorf("a server answering 500: %v; want a refusal that is not ErrNoArticle", err)
 	}
 }
+
+// bodyServer is an NNTP server over a pipe that answers every BODY with the yEnc body art.
+func bodyServer(name string, art []byte) *Server {
+	s := &Server{Addr: name, slots: make(chan struct{}, 2), idle: make(chan *conn, 2)}
+	s.dial = func(ctx context.Context) (net.Conn, error) {
+		client, srv := net.Pipe()
+		go func() {
+			defer srv.Close()
+			fmt.Fprint(srv, "200 ready\r\n")
+			r := bufio.NewReader(srv)
+			for {
+				line, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				if strings.HasPrefix(line, "BODY") {
+					fmt.Fprint(srv, "222 body\r\n")
+					for _, l := range strings.Split(strings.TrimSuffix(string(art), "\n"), "\n") {
+						if strings.HasPrefix(l, ".") {
+							l = "." + l
+						}
+						fmt.Fprintf(srv, "%s\r\n", l)
+					}
+					fmt.Fprint(srv, ".\r\n")
+				}
+			}
+		}()
+		return client, nil
+	}
+	return s
+}
+
+// A server that serves another file's article under a release's message-ID (seen on
+// Newshosting and Easynews, 2026-12-08) makes way for the next server, which has the posted
+// one; the stray article is never cached. With every server stray, the read fails as a bad
+// article, not a missing one.
+func TestAStrayArticleMakesWayForTheNextServer(t *testing.T) {
+	data := []byte("the posted article")
+	stray := bodyServer("stray", yencPart("98bae8a2d4da31d2", []byte("another file's bytes"), 76023873, 152905792))
+	good := bodyServer("good", yencPart("v.part01.rar", data, 1, int64(len(data))))
+	r := &Release{Name: "v.mkv", Size: int64(len(data)),
+		Volumes: []Volume{{Name: "v.part01.rar", Size: int64(len(data)), PartSize: int64(len(data)), IDs: []string{"a@x"}}},
+		Extents: []Extent{{Volume: 0, Offset: 0, Length: int64(len(data))}}}
+	cache := NewCache(1 << 20)
+	var b strings.Builder
+	if err := r.Copy(context.Background(), Servers{stray, good}, cache, 0, -1, &b); err != nil || b.String() != string(data) {
+		t.Fatalf("read %q, %v; want %q", b.String(), err, data)
+	}
+	if p, _ := cache.wrap(nil)(context.Background(), "a@x"); p.Begin != 1 {
+		t.Fatalf("cached a part from byte %d", p.Begin)
+	}
+	err := r.Copy(context.Background(), Servers{stray}, nil, 0, -1, &strings.Builder{})
+	if err == nil || errors.Is(err, ErrNoArticle) || !errors.Is(err, ErrStrayArticle) || Reason(err) != "bad article" {
+		t.Fatalf("every server stray: %v (%q); want a bad article", err, Reason(err))
+	}
+	// Filing: a first article that is not a file's first makes way too.
+	if _, err := Build(context.Background(), Servers{stray, good}, []NZBFile{{IDs: []string{"a@x"}}}, []string{"v.mkv"}); err != nil && strings.Contains(err.Error(), "starts at byte") {
+		t.Fatalf("build took the stray first article: %v", err)
+	}
+}

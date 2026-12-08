@@ -442,7 +442,7 @@ func (j *Job) tailRead(ctx context.Context, id string) (ok, known bool) {
 	switch {
 	case err == nil:
 		return true, true
-	case errors.Is(err, usenet.ErrNoArticle):
+	case errors.Is(err, usenet.ErrNoArticle), errors.Is(err, usenet.ErrStrayArticle):
 		return false, true
 	}
 	return false, false
