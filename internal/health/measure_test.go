@@ -192,6 +192,10 @@ func (ft *fakeTracker) serve() {
 	}
 }
 
+// testScrapeWait is the fake trackers' answer time: a loopback UDP round trip takes 40-190 ms
+// on a Mac (measured 2026-12-08), so the 50-100 ms these tests gave failed there at random.
+const testScrapeWait = time.Second
+
 func hashN(i int) string { return fmt.Sprintf("%040x", i+1) }
 
 // 150 hashes go out in batches of 70; the highest count of the trackers that answered wins; a
@@ -206,7 +210,7 @@ func TestScrapeBatchesAndCombines(t *testing.T) {
 	}
 	ta, tb := newFakeTracker(t, a, false), newFakeTracker(t, b, false)
 	mute := newFakeTracker(t, nil, true)
-	got := scrape(context.Background(), []Tracker{ta.tracker(), mute.tracker(), tb.tracker()}, hashes, 50*time.Millisecond, t.Logf)
+	got := scrape(context.Background(), []Tracker{ta.tracker(), mute.tracker(), tb.tracker()}, hashes, testScrapeWait, t.Logf)
 	if len(got) != 150 || got[hashes[0]].Seeders != 4 || got[hashes[0]].Leechers != 3 {
 		t.Fatalf("got %d counts, first %+v", len(got), got[hashes[0]])
 	}
@@ -216,7 +220,7 @@ func TestScrapeBatchesAndCombines(t *testing.T) {
 	if batches != "[70 70 10]" {
 		t.Errorf("batches %s, want 70, 70, 10", batches)
 	}
-	none := scrape(context.Background(), []Tracker{mute.tracker()}, hashes[:3], 50*time.Millisecond, t.Logf)
+	none := scrape(context.Background(), []Tracker{mute.tracker()}, hashes[:3], testScrapeWait, t.Logf)
 	if len(none) != 0 {
 		t.Errorf("an unanswered batch gave counts: %v", none)
 	}
@@ -308,7 +312,7 @@ func TestMeasureStoresScrapesAndReads(t *testing.T) {
 	j := New(Deps{DB: db, Config: func() Config { return Config{DryRun: true} },
 		Library: func(kind string) ([]library.Item, error) { return items[kind], nil },
 		Usenet:  st, Trackers: []Tracker{tr.tracker()}, Now: c.Now, Out: &out})
-	j.scrapeWait = 100 * time.Millisecond
+	j.scrapeWait = testScrapeWait
 	st.hook = j.RecordUsenetFailure
 
 	for range 2 {
@@ -390,7 +394,7 @@ func TestLowTriggersTheRead(t *testing.T) {
 		},
 		Playing:  func(h string) bool { return h == playing },
 		Trackers: []Tracker{tr.tracker()}, Now: time.Now})
-	j.scrapeWait = 100 * time.Millisecond
+	j.scrapeWait = testScrapeWait
 	j.Run(context.Background())
 	if n, _ := db.MetadataFailureCount(low); n != 0 {
 		t.Errorf("a dry run counted a failure")
@@ -466,7 +470,7 @@ func TestLowReadsRotate(t *testing.T) {
 			return 8 << 20, nil
 		},
 		Trackers: []Tracker{tr.tracker()}, Now: func() time.Time { return clock }})
-	j.scrapeWait = 100 * time.Millisecond
+	j.scrapeWait = testScrapeWait
 	seen := map[string]int{}
 	var deadRuns []int
 	for r := 0; r < 4; r++ {
