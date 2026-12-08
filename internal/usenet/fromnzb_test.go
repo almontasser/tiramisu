@@ -146,3 +146,43 @@ func TestParseNZBFilesMarksAGap(t *testing.T) {
 		t.Fatal("ParseNZB took a file with a gap")
 	}
 }
+
+// Volumes named at random in both the yEnc names and the subjects are ordered by the numbers
+// their own headers give: a RAR5 main header, a RAR4 end-of-archive block (in the volume's
+// last article). A set whose headers number nothing stays refused.
+func TestFromNZBOrdersRandomNamesByTheHeaders(t *testing.T) {
+	file := make([]byte, 7000)
+	rand.New(rand.NewSource(31)).Read(file)
+	chunks := [][]byte{file[:3000], file[3000:6000], file[6000:]}
+	random := []string{"q8Zk2", "Lm03x", "aa91B"}
+	for _, kind := range []string{"rar5", "rar4", "none"} {
+		var vols [][]byte
+		for i, c := range chunks {
+			before, after := i > 0, i < len(chunks)-1
+			switch kind {
+			case "rar5":
+				vols = append(vols, rar5VolumeAt("Film.2024.1080p.mkv", len(file), c, before, after, 0, i))
+			case "rar4":
+				vols = append(vols, rar4VolumeAt("Film.2024.1080p.mkv", len(file), c, before, after, 0x30, i))
+			default:
+				vols = append(vols, rar5Volume("Film.2024.1080p.mkv", len(file), c, before, after, 0))
+			}
+		}
+		posted := [][]byte{vols[2], vols[0], vols[1]}
+		names := []string{random[2], random[0], random[1]}
+		files, fetch := postAs(t, posted, []string{"x1", "x2", "x3"}, names, 512)
+		r, err := fromNZB(context.Background(), fetch, files, "Film.2024.1080p")
+		if kind == "none" {
+			if err == nil || !strings.Contains(err.Error(), "named at random") {
+				t.Fatalf("unnumbered volumes: %v", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		if got := readAll(t, r, fetch, 0, -1); !bytes.Equal(got, file) {
+			t.Fatalf("%s: the file read back differs", kind)
+		}
+	}
+}

@@ -67,6 +67,12 @@ func le16(b []byte, v int) { binary.LittleEndian.PutUint16(b, uint16(v)) }
 func le32(b []byte, v int) { binary.LittleEndian.PutUint32(b, uint32(v)) }
 
 func rar4Volume(name string, unp int, chunk []byte, before, after bool, method byte) []byte {
+	return rar4VolumeAt(name, unp, chunk, before, after, method, -1)
+}
+
+// rar4VolumeAt is rar4Volume whose end-of-archive block stores the volume number vol (after a
+// data CRC, as RAR 3 writes it), with its header CRC; vol < 0 stores none.
+func rar4VolumeAt(name string, unp int, chunk []byte, before, after bool, method byte, vol int) []byte {
 	var b bytes.Buffer
 	b.Write(rar4Sig)
 	main := make([]byte, 13)
@@ -93,8 +99,14 @@ func rar4Volume(name string, unp int, chunk []byte, before, after bool, method b
 	b.Write(h)
 	b.Write(chunk)
 	end := make([]byte, 7)
+	if vol >= 0 {
+		end = make([]byte, 13)
+		le16(end[3:], 0x0001|0x0002|0x0008)
+		le16(end[11:], vol)
+	}
 	end[2] = 0x7b
-	le16(end[5:], 7)
+	le16(end[5:], len(end))
+	le16(end, int(uint16(crc32.ChecksumIEEE(end[2:]))))
 	b.Write(end)
 	return b.Bytes()
 }
@@ -114,12 +126,23 @@ func rar5Header(b *bytes.Buffer, body []byte) {
 }
 
 func rar5Volume(name string, unp int, chunk []byte, before, after bool, method uint64) []byte {
+	return rar5VolumeAt(name, unp, chunk, before, after, method, -1)
+}
+
+// rar5VolumeAt is rar5Volume whose main header numbers it vol (no field for the first, as
+// RAR 5 writes it); vol < 0 numbers none.
+func rar5VolumeAt(name string, unp int, chunk []byte, before, after bool, method uint64, vol int) []byte {
 	var b bytes.Buffer
 	b.Write(rar5Sig)
 	var main bytes.Buffer
 	putVint(&main, 1) // type: main
 	putVint(&main, 0) // header flags
-	putVint(&main, 1) // archive flags: volume
+	if vol > 0 {
+		putVint(&main, 1|2) // archive flags: volume, volume number present
+		putVint(&main, uint64(vol))
+	} else {
+		putVint(&main, 1) // archive flags: volume
+	}
 	rar5Header(&b, main.Bytes())
 	var f bytes.Buffer
 	putVint(&f, 2) // type: file

@@ -55,7 +55,7 @@ type fetcher func(ctx context.Context, id string) (Part, error)
 // refuses what cannot be read in place: a compressed or encrypted set, several files, a volume
 // whose article count does not match its size, sizes that do not add up.
 func Build(ctx context.Context, ss Servers, vols []NZBFile, names []string) (*Release, error) {
-	return build(ctx, ss.Part, vols, names)
+	return build(withParallel(ctx, ss.Parallel()), ss.Part, vols, names)
 }
 
 func build(ctx context.Context, fetch fetcher, vols []NZBFile, names []string) (*Release, error) {
@@ -65,7 +65,7 @@ func build(ctx context.Context, fetch fetcher, vols []NZBFile, names []string) (
 	r := &Release{Volumes: make([]Volume, len(vols))}
 	heads := make([][]byte, len(vols))
 	errs := make([]error, len(vols))
-	sem := make(chan struct{}, 8)
+	sem := make(chan struct{}, parallelOf(ctx))
 	var wg sync.WaitGroup
 	for i := range vols {
 		wg.Add(1)
@@ -279,6 +279,9 @@ func (r *Release) article(ctx context.Context, fetch fetcher, vol, seg int) ([]b
 // if any is on no server: a hole stops playback, and a set taken down in part is usually
 // missing far more than the sample finds.
 func (r *Release) Check(ctx context.Context, ss Servers, perVolume, percent int) error {
+	if _, set := ctx.Value(parallelKey{}).(int); !set {
+		ctx = withParallel(ctx, ss.Parallel())
+	}
 	var ids []string
 	for _, v := range r.Volumes {
 		n := len(v.IDs)
@@ -296,7 +299,7 @@ func (r *Release) Check(ctx context.Context, ss Servers, perVolume, percent int)
 	var missing string
 	var why error
 	checked := 0
-	sem := make(chan struct{}, 8)
+	sem := make(chan struct{}, parallelOf(ctx))
 	var wg sync.WaitGroup
 	for _, id := range ids {
 		select {

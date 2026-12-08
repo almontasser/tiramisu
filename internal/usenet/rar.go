@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"hash/crc32"
 )
 
 var (
@@ -224,4 +225,86 @@ func rar5Encrypted(extra []byte) bool {
 		p = next
 	}
 	return false
+}
+
+// rar5VolumeNumber reads a RAR5 volume's place from its main archive header, the first
+// header after the signature: the volume number field (1 for the second volume, 2 for the
+// third), absent for the first (rarlab's RAR 5.0 archive format, main archive header).
+func rar5VolumeNumber(head []byte) (int, bool) {
+	if !bytes.HasPrefix(head, rar5Sig) {
+		return 0, false
+	}
+	b := head[len(rar5Sig):]
+	p := 4 // header CRC32
+	hsize, err := vint(b, &p)
+	if err != nil {
+		return 0, false
+	}
+	end := p + int(hsize)
+	if hsize == 0 || end > len(b) {
+		return 0, false
+	}
+	typ, err := vint(b[:end], &p)
+	if err != nil || typ != 1 {
+		return 0, false
+	}
+	flags, err := vint(b[:end], &p)
+	if err != nil {
+		return 0, false
+	}
+	if flags&0x01 != 0 {
+		if _, err = vint(b[:end], &p); err != nil {
+			return 0, false
+		}
+	}
+	if flags&0x02 != 0 {
+		if _, err = vint(b[:end], &p); err != nil {
+			return 0, false
+		}
+	}
+	aflags, err := vint(b[:end], &p)
+	if err != nil || aflags&0x01 == 0 { // not a volume
+		return 0, false
+	}
+	if aflags&0x02 == 0 {
+		return 0, true
+	}
+	n, err := vint(b[:end], &p)
+	if err != nil {
+		return 0, false
+	}
+	return int(n), true
+}
+
+// rar4VolumeNumber reads a RAR4 volume's number from the end-of-archive block that closes it
+// (tail: the volume's last bytes), when the block stores one (flag 0x0008, after the data
+// CRC of flag 0x0002; rarlab's technote, ENDARC_HEAD). The block is found by its type and
+// confirmed by its header CRC (the low 16 bits of the CRC32 of the header from its type on).
+func rar4VolumeNumber(tail []byte) (int, bool) {
+	for i := len(tail) - 7; i >= 0 && i >= len(tail)-64; i-- {
+		if tail[i+2] != 0x7b {
+			continue
+		}
+		size := int(binary.LittleEndian.Uint16(tail[i+5:]))
+		if size < 7 || i+size > len(tail) || len(tail)-(i+size) > 7 { // 7: EARC_REVSPACE
+			continue
+		}
+		h := tail[i : i+size]
+		if uint16(crc32.ChecksumIEEE(h[2:])) != binary.LittleEndian.Uint16(h) {
+			continue
+		}
+		flags := binary.LittleEndian.Uint16(h[3:])
+		if flags&0x0008 == 0 {
+			return 0, false
+		}
+		at := 7
+		if flags&0x0002 != 0 {
+			at += 4
+		}
+		if at+2 > size {
+			return 0, false
+		}
+		return int(binary.LittleEndian.Uint16(h[at:])), true
+	}
+	return 0, false
 }

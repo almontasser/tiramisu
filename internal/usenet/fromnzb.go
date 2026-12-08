@@ -20,7 +20,7 @@ import (
 // alike, and a wrong guess would pass every check and play garbage. name is the release's name,
 // given to a video posted under a random one.
 func FromNZB(ctx context.Context, ss Servers, files []NZBFile, name string) (*Release, error) {
-	return fromNZB(ctx, ss.Part, files, name)
+	return fromNZB(withParallel(ctx, ss.Parallel()), ss.Part, files, name)
 }
 
 // posted is one file of an NZB that may hold the release, with its first article.
@@ -111,7 +111,7 @@ func fromNZB(ctx context.Context, fetch fetcher, files []NZBFile, name string) (
 	heads := map[string]Part{}
 	var mu sync.Mutex
 	errs := make([]error, len(cand))
-	sem := make(chan struct{}, 8)
+	sem := make(chan struct{}, parallelOf(ctx))
 	var wg sync.WaitGroup
 	for i := range cand {
 		wg.Add(1)
@@ -191,18 +191,9 @@ func rarSet(ctx context.Context, fetch fetcher, rars []posted) (*Release, error)
 		func(p posted) string { return p.head.Name },
 		func(p posted) string { return p.subject },
 	} {
-		order, ok := volumeOrder(rars, pick)
-		if !ok {
-			continue
+		if order, ok := volumeOrder(rars, pick); ok {
+			return buildOrdered(ctx, fetch, order)
 		}
-		vols := make([]NZBFile, len(order))
-		names := make([]string, len(order))
-		for i, p := range order {
-			vols[i] = p.file
-			// build compares the name with the article's own: give it that one.
-			names[i] = p.name()
-		}
-		return build(ctx, fetch, vols, names)
 	}
 	sets := map[string]bool{}
 	for _, p := range rars {
@@ -213,7 +204,102 @@ func rarSet(ctx context.Context, fetch fetcher, rars []posted) (*Release, error)
 	if len(sets) > 1 {
 		return nil, fmt.Errorf("usenet: the NZB holds %d RAR sets, not one (a pack)", len(sets))
 	}
+	// Named at random: the volumes' own headers may still number them.
+	if order, ok := headerOrder(ctx, fetch, rars); ok {
+		return buildOrdered(ctx, fetch, order)
+	}
 	return nil, fmt.Errorf("usenet: the %d RAR volumes are named at random, so their order is unknown", len(rars))
+}
+
+func buildOrdered(ctx context.Context, fetch fetcher, order []posted) (*Release, error) {
+	vols := make([]NZBFile, len(order))
+	names := make([]string, len(order))
+	for i, p := range order {
+		vols[i] = p.file
+		// build compares the name with the article's own: give it that one.
+		names[i] = p.name()
+	}
+	return build(ctx, fetch, vols, names)
+}
+
+// lastPart checks that an article is a file's last.
+func lastPart(p Part) error {
+	if p.End != p.Size {
+		return fmt.Errorf("usenet: a last article holds bytes %d-%d of %d (%w)", p.Begin, p.End, p.Size, ErrStrayArticle)
+	}
+	return nil
+}
+
+// headerOrder orders volumes named at random by the number each one's headers give: a RAR5
+// volume's main header, already read; a RAR4 volume's end-of-archive block, in its last
+// article. Every volume must give one, the same format, and the numbers must run without a
+// gap or a repeat (two sets numbered alike are refused, not mixed). Whether numbering starts
+// at 0 or 1 does not matter: only the order is used.
+func headerOrder(ctx context.Context, fetch fetcher, rars []posted) ([]posted, bool) {
+	if len(rars) == 0 {
+		return nil, false
+	}
+	rar5 := bytes.HasPrefix(rars[0].head.Data, rar5Sig)
+	nums := make([]int, len(rars))
+	oks := make([]bool, len(rars))
+	sem := make(chan struct{}, parallelOf(ctx))
+	var wg sync.WaitGroup
+	for i, p := range rars {
+		if bytes.HasPrefix(p.head.Data, rar5Sig) != rar5 {
+			return nil, false
+		}
+		if rar5 {
+			nums[i], oks[i] = rar5VolumeNumber(p.head.Data)
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			ids := p.file.IDs
+			last := p.head
+			if len(ids) > 1 {
+				var err error
+				if last, err = fetch(withWant(ctx, lastPart), ids[len(ids)-1]); err != nil {
+					return
+				}
+			}
+			if nums[i], oks[i] = rar4VolumeNumber(last.Data); oks[i] || len(ids) < 2 {
+				return
+			}
+			// The block may begin in the article before the last.
+			prev := p.head
+			if len(ids) > 2 {
+				var err error
+				if prev, err = fetch(ctx, ids[len(ids)-2]); err != nil {
+					return
+				}
+			}
+			nums[i], oks[i] = rar4VolumeNumber(append(append([]byte(nil), prev.Data...), last.Data...))
+		}()
+	}
+	wg.Wait()
+	type placed struct {
+		n int
+		p posted
+	}
+	out := make([]placed, len(rars))
+	for i, p := range rars {
+		if !oks[i] {
+			return nil, false
+		}
+		out[i] = placed{nums[i], p}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].n < out[j].n })
+	order := make([]posted, len(out))
+	for i, o := range out {
+		if o.n != out[0].n+i {
+			return nil, false
+		}
+		order[i] = o.p
+	}
+	return order, true
 }
 
 // volumeOrder sorts the volumes by the place their names give, when the names are one set's

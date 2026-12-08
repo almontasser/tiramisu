@@ -228,6 +228,31 @@ type meterKey struct{}
 
 type wantKey struct{}
 
+type parallelKey struct{}
+
+// Parallel is how many articles filing asks the servers for at once (first articles, volume
+// tails and the article sample): half the first server's connection cap, so filing leaves the
+// other half to playback, and never fewer than 8 (the earlier fixed count).
+func (ss Servers) Parallel() int {
+	if len(ss) == 0 {
+		return 8
+	}
+	return max(8, cap(ss[0].slots)/2)
+}
+
+// withParallel has filing, within ctx, ask the servers for n articles at once.
+func withParallel(ctx context.Context, n int) context.Context {
+	return context.WithValue(ctx, parallelKey{}, n)
+}
+
+// parallelOf is withParallel's n, 8 when unset (tests, a fetcher without servers).
+func parallelOf(ctx context.Context) int {
+	if n, ok := ctx.Value(parallelKey{}).(int); ok && n > 0 {
+		return n
+	}
+	return 8
+}
+
 // withWant has Servers.Part, within ctx, check each server's decoded article with want: one
 // that fails it makes way for the next server, as a part that fails to decode does. Servers
 // have been seen to serve another file's article under a release's message-ID (one server
