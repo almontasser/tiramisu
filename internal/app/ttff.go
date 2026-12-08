@@ -317,7 +317,7 @@ func (s *TTFFSession) reportSwarmVerdict() {
 	if bridge.ReachabilityOutcome == nil || s.hash == "" {
 		return
 	}
-	// An Easynews post is listed but not served until it is converted: its failed reads say
+	// An Easynews post is listed but never served (the health job replaces it): its failed reads say
 	// nothing about the release, and condemning it would have the reaper drop its stubs.
 	if usenetStore.Parked(s.hash) {
 		return
