@@ -77,7 +77,7 @@ func startUsenet() {
 	}
 	switch {
 	case len(servers) > 0:
-		logger.Printf("[Usenet] NNTP: %s; %d release(s) filed, %d Easynews post(s) not served until converted", servers, len(refs)-parked, parked)
+		logger.Printf("[Usenet] NNTP: %s; %d release(s) filed, %d Easynews post(s) parked until the health job replaces them", servers, len(refs)-parked, parked)
 	case len(refs) > 0:
 		logger.Printf("[Usenet] WARNING: USENET_SERVER_1 unset: %d filed release(s) cannot play", len(refs))
 	}
