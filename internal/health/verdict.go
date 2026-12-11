@@ -108,6 +108,8 @@ func judge(hash string, in verdictInputs) Finding {
 			f.Verdict, f.Reason = Dead, "an Easynews post this build cannot serve"
 		case in.histories[hash] != nil && usenetDead(in.histories[hash].Reads):
 			f.Verdict, f.Reason = Dead, "its last two reads failed"
+		case in.histories[hash] != nil && checksFailed(in.histories[hash].Checks):
+			f.Verdict, f.Reason = Dead, "its last two article checks found an article on no server"
 		}
 	default:
 		if hh := in.histories[hash]; hh != nil && len(hh.Scrapes) > 0 {

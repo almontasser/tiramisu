@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"path"
 	"strings"
 	"sync"
@@ -279,9 +280,6 @@ func (r *Release) article(ctx context.Context, fetch fetcher, vol, seg int) ([]b
 // if any is on no server: a hole stops playback, and a set taken down in part is usually
 // missing far more than the sample finds.
 func (r *Release) Check(ctx context.Context, ss Servers, perVolume, percent int) error {
-	if _, set := ctx.Value(parallelKey{}).(int); !set {
-		ctx = withParallel(ctx, ss.Parallel())
-	}
 	var ids []string
 	for _, v := range r.Volumes {
 		n := len(v.IDs)
@@ -290,6 +288,61 @@ func (r *Release) Check(ctx context.Context, ss Servers, perVolume, percent int)
 			ids = append(ids, v.IDs[i])
 		}
 		ids = append(ids, v.IDs[n-1])
+	}
+	return CheckArticles(ctx, ss, ids)
+}
+
+// Sample is AltMount's health-check sample of the release's articles (javi11/altmount at
+// 874e247, internal/usenet/validation.go:345-400): per posted file, the first 3 articles
+// (where a takedown shows first) and the last 2 (an upload cut short), and random ones
+// between them up to max(articles*percent/100, 5); every article at 100 or more.
+func (r *Release) Sample(percent int, rnd *rand.Rand) []string {
+	var ids []string
+	for _, v := range r.Volumes {
+		ids = append(ids, sampleIDs(v.IDs, percent, rnd)...)
+	}
+	return ids
+}
+
+func sampleIDs(all []string, percent int, rnd *rand.Rand) []string {
+	n := len(all)
+	if percent >= 100 || n <= sampleHead+sampleTail {
+		return append([]string{}, all...)
+	}
+	picked := map[int]bool{}
+	for i := range sampleHead {
+		picked[i] = true
+	}
+	for i := n - sampleTail; i < n; i++ {
+		picked[i] = true
+	}
+	want := max(n*percent/100, sampleMin)
+	middle := n - sampleHead - sampleTail
+	for _, i := range rnd.Perm(middle)[:min(want, middle)] {
+		picked[sampleHead+i] = true
+	}
+	out := make([]string, 0, len(picked))
+	for i := range n {
+		if picked[i] {
+			out = append(out, all[i])
+		}
+	}
+	return out
+}
+
+// AltMount's sample shape (validation.go:345-400): first and last articles, and at least
+// sampleMin between them.
+const (
+	sampleHead = 3
+	sampleTail = 2
+	sampleMin  = 5
+)
+
+// CheckArticles asks the servers for each article (STAT), filing's parallel count at a time,
+// and fails if any is on no server.
+func CheckArticles(ctx context.Context, ss Servers, ids []string) error {
+	if _, set := ctx.Value(parallelKey{}).(int); !set {
+		ctx = withParallel(ctx, ss.Parallel())
 	}
 	// One article on no server is enough to refuse, so the first stops the rest: a set taken
 	// down in part would otherwise wait on every slow server for every missing article.

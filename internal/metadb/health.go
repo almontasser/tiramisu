@@ -38,7 +38,42 @@ func (d *DB) execHealthSchema() error {
 		return err
 	}
 	_, _ = d.db.Exec(`INSERT OR IGNORE INTO schema_version (version, description) VALUES (1006, 'add audio_tracks')`)
+	if _, err := d.db.Exec(releaseChecksSchema); err != nil {
+		return err
+	}
+	_, _ = d.db.Exec(`INSERT OR IGNORE INTO schema_version (version, description) VALUES (1007, 'add release_checks')`)
 	return nil
+}
+
+// release_checks keeps the health job's article checks of each filed Usenet release (a STAT
+// sample, AltMount's health check): ok when every sampled article was on a server. Apart from
+// release_health's reads, so a tail read that arrives never hides a check that found a hole.
+// The last KeepReads of a release are kept.
+const releaseChecksSchema = `
+CREATE TABLE IF NOT EXISTS release_checks (
+    hash TEXT    NOT NULL,
+    at   INTEGER NOT NULL,
+    ok   INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_release_checks ON release_checks(hash, at);`
+
+// AddCheck stores one article check of a Usenet release and keeps its last KeepReads.
+func (d *DB) AddCheck(hash string, at time.Time, ok bool) error {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	hash = strings.ToLower(hash)
+	if _, err := tx.Exec(`INSERT INTO release_checks (hash, at, ok) VALUES (?, ?, ?)`, hash, at.Unix(), ok); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM release_checks WHERE hash = ? AND rowid NOT IN
+		(SELECT rowid FROM release_checks WHERE hash = ? ORDER BY at DESC, rowid DESC LIMIT ?)`,
+		hash, hash, KeepReads); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // release_health keeps what the health job measured of each filed release: a tracker scrape
@@ -73,6 +108,7 @@ type HealthPoint struct {
 type HealthHistory struct {
 	Scrapes []HealthPoint
 	Reads   []HealthPoint
+	Checks  []HealthPoint // release_checks: a Usenet release's article checks
 }
 
 // ScrapeCount is one hash's answer from the trackers.
@@ -159,6 +195,31 @@ func (d *DB) PruneHealth(keep map[string]bool) (int, error) {
 			return 0, err
 		}
 	}
+	// The article checks of releases no longer filed go too.
+	crow, err := tx.Query(`SELECT DISTINCT hash FROM release_checks`)
+	if err != nil {
+		return 0, err
+	}
+	var goneChecks []string
+	for crow.Next() {
+		var h string
+		if err := crow.Scan(&h); err != nil {
+			crow.Close()
+			return 0, err
+		}
+		if !keep[h] {
+			goneChecks = append(goneChecks, h)
+		}
+	}
+	crow.Close()
+	if err := crow.Err(); err != nil {
+		return 0, err
+	}
+	for _, h := range goneChecks {
+		if _, err := tx.Exec(`DELETE FROM release_checks WHERE hash = ?`, h); err != nil {
+			return 0, err
+		}
+	}
 	return len(gone), tx.Commit()
 }
 
@@ -187,7 +248,29 @@ func (d *DB) HealthHistories() (map[string]*HealthHistory, error) {
 			hh.Scrapes = append(hh.Scrapes, p)
 		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	crows, err := d.reader().Query(`SELECT hash, at, ok FROM release_checks ORDER BY hash, at, rowid`)
+	if err != nil {
+		return nil, err
+	}
+	defer crows.Close()
+	for crows.Next() {
+		var h string
+		var p HealthPoint
+		if err := crows.Scan(&h, &p.At, &p.OK); err != nil {
+			return nil, err
+		}
+		hh := out[h]
+		if hh == nil {
+			hh = &HealthHistory{}
+			out[h] = hh
+		}
+		hh.Checks = append(hh.Checks, p)
+	}
+	return out, crows.Err()
 }
 
 // change_budget holds per-day counters of what the health job and the syncs changed in the

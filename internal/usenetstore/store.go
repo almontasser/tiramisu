@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sort"
@@ -85,9 +86,10 @@ type Entry struct {
 
 // Ref is a listed release.
 type Ref struct {
-	ID   string
-	Name string // file name
-	Size int64
+	ID    string
+	Name  string // file name
+	Size  int64
+	Filed time.Time // when it was filed; zero for a converted Easynews post
 }
 
 // cacheBytes is how much decoded article data the releases share in RAM.
@@ -107,6 +109,7 @@ type Store struct {
 	// layout and read are usenet's in production; tests replace them to run without servers.
 	layout func(ctx context.Context, files []usenet.NZBFile, name string) (*usenet.Release, error)
 	read   func(ctx context.Context, r *usenet.Release, off, length int64, w io.Writer) error
+	check  func(ctx context.Context, ids []string) error
 
 	layoutNeedsServers bool
 
@@ -145,6 +148,12 @@ func Open(stateDir string, ss usenet.Servers, fetchNZB func(ctx context.Context,
 			return nil, err
 		}
 		return rel, nil
+	}
+	s.check = func(ctx context.Context, ids []string) error {
+		if len(s.ss) == 0 {
+			return fmt.Errorf("usenet: no NNTP server is set (USENET_SERVER_1)")
+		}
+		return usenet.CheckArticles(ctx, s.ss, ids)
 	}
 	s.read = func(ctx context.Context, r *usenet.Release, off, length int64, w io.Writer) error {
 		if len(s.ss) == 0 {
@@ -322,9 +331,28 @@ func (s *Store) Info(id string) (Ref, bool) {
 		return Ref{ID: id, Name: rec.item.Filename + rec.item.Ext, Size: rec.item.Size}, true
 	}
 	if e, ok := s.filed[id]; ok {
-		return Ref{ID: id, Name: e.Name + e.Ext, Size: e.Size}, true
+		return Ref{ID: id, Name: e.Name + e.Ext, Size: e.Size, Filed: e.Filed}, true
 	}
 	return Ref{}, false
+}
+
+// CheckSample asks the servers whether a sample of a filed release's articles still exists
+// (usenet.Release.Sample at percent; STAT, no download): nil when every one does. The error
+// wraps usenet.ErrNoArticle only when an article is on no server; any other error says
+// nothing about the release (a server that did not answer, a layout not readable).
+func (s *Store) CheckSample(ctx context.Context, id string, percent int, rnd *rand.Rand) error {
+	if s == nil {
+		return ErrNotServed
+	}
+	id = strings.ToLower(id)
+	if !s.Listed(id) || s.Parked(id) {
+		return ErrNotServed
+	}
+	r, err := s.release(id)
+	if err != nil {
+		return err
+	}
+	return s.check(ctx, r.Sample(percent, rnd))
 }
 
 // nzbChecksPerVolume and nzbCheckPercent are the article sample filing asks the servers for,

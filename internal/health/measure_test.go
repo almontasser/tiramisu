@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"path/filepath"
 	"strings"
@@ -234,14 +235,29 @@ type fakeStore struct {
 	missing map[string]bool
 	down    map[string]bool
 	hook    func(id string) // the store's own missing-article hook
+	holedAt map[string]bool // checks find a hole, reads (of the tail) arrive
+	filed   time.Time       // every release's filing time (zero: old)
 	reads   []string
+	checks  []string
 	mu      sync.Mutex
 }
 
 func (s *fakeStore) Listed(id string) bool { return s.ids[id] }
 func (s *fakeStore) Parked(id string) bool { return s.parked[id] }
 func (s *fakeStore) Info(id string) (usenetstore.Ref, bool) {
-	return usenetstore.Ref{ID: id, Size: 1 << 30}, s.ids[id]
+	return usenetstore.Ref{ID: id, Size: 1 << 30, Filed: s.filed}, s.ids[id]
+}
+func (s *fakeStore) CheckSample(ctx context.Context, id string, percent int, rnd *rand.Rand) error {
+	s.mu.Lock()
+	s.checks = append(s.checks, id)
+	s.mu.Unlock()
+	switch {
+	case s.missing[id], s.holedAt[id]:
+		return fmt.Errorf("check: %w", usenet.ErrNoArticle)
+	case s.down[id]:
+		return errors.New("dial tcp: connection refused")
+	}
+	return nil
 }
 func (s *fakeStore) Serve(id string) usenetstore.Reader {
 	if !s.ids[id] {

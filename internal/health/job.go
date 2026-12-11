@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sort"
@@ -44,6 +45,8 @@ type UsenetReleases interface {
 	Parked(id string) bool
 	Info(id string) (usenetstore.Ref, bool)
 	Serve(id string) usenetstore.Reader
+	// CheckSample asks the servers for a sample of a release's articles (checkUsenet).
+	CheckSample(ctx context.Context, id string, percent int, rnd *rand.Rand) error
 }
 
 // Deps are the job's ways into the rest of Tiramisu.
@@ -255,7 +258,13 @@ func (j *Job) runOnce(ctx context.Context, cfg Config) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	return j.act(ctx, cfg, m)
+	err = j.act(ctx, cfg, m)
+	// Last: the first run checks every Usenet release, and what a check finds condemns a
+	// release only on the next run's verdicts (two failed checks).
+	if ctx.Err() == nil {
+		j.checkUsenet(ctx, m)
+	}
+	return err
 }
 
 // SetVideoSizes gives the job Jellyfin's video sizes for the backfill.
