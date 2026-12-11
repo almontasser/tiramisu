@@ -325,7 +325,18 @@ func TestTVSyncAsksUsenetOnlyForSeasonsLackingSomething(t *testing.T) {
 	if len(gate.seasons) != 2 {
 		t.Errorf("an unhealthy episode does not open its season to Usenet: %+v", gate)
 	}
+	SetHealthSource(nil)
+
+	// A health job search (its upgrade pass) asks Usenet for a complete, healthy season too.
+	e.hp = &tvHealthPass{}
+	if gate, _ = e.usenetGateFor(ctx, tmdb.TVShow{ID: 1}, details, key, 1, 1, map[int]bool{}); gate.off || len(gate.seasons) != 1 || gate.seasons[0] != 1 {
+		t.Errorf("a health search of a complete season does not reach Usenet: %+v", gate)
+	}
 	e.usenet = func(bool) bool { return false }
+	if gate, _ = e.usenetGateFor(ctx, tmdb.TVShow{ID: 1}, details, key, 1, 2, map[int]bool{}); !gate.off {
+		t.Errorf("usenet.tv off for a health search: %+v", gate)
+	}
+	e.hp = nil
 	if gate, _ = e.usenetGateFor(ctx, tmdb.TVShow{ID: 1}, details, key, 1, 2, map[int]bool{}); !gate.off {
 		t.Errorf("usenet.tv off: %+v", gate)
 	}

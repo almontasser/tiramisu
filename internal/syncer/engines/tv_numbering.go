@@ -467,8 +467,9 @@ func dailyShowType(t string) bool { return t == "Talk Show" || t == "News" }
 // None when Usenet is off for the show (usenet.tv or usenet.anime, prowlarr.usenet). A daily
 // show gets the episodes aired since its last Usenet search, none on the first one (no
 // backfill, owner decision 6); any other show the seasons with absent episodes (fewer rows
-// than aired, a dead one counting as absent) or episodes the health job marks unhealthy. The
-// daily state comes back for recordDaily; nil for a show Usenet is off for.
+// than aired, a dead one counting as absent) or episodes the health job marks unhealthy, and
+// every season a health job search asks for (its replacements and upgrades). The daily state
+// comes back for recordDaily; nil for a show Usenet is off for.
 func (e *TVGoEngine) usenetGateFor(ctx context.Context, show tmdb.TVShow, details *tmdb.TVDetail, showKey string, start, end int, skip map[int]bool) (usenetGate, *dailyState) {
 	if e.usenet == nil || !e.prowlarr.UsenetOn() || !e.usenet(e.isAnimeShow(show)) {
 		return usenetGate{off: true}, nil
@@ -524,7 +525,9 @@ func (e *TVGoEngine) usenetGateFor(ctx context.Context, show tmdb.TVShow, detail
 		if skip[s] {
 			continue
 		}
-		if e.seasonRows(showKey, s) < aired[s] || len(unhealthyEpisodes(showKey, s)) > 0 {
+		// The health job asks for the seasons it searches: its upgrades are complete, healthy
+		// seasons, and without Usenet they would compare torrents alone.
+		if e.hp != nil || e.seasonRows(showKey, s) < aired[s] || len(unhealthyEpisodes(showKey, s)) > 0 {
 			want = append(want, s)
 		}
 	}
