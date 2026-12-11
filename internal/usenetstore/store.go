@@ -352,7 +352,8 @@ func (s *Store) CheckSample(ctx context.Context, id string, percent int, rnd *ra
 	if err != nil {
 		return err
 	}
-	return s.check(ctx, r.Sample(percent, rnd))
+	// Hours of checks a run: half the connections, the rest stay for playback.
+	return s.check(usenet.WithParallel(ctx, s.ss.Background()), r.Sample(percent, rnd))
 }
 
 // nzbChecksPerVolume and nzbCheckPercent are the article sample filing asks the servers for,

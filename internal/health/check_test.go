@@ -66,7 +66,7 @@ func TestCheckDue(t *testing.T) {
 
 // A run checks the Usenet releases due: a check that found a hole is stored failed, a server
 // that did not answer stores nothing, a parked post is not checked. Two failed checks make the
-// release dead, even when its tail reads keep arriving.
+// release holed (replaced, never by a dub, never dropped), even when its tail reads keep arriving.
 func TestArticleChecksCondemnAfterTwoFailures(t *testing.T) {
 	db := testDB(t)
 	ok, holed, down, parked := hashN(1), hashN(2), hashN(3), hashN(4)
@@ -116,8 +116,8 @@ func TestArticleChecksCondemnAfterTwoFailures(t *testing.T) {
 			t.Error("a parked post was checked")
 		}
 	}
-	if f := judge(holed, verdictInputs{histories: hh, usenet: st.Listed}); f.Verdict != Dead {
-		t.Errorf("two failed checks: verdict %q; want dead", f.Verdict)
+	if f := judge(holed, verdictInputs{histories: hh, usenet: st.Listed}); f.Verdict != Holed {
+		t.Errorf("two failed checks: verdict %q; want holed", f.Verdict)
 	}
 	if f := judge(ok, verdictInputs{histories: hh, usenet: st.Listed}); f.Verdict != "" {
 		t.Errorf("a whole release: verdict %q", f.Verdict)
@@ -194,5 +194,12 @@ func TestProbeRotation(t *testing.T) {
 	}
 	if v := j.Source().Verdict(tors[1]); v == Slow {
 		t.Errorf("a slow probe gave a verdict: %q", v)
+	}
+}
+
+// A holed release is replaced like a slow one: unhealthy, but never a dub's or a drop's.
+func TestHoledIsNotDead(t *testing.T) {
+	if !Holed.unhealthy() || Holed.rank() != Slow.rank() || workRank(Holed, true) == workRank(Dead, true) {
+		t.Errorf("holed: unhealthy %v, rank %d (slow %d)", Holed.unhealthy(), Holed.rank(), Slow.rank())
 	}
 }

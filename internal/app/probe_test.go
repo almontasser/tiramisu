@@ -66,6 +66,8 @@ func TestSpeedProbeJudgesAsPlaybackIs(t *testing.T) {
 			return 100 * time.Millisecond
 		}, ""},
 		{"a swarm under the bitrate", func(int) time.Duration { return 1200 * time.Millisecond }, "reads waited"},
+		{"a swarm under the bitrate, off the grace's beat", func(int) time.Duration { return 1300 * time.Millisecond }, "reads waited"},
+		{"a swarm just at the bitrate", func(int) time.Duration { return 1050 * time.Millisecond }, ""},
 		{"one long wait past the grace", func(i int) time.Duration {
 			if i == 65 {
 				return 30 * time.Second

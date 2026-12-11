@@ -19,7 +19,7 @@ type ProbeResult struct {
 }
 
 // probeTorrents plays ProbesPerRun filed torrents for a couple of minutes each, the ones
-// never probed first, then the longest since their last probe, readWorkers at a time, and
+// played lately first, then never probed, then the longest since their last probe, readWorkers at a time, and
 // stores what each found. Log only for now: a probe is no verdict, so nothing is replaced on
 // its word until its verdicts were compared with real playback.
 func (j *Job) probeTorrents(ctx context.Context, cfg Config, m *measured) {
@@ -45,7 +45,12 @@ func (j *Job) probeTorrents(ctx context.Context, cfg Config, m *measured) {
 		}
 		hashes = append(hashes, h)
 	}
+	// Played in the last 14 days first: those have a playback verdict to set the probe's
+	// against. Then never probed, then the longest since a probe.
 	sort.Slice(hashes, func(a, b int) bool {
+		if pa, pb := m.played[hashes[a]], m.played[hashes[b]]; pa != pb {
+			return pa
+		}
 		x, y := last[hashes[a]], last[hashes[b]]
 		if x != y {
 			return x < y

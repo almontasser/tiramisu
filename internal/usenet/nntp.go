@@ -240,6 +240,19 @@ func (ss Servers) Parallel() int {
 	return max(8, cap(ss[0].slots)/2)
 }
 
+// Background is how many articles a background check (the health job's, which runs for hours)
+// asks for at once: half the first server's connections, so playback keeps the other half.
+// Parallel's floor of 8 is for filing, which holds them for seconds.
+func (ss Servers) Background() int {
+	if len(ss) == 0 {
+		return 4
+	}
+	return max(1, cap(ss[0].slots)/2)
+}
+
+// WithParallel has the article checks within ctx ask the servers for n articles at once.
+func WithParallel(ctx context.Context, n int) context.Context { return withParallel(ctx, n) }
+
 // withParallel has filing, within ctx, ask the servers for n articles at once.
 func withParallel(ctx context.Context, n int) context.Context {
 	return context.WithValue(ctx, parallelKey{}, n)

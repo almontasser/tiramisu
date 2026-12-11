@@ -191,7 +191,7 @@ func (j *Job) Run(ctx context.Context) error {
 	lr := LastRun{Started: j.d.Now(), DryRun: cfg.DryRun}
 	j.logf("Starting the health run (dry run %v)", cfg.DryRun)
 
-	err := j.runOnce(ctx, cfg)
+	m, err := j.runOnce(ctx, cfg)
 	j.logMu.Lock()
 	lr.Summary = append([]string{}, j.lines...)
 	j.logMu.Unlock()
@@ -205,7 +205,17 @@ func (j *Job) Run(ctx context.Context) error {
 			lr.Summary = append(lr.Summary, line)
 		}
 	}
+	// Saved before the checks and probes, which take hours: a restart in them is no missed
+	// run, so it brings no catch-up run with a second round of replacements.
 	j.saveLast(lr)
+	if m != nil && ctx.Err() == nil {
+		j.tail(ctx, cfg, m)
+		j.logMu.Lock()
+		lr.Summary = append([]string{}, j.lines...)
+		j.logMu.Unlock()
+		lr.Finished = j.d.Now()
+		j.saveLast(lr)
+	}
 	return err
 }
 
@@ -254,31 +264,31 @@ type measured struct {
 	histories map[string]*metadb.HealthHistory
 }
 
-func (j *Job) runOnce(ctx context.Context, cfg Config) error {
+func (j *Job) runOnce(ctx context.Context, cfg Config) (*measured, error) {
 	m, err := j.measure(ctx, cfg)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	j.source.set(m)
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
-	err = j.act(ctx, cfg, m)
-	// Last: the first run checks every Usenet release, and what a check finds condemns a
-	// release only on the next run's verdicts (two failed checks). The probes take minutes
-	// each and change nothing yet.
-	// The Usenet checks and the torrent probes use different servers: they run together.
-	if ctx.Err() == nil {
-		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			j.probeTorrents(ctx, cfg, m)
-		}()
-		j.checkUsenet(ctx, m)
-		wg.Wait()
-	}
-	return err
+	return m, j.act(ctx, cfg, m)
+}
+
+// tail runs after the run is saved: the Usenet article checks (the first run checks every
+// release; what a check finds condemns a release only on the next run's verdicts, two failed
+// checks) and the torrent probes (minutes each, changing nothing yet). They use different
+// servers, so they run together.
+func (j *Job) tail(ctx context.Context, cfg Config, m *measured) {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		j.probeTorrents(ctx, cfg, m)
+	}()
+	j.checkUsenet(ctx, m)
+	wg.Wait()
 }
 
 // SetVideoSizes gives the job Jellyfin's video sizes for the backfill.

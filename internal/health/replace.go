@@ -114,7 +114,7 @@ func (j *Job) act(ctx context.Context, cfg Config, m *measured) error {
 	}
 	var owned []string
 	for h, f := range m.findings {
-		if f.Verdict == Dead || f.Verdict == Thin {
+		if f.Verdict == Dead || f.Verdict == Thin || f.Verdict == Holed {
 			w.unusable[h] = true
 		}
 		if f.Verdict.unhealthy() {

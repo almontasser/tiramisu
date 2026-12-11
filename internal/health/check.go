@@ -136,8 +136,14 @@ func (j *Job) checkUsenet(ctx context.Context, m *measured) {
 			j.logf("WARNING: could not store the check of %s: %v", w.id[:8], err)
 		}
 	}
-	j.summary("article checks: %d of %d Usenet releases due, %d checked in %s, %d with an article on no server, %d without an answer",
-		len(work), len(m.usenet), checked, time.Since(start).Round(time.Second), failed, unknown)
+	holed := 0
+	for _, f := range m.findings {
+		if f.Verdict == Holed {
+			holed++
+		}
+	}
+	j.summary("article checks: %d of %d Usenet releases due, %d checked in %s, %d with an article on no server, %d without an answer; %d holed (two failed checks)",
+		len(work), len(m.usenet), checked, time.Since(start).Round(time.Second), failed, unknown, holed)
 }
 
 // checksFailed is the Usenet dead rule for article checks, as usenetDead is for reads: the

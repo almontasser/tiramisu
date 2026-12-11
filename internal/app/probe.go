@@ -46,8 +46,9 @@ func speedProbe(read probeReader, sleep func(context.Context, time.Duration) err
 		chunk := make([]byte, b)
 		off := max(0, size/2/(1<<20)*(1<<20))
 		start := now()
-		end := start.Add(playbackGrace + slowJudgeSpan)
-		for t := start; t.Before(end); t = now() {
+		// Until a whole slowJudgeSpan past the grace is judged: a read straddling the grace's
+		// end would otherwise leave the span short and the waiting share unjudged.
+		for t := start; res.Late < slowJudgeSpan; t = now() {
 			late := t.Sub(start) >= playbackGrace
 			// Past the grace, one wait over slowStall is a verdict: the read stops there.
 			limit := probeStartTimeout

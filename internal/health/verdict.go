@@ -18,6 +18,9 @@ const (
 	Thin Verdict = "thin"
 	// Slow: slow in real playback on two days of the last 14, and neither dead nor thin.
 	Slow Verdict = "slow"
+	// Holed: a Usenet release whose last two article checks each found an article on no server.
+	// It mostly plays, so it is replaced like a slow release: never by a dub, never dropped.
+	Holed Verdict = "holed"
 	// Low: at most 2 seeders in the latest scrape only, not yet confirmed. Not unhealthy: a
 	// failed read of its middle counts as a failure instead.
 	Low Verdict = "low"
@@ -28,7 +31,7 @@ func (v Verdict) rank() int {
 	switch v {
 	case Dead:
 		return 0
-	case Slow:
+	case Slow, Holed:
 		return 1
 	case Thin:
 		return 2
@@ -37,7 +40,7 @@ func (v Verdict) rank() int {
 }
 
 // unhealthy is what replacement is for.
-func (v Verdict) unhealthy() bool { return v == Dead || v == Thin || v == Slow }
+func (v Verdict) unhealthy() bool { return v == Dead || v == Thin || v == Slow || v == Holed }
 
 // From swarm-health.py: CONFIRM_AFTER and THIN.
 const (
@@ -109,7 +112,7 @@ func judge(hash string, in verdictInputs) Finding {
 		case in.histories[hash] != nil && usenetDead(in.histories[hash].Reads):
 			f.Verdict, f.Reason = Dead, "its last two reads failed"
 		case in.histories[hash] != nil && checksFailed(in.histories[hash].Checks):
-			f.Verdict, f.Reason = Dead, "its last two article checks found an article on no server"
+			f.Verdict, f.Reason = Holed, "its last two article checks found an article on no server"
 		}
 	default:
 		if hh := in.histories[hash]; hh != nil && len(hh.Scrapes) > 0 {
