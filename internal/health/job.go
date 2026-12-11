@@ -35,6 +35,8 @@ type Config struct {
 	BadHashesFile string
 	// UpgradeSeasonsPerRun bounds the seasons the upgrade pass searches a run.
 	UpgradeSeasonsPerRun int
+	// ProbesPerRun is how many filed torrents a run speed-probes (probeTorrents); 0 none.
+	ProbesPerRun int
 	// Caps are the daily caps of change_budget, shared with the syncs.
 	Caps metadb.BudgetCaps
 }
@@ -56,6 +58,9 @@ type Deps struct {
 	// Library lists the stubs of a tree: "movie", "tv" or "anime" (library.Manager.List).
 	Library func(kind string) ([]library.Item, error)
 	Usenet  UsenetReleases
+	// ProbeSpeed plays a torrent file at its bitrate for a couple of minutes (the app's
+	// speedProbe); nil: no probes.
+	ProbeSpeed func(ctx context.Context, hash string, fileID int, size int64) (ProbeResult, error)
 	// ReadRange reads a torrent file in-process (the bridge's ReadRange).
 	ReadRange func(ctx context.Context, hash string, fileID int, off int64, p []byte) (int, error)
 	// Playing reports a release with an open playback session.
@@ -260,9 +265,18 @@ func (j *Job) runOnce(ctx context.Context, cfg Config) error {
 	}
 	err = j.act(ctx, cfg, m)
 	// Last: the first run checks every Usenet release, and what a check finds condemns a
-	// release only on the next run's verdicts (two failed checks).
+	// release only on the next run's verdicts (two failed checks). The probes take minutes
+	// each and change nothing yet.
+	// The Usenet checks and the torrent probes use different servers: they run together.
 	if ctx.Err() == nil {
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			j.probeTorrents(ctx, cfg, m)
+		}()
 		j.checkUsenet(ctx, m)
+		wg.Wait()
 	}
 	return err
 }

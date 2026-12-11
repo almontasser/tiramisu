@@ -33,6 +33,10 @@ func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager], tv *engi
 	if nativeBridge != nil {
 		reader = nativeBridge.ReadRange
 	}
+	var probe func(ctx context.Context, hash string, fileID int, size int64) (health.ProbeResult, error)
+	if reader != nil {
+		probe = speedProbe(reader, sleepCtx, time.Now)
+	}
 	j := health.New(health.Deps{
 		DB:     stateDB,
 		Config: func() health.Config { return healthConfig(gc().Health, gc().ChangeBudget) },
@@ -43,13 +47,14 @@ func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager], tv *engi
 			}
 			return m.List(kind)
 		},
-		Usenet:    usenetStore,
-		ReadRange: reader,
-		Playing:   ttffActiveByHash,
-		Now:       time.Now,
-		Out:       out,
-		TV:        tv,
-		Movies:    movies,
+		Usenet:     usenetStore,
+		ReadRange:  reader,
+		ProbeSpeed: probe,
+		Playing:    ttffActiveByHash,
+		Now:        time.Now,
+		Out:        out,
+		TV:         tv,
+		Movies:     movies,
 	})
 	if jellyfinReporter != nil {
 		j.SetVideoSizes(jellyfinReporter.VideoSizes)
@@ -78,6 +83,7 @@ func healthConfig(c config.HealthConfig, b config.ChangeBudgetConfig) health.Con
 		BadHashesFile:        c.BadHashesFile,
 		Caps:                 metadb.BudgetCaps(b),
 		UpgradeSeasonsPerRun: c.UpgradeSeasonsPerRun,
+		ProbesPerRun:         c.ProbesPerRun,
 	}
 }
 

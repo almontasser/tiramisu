@@ -3,6 +3,9 @@ package health
 import (
 	"bytes"
 	"context"
+	"fmt"
+	"sort"
+	"sync"
 	"testing"
 	"time"
 
@@ -142,5 +145,54 @@ func TestChecksAreKeptAndPruned(t *testing.T) {
 	}
 	if hh, _ = db.HealthHistories(); hh[h] != nil {
 		t.Errorf("the checks of a release gone stayed: %+v", hh[h])
+	}
+}
+
+// A run probes ProbesPerRun torrents, never probed first, and stores what each found; Usenet
+// releases are never probed, and a probe changes no verdict.
+func TestProbeRotation(t *testing.T) {
+	db := testDB(t)
+	tors := []string{hashN(11), hashN(12), hashN(13)}
+	nntp := hashN(14)
+	st := &fakeStore{ids: map[string]bool{nntp: true}}
+	var items []library.Item
+	for i, h := range append(append([]string{}, tors...), nntp) {
+		items = append(items, library.Item{Path: "/m/tv/Show (2020)/Season.01/Show_S01E0" + string(rune('1'+i)) + "_y.mkv", Hash: h, Size: 1 << 30})
+	}
+	var mu sync.Mutex
+	var probed []string
+	c := &clock{now: time.Unix(1_800_000_000, 0)}
+	var out bytes.Buffer
+	j := New(Deps{DB: db, Config: func() Config { return Config{DryRun: true, ProbesPerRun: 2} },
+		Library: func(kind string) ([]library.Item, error) {
+			if kind == "tv" {
+				return items, nil
+			}
+			return nil, nil
+		},
+		Usenet: st, Now: c.Now, Out: &out,
+		ProbeSpeed: func(ctx context.Context, hash string, fileID int, size int64) (ProbeResult, error) {
+			mu.Lock()
+			probed = append(probed, hash)
+			mu.Unlock()
+			return ProbeResult{Slow: "reads waited 20% of the time", Bitrate: 1 << 20}, nil
+		}})
+	j.scrapeWait = testScrapeWait
+	if err := db.AddProbe(tors[0], c.now.Add(-day), "", 1<<20, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(probed)
+	if want := []string{tors[1], tors[2]}; fmt.Sprint(probed) != fmt.Sprint(want) {
+		t.Errorf("probed %v; want the two never probed %v", probed, want)
+	}
+	last, _ := db.LastProbes()
+	if last[tors[1]] == 0 || last[nntp] != 0 {
+		t.Errorf("stored probes %v", last)
+	}
+	if v := j.Source().Verdict(tors[1]); v == Slow {
+		t.Errorf("a slow probe gave a verdict: %q", v)
 	}
 }

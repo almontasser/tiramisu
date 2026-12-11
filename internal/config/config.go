@@ -612,7 +612,7 @@ func defaults() Config {
 
 		Usenet: UsenetConfig{Movies: true, TV: true, Anime: true},
 
-		Health: HealthConfig{DryRun: true, LowReadsPerRun: 60, UpgradeSeasonsPerRun: 200},
+		Health: HealthConfig{DryRun: true, LowReadsPerRun: 60, UpgradeSeasonsPerRun: 200, ProbesPerRun: 200},
 		// Owner decision 9 and release-selection.md, "Caps": guards against a bug or bad data
 		// swapping the library, not a pace.
 		ChangeBudget: ChangeBudgetConfig{Episodes: 2000, Films: 200, UpgradeEpisodes: 2000, UpgradeFilms: 200},
@@ -846,6 +846,9 @@ type HealthConfig struct {
 	// UpgradeSeasonsPerRun is how many seasons the upgrade pass searches a run, the lowest
 	// average stored score first (release-selection.md, "Caps": 200). 0 searches none.
 	UpgradeSeasonsPerRun int `json:"upgrade_seasons_per_run"`
+	// ProbesPerRun is how many filed torrents a run plays for two minutes at their bitrate,
+	// judged as a playback is (owner, 2026-12-11: 200). Logged and stored only. 0 none.
+	ProbesPerRun int `json:"probes_per_run"`
 }
 
 // ChangeBudgetConfig is the daily change_budget's caps. 0 allows no change of that kind.

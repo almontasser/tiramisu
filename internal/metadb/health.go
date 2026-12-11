@@ -42,7 +42,64 @@ func (d *DB) execHealthSchema() error {
 		return err
 	}
 	_, _ = d.db.Exec(`INSERT OR IGNORE INTO schema_version (version, description) VALUES (1007, 'add release_checks')`)
+	if _, err := d.db.Exec(releaseProbesSchema); err != nil {
+		return err
+	}
+	_, _ = d.db.Exec(`INSERT OR IGNORE INTO schema_version (version, description) VALUES (1008, 'add release_probes')`)
 	return nil
+}
+
+// release_probes keeps the health job's speed probes of filed torrents: slow is why the probe
+// would have been a slow playback (” when not), with the film's bitrate (bytes/s), the
+// waiting past the grace and its longest wait (ms). The last KeepReads of a release are kept.
+const releaseProbesSchema = `
+CREATE TABLE IF NOT EXISTS release_probes (
+    hash       TEXT    NOT NULL,
+    at         INTEGER NOT NULL,
+    slow       TEXT    NOT NULL DEFAULT '',
+    bitrate    INTEGER NOT NULL DEFAULT 0,
+    waited_ms  INTEGER NOT NULL DEFAULT 0,
+    longest_ms INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_release_probes ON release_probes(hash, at);`
+
+// AddProbe stores one speed probe of a torrent and keeps its last KeepReads.
+func (d *DB) AddProbe(hash string, at time.Time, slow string, bitrate int64, waited, longest time.Duration) error {
+	tx, err := d.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	hash = strings.ToLower(hash)
+	if _, err := tx.Exec(`INSERT INTO release_probes (hash, at, slow, bitrate, waited_ms, longest_ms) VALUES (?, ?, ?, ?, ?, ?)`,
+		hash, at.Unix(), slow, bitrate, waited.Milliseconds(), longest.Milliseconds()); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM release_probes WHERE hash = ? AND rowid NOT IN
+		(SELECT rowid FROM release_probes WHERE hash = ? ORDER BY at DESC, rowid DESC LIMIT ?)`,
+		hash, hash, KeepReads); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// LastProbes returns when each torrent was last probed (Unix seconds).
+func (d *DB) LastProbes() (map[string]int64, error) {
+	rows, err := d.reader().Query(`SELECT hash, MAX(at) FROM release_probes GROUP BY hash`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var h string
+		var at int64
+		if err := rows.Scan(&h, &at); err != nil {
+			return nil, err
+		}
+		out[h] = at
+	}
+	return out, rows.Err()
 }
 
 // release_checks keeps the health job's article checks of each filed Usenet release (a STAT
@@ -195,8 +252,8 @@ func (d *DB) PruneHealth(keep map[string]bool) (int, error) {
 			return 0, err
 		}
 	}
-	// The article checks of releases no longer filed go too.
-	crow, err := tx.Query(`SELECT DISTINCT hash FROM release_checks`)
+	// The article checks and speed probes of releases no longer filed go too.
+	crow, err := tx.Query(`SELECT DISTINCT hash FROM release_checks UNION SELECT DISTINCT hash FROM release_probes`)
 	if err != nil {
 		return 0, err
 	}
@@ -217,6 +274,9 @@ func (d *DB) PruneHealth(keep map[string]bool) (int, error) {
 	}
 	for _, h := range goneChecks {
 		if _, err := tx.Exec(`DELETE FROM release_checks WHERE hash = ?`, h); err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(`DELETE FROM release_probes WHERE hash = ?`, h); err != nil {
 			return 0, err
 		}
 	}
