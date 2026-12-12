@@ -21,7 +21,7 @@ import (
 // carries the hash; it records the torrents removed.
 type fakeTorrents struct {
 	mu      sync.Mutex
-	files   map[string]FileStat
+	files   map[string][]FileStat
 	removed []string
 }
 
@@ -42,7 +42,7 @@ func (f *fakeTorrents) Info(_ context.Context, hash string) (*TorrentStats, erro
 	if !ok {
 		return nil, errors.New("unknown torrent")
 	}
-	return &TorrentStats{Hash: hash, FileStats: []FileStat{fs}}, nil
+	return &TorrentStats{Hash: hash, FileStats: fs}, nil
 }
 func (f *fakeTorrents) Remove(_ context.Context, hash string) error {
 	f.mu.Lock()
@@ -99,10 +99,10 @@ func healthTVTorrents(t *testing.T, torrents, nntp []map[string]any) (*HealthTV,
 		names[usenetID(it["guid"].(string))] = it["title"].(string)
 	}
 	store := &scriptedUsenet{names: names, errs: map[string]error{}, filed: map[string]bool{usenetID("inc"): true}}
-	tor := &fakeTorrents{files: map[string]FileStat{}}
+	tor := &fakeTorrents{files: map[string][]FileStat{}}
 	for _, it := range torrents {
 		h := it["infoHash"].(string)
-		tor.files[h] = FileStat{ID: 1, Path: it["title"].(string) + ".mkv", Length: 2 << 30}
+		tor.files[h] = []FileStat{{ID: 1, Path: it["title"].(string) + ".mkv", Length: 2 << 30}}
 	}
 	e := p12TVSync(t, p)
 	e.tmdb = tmdb.NewClient("k")
@@ -233,9 +233,9 @@ func healthFilm(t *testing.T, torrents []map[string]any) (*HealthMovies, *fakeTo
 	old := filepath.Join(dir, "Film_2020_1080p_abcdef12.mkv")
 	os.WriteFile(old, []byte(`{"url":"http://stub/stream?link=abcdef1200000000000000000000000000000000&index=1&play","imdb":"tt1"}`), 0o644)
 	e := p12MovieSync(t, p, &scriptedUsenet{names: map[string]string{}, errs: map[string]error{}}, dir)
-	tor := &fakeTorrents{files: map[string]FileStat{}}
+	tor := &fakeTorrents{files: map[string][]FileStat{}}
 	for _, it := range torrents {
-		tor.files[it["infoHash"].(string)] = FileStat{ID: 1, Path: it["title"].(string) + ".mkv", Length: 8 << 30}
+		tor.files[it["infoHash"].(string)] = []FileStat{{ID: 1, Path: it["title"].(string) + ".mkv", Length: 8 << 30}}
 	}
 	e.gostorm = NewGoStormClient(tor, "http://stub")
 	h := &HealthMovies{e: e}
@@ -388,5 +388,56 @@ func TestMovieSyncProbeGate(t *testing.T) {
 	}
 	if got := filmHashes(t, dir); len(got) != 1 || got[0] != torrentHash(1) {
 		t.Fatalf("filed %v; want the best slow one", got)
+	}
+}
+
+// The incident's shape, a season pack its probe finds slow: the sync files the fast single of
+// the one episode it covers and the slow pack only for the episodes nothing else serves, with
+// one probe for the pack and none for the fallback. The pack is not left added in between.
+func TestSlowPackSync(t *testing.T) {
+	items := []map[string]any{
+		torrentItem(1, "Show.S01.1080p.WEB.h264-SLOW", 16),
+		torrentItem(2, "Show.S01E01.720p.WEB.h264-FAST", 1),
+	}
+	files := map[string][]FileStat{
+		torrentHash(1): episodeFiles("Show.S01E%02d.1080p.WEB.h264-SLOW.mkv", 1, 2, 3, 4, 5, 6, 7, 8),
+		torrentHash(2): episodeFiles("Show.S01E%02d.720p.WEB.h264-FAST.mkv", 1),
+	}
+	e, _, _ := langShowEngine(t, items, files)
+	e.weights.Res720p = 100
+	calls := withProbe(t, map[string]bool{torrentHash(1): true})
+	e.processShow(context.Background(), tmdb.TVShow{ID: 1, Name: "Show", FirstAirDate: "2020-01-01"}, 1)
+	for ep := 1; ep <= 8; ep++ {
+		want := torrentHash(1)
+		if ep == 1 {
+			want = torrentHash(2)
+		}
+		if got := strings.ToLower(e.registry[library.EpisodeKey("Show", "2020-01-01", 1, ep)].Hash); got != want {
+			t.Errorf("E%02d filed from %q; want %q", ep, got, want)
+		}
+	}
+	if fmt.Sprint(*calls) != fmt.Sprint([]string{torrentHash(1), torrentHash(2)}) {
+		t.Errorf("probes %v; want the pack once, then the single", *calls)
+	}
+}
+
+// A health pass never swaps a live episode for a season pack its probe found slow.
+func TestSlowPackHealthKeepsLiveEpisode(t *testing.T) {
+	torrents := []map[string]any{torrentItem(1, "Show.S01.1080p.WEB.h264-SLOW", 16)}
+	h, tor, _, key, path := healthTVTorrents(t, torrents, nil)
+	tor.files[torrentHash(1)] = episodeFiles("Show.S01E%02d.1080p.WEB.h264-SLOW.mkv", 1, 2, 3)
+	calls := withProbe(t, map[string]bool{torrentHash(1): true})
+	res, err := h.Season(context.Background(), replaceReq(key, path, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Replaced) != 0 || strings.ToLower(h.e.registry[key].Hash) != usenetID("inc") {
+		t.Fatalf("replaced %v: E01 is %s", res.Replaced, h.e.registry[key].Hash)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Errorf("the live stub went: %v", err)
+	}
+	if len(*calls) != 1 {
+		t.Errorf("probes %v; want the pack once", *calls)
 	}
 }
