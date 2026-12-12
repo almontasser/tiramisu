@@ -2,6 +2,7 @@ package health
 
 import (
 	"context"
+	"math"
 	"path/filepath"
 	"sort"
 	"time"
@@ -56,12 +57,47 @@ func probeStrike(rows []metadb.ProbeRow) bool {
 	return n >= 1 && c[n-1].Slow != "" && (n < 2 || c[n-2].Slow == "")
 }
 
+// Probe priorities, first to last (probeTier).
+const (
+	tierStrike    = iota // slow in its last counted probe, not yet confirmed or cleared
+	tierFiledSlow        // filed though its filing probe was slow: every candidate was
+	tierSuspect          // no counted probe, but slow once in playback or in a probe from before
+	tierNever            // never probed at all
+	tierProbed           // the rest, longest since its last probe first
+)
+
+// probeTier is where a torrent stands in the probe order, from its probes oldest first and
+// whether a playback of it was slow lately.
+func probeTier(rows []metadb.ProbeRow, slowOnce bool) int {
+	switch {
+	case probeStrike(rows):
+		return tierStrike
+	case len(countedProbes(rows)) > 0:
+		return tierProbed
+	case len(rows) > 0 && rows[len(rows)-1].Source == metadb.ProbeFiling && rows[len(rows)-1].Slow != "":
+		return tierFiledSlow
+	case slowOnce:
+		return tierSuspect
+	}
+	for _, p := range rows {
+		if p.Slow != "" {
+			return tierSuspect // slow in a probe that does not count (4 at a time)
+		}
+	}
+	if len(rows) == 0 {
+		return tierNever
+	}
+	return tierProbed
+}
+
 // probeTorrents plays ProbesPerRun filed torrents for a couple of minutes each, one at a time,
-// and stores what each found (release_probes). The torrents whose last probe was slow come
-// first: a probe that found a torrent slow is repeated in the next run, and a torrent slow in
-// two in a row is slow on the next run's verdicts (judge), which the replacement pass acts on
-// within its probe caps. Then the ones played lately, then never probed, then the longest
-// since their last probe.
+// and stores what each found (release_probes). Each torrent is probed once, whatever number
+// of episodes it serves. A probe that found a torrent slow is repeated first in the next run,
+// and a torrent slow in two in a row is slow on the next run's verdicts (judge), which the
+// replacement pass acts on within its probe caps. The order (probeTier): those strikes, then
+// torrents filed though slow, then those a playback or an old probe found slow once, then the
+// ones never probed (season packs first, then the fewest seeders), then the longest since
+// their last probe.
 func (j *Job) probeTorrents(ctx context.Context, cfg Config, m *measured) {
 	if j.d.ProbeSpeed == nil || cfg.ProbesPerRun <= 0 {
 		return
@@ -91,14 +127,35 @@ func (j *Job) probeTorrents(ctx context.Context, cfg Config, m *measured) {
 		}
 		hashes = append(hashes, h)
 	}
+	tier := map[string]int{}
 	strike := map[string]bool{}
 	for _, h := range hashes {
-		strike[h] = probeStrike(hist[h])
+		tier[h] = probeTier(hist[h], m.slowOnce[h])
+		strike[h] = tier[h] == tierStrike
+	}
+	// seeders: the latest scrape's, none last.
+	seeders := func(h string) int {
+		if hh := m.histories[h]; hh != nil && len(hh.Scrapes) > 0 {
+			return hh.Scrapes[len(hh.Scrapes)-1].Seeders
+		}
+		return math.MaxInt
 	}
 	sort.Slice(hashes, func(a, b int) bool {
 		ha, hb := hashes[a], hashes[b]
-		if strike[ha] != strike[hb] {
-			return strike[ha]
+		if tier[ha] != tier[hb] {
+			return tier[ha] < tier[hb]
+		}
+		if tier[ha] == tierNever {
+			// A season pack serves many episodes: one probe answers for all of them.
+			if pa, pb := len(m.byHash[ha]) > 1, len(m.byHash[hb]) > 1; pa != pb {
+				return pa
+			}
+			if sa, sb := seeders(ha), seeders(hb); sa != sb {
+				return sa < sb
+			}
+			if ea, eb := len(m.byHash[ha]), len(m.byHash[hb]); ea != eb {
+				return ea > eb
+			}
 		}
 		if pa, pb := m.played[ha], m.played[hb]; pa != pb {
 			return pa

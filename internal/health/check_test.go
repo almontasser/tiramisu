@@ -306,3 +306,62 @@ func TestHoledIsNotDead(t *testing.T) {
 		t.Errorf("holed: unhealthy %v, rank %d (slow %d)", Holed.unhealthy(), Holed.rank(), Slow.rank())
 	}
 }
+
+// The probe order: the strike, then a torrent filed though slow, then one slow once in
+// playback, then the never probed (season packs first, then the fewest seeders), then the rest
+// by their last probe. A pack is probed once for all its episodes.
+func TestProbeOrder(t *testing.T) {
+	db := testDB(t)
+	c := &clock{now: time.Unix(1_800_000_000, 0)}
+	var (
+		items  []library.Item
+		strike = hashN(31) // slow in its last counted probe
+		filed  = hashN(32) // filed though its filing probe was slow
+		played = hashN(33) // slow once in playback (b9266f45's case)
+		pack   = hashN(34) // a season pack never probed, many seeders
+		few    = hashN(35) // a single never probed, few seeders
+		many   = hashN(36) // a single never probed, many seeders
+		old    = hashN(37) // probed fast in a counted probe
+	)
+	ep := 0
+	add := func(h string, n int) {
+		for i := 0; i < n; i++ {
+			ep++
+			items = append(items, library.Item{Path: fmt.Sprintf("/m/tv/Show (2020)/Season.01/Show_S01E%02d_y.mkv", ep), Hash: h, Size: 1 << 30})
+		}
+	}
+	for _, h := range []string{strike, filed, played, few, many, old} {
+		add(h, 1)
+	}
+	add(pack, 3)
+	db.AddScrapes(c.now.Add(-day), map[string]metadb.ScrapeCount{
+		strike: {Seeders: 40}, filed: {Seeders: 40}, played: {Seeders: 22}, pack: {Seeders: 90},
+		few: {Seeders: 5}, many: {Seeders: 60}, old: {Seeders: 40},
+	})
+	db.AddProbe(metadb.ProbeRow{Hash: strike, At: c.now.Add(-day).Unix(), Slow: "a read gave up", Bitrate: 1, Workers: ProbeWorkers, Source: metadb.ProbeRun})
+	db.AddProbe(metadb.ProbeRow{Hash: filed, At: c.now.Add(-day).Unix(), Slow: "a read gave up", Bitrate: 1, Workers: ProbeWorkers, Source: metadb.ProbeFiling})
+	db.AddProbe(metadb.ProbeRow{Hash: old, At: c.now.Add(-2 * day).Unix(), Bitrate: 1, Workers: ProbeWorkers, Source: metadb.ProbeRun})
+	db.RecordPlayback(played, true, 24971, c.now.Add(-day))
+
+	var probed []string
+	j := New(Deps{DB: db, Config: func() Config { return Config{DryRun: true, ProbesPerRun: 10} },
+		Library: func(kind string) ([]library.Item, error) {
+			if kind == "tv" {
+				return items, nil
+			}
+			return nil, nil
+		},
+		Now: c.Now,
+		ProbeSpeed: func(ctx context.Context, hash string, fileID int, size int64) (ProbeResult, error) {
+			probed = append(probed, hash)
+			return ProbeResult{Bitrate: 1 << 20}, nil
+		}})
+	j.scrapeWait = testScrapeWait
+	if err := j.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{strike, filed, played, pack, few, many, old}
+	if fmt.Sprint(probed) != fmt.Sprint(want) {
+		t.Errorf("probed %v\nwant   %v", probed, want)
+	}
+}

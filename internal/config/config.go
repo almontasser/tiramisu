@@ -851,7 +851,10 @@ type HealthConfig struct {
 	// judged as a playback is (owner, 2026-12-11: 200), one at a time: 200 take about seven
 	// hours. A torrent probed slow is probed again first in the next run; slow in two in a
 	// row, it is replaced like a release slow in playback, within tv.max_upgrades_per_run
-	// episodes and movies.max_upgrades_per_run films a run. 0 none.
+	// episodes and movies.max_upgrades_per_run films a run. Then come torrents filed though
+	// their filing probe was slow, those slow once in playback, and the ones never probed:
+	// season packs first, then the fewest seeders. Each torrent is probed once, whatever
+	// number of episodes it serves. 0 none.
 	ProbesPerRun int `json:"probes_per_run"`
 	// FilingProbes speed-probes a torrent before the syncs, searches and the health job file
 	// it, one at a time (two minutes or more each): a slow one is passed over for the next

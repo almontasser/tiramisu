@@ -71,7 +71,17 @@ func (d *DB) SlowReleases(since time.Time) ([]ReleasePlayback, error) {
 
 // PlayedSince lists the releases with a real playback that ended at or after since.
 func (d *DB) PlayedSince(since time.Time) (map[string]bool, error) {
-	rows, err := d.reader().Query(`SELECT lower(hash) FROM release_playback WHERE last_session >= ?`, since.Unix())
+	return d.hashesSince(`SELECT lower(hash) FROM release_playback WHERE last_session >= ?`, since)
+}
+
+// SlowOnceSince lists the releases with a slow playback session at or after since: one is
+// enough, where a verdict needs two days (SlowReleases).
+func (d *DB) SlowOnceSince(since time.Time) (map[string]bool, error) {
+	return d.hashesSince(`SELECT lower(hash) FROM release_playback WHERE last_slow >= ?`, since)
+}
+
+func (d *DB) hashesSince(query string, since time.Time) (map[string]bool, error) {
+	rows, err := d.reader().Query(query, since.Unix())
 	if err != nil {
 		return nil, err
 	}

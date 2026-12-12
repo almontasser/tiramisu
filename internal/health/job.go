@@ -268,6 +268,7 @@ type measured struct {
 	byHash    map[string][]row
 	findings  map[string]Finding
 	played    map[string]bool // played in the last 14 days
+	slowOnce  map[string]bool // slow in one playback session of the last 14 days
 	usenet    map[string]bool
 	histories map[string]*metadb.HealthHistory
 }
@@ -351,7 +352,7 @@ func (j *Job) measure(ctx context.Context, cfg Config) (*measured, error) {
 	if err != nil {
 		return nil, err
 	}
-	m.played = in.played
+	m.played, m.slowOnce = in.played, in.slowOnce
 	m.histories = in.histories
 	for h := range m.byHash {
 		if f := judge(h, in.verdictInputs); f.Verdict != "" {
@@ -376,7 +377,8 @@ func (j *Job) measure(ctx context.Context, cfg Config) (*measured, error) {
 // inputs reads what verdicts rest on besides the scrapes and reads.
 type inputs struct {
 	verdictInputs
-	played map[string]bool
+	played   map[string]bool
+	slowOnce map[string]bool
 }
 
 func (j *Job) inputs(now time.Time) (inputs, error) {
@@ -404,6 +406,9 @@ func (j *Job) inputs(now time.Time) (inputs, error) {
 	}
 	if in.played, err = j.d.DB.PlayedSince(now.Add(-slowWindow)); err != nil {
 		return in, fmt.Errorf("read the playbacks: %w", err)
+	}
+	if in.slowOnce, err = j.d.DB.SlowOnceSince(now.Add(-slowWindow)); err != nil {
+		return in, fmt.Errorf("read the slow playbacks: %w", err)
 	}
 	if in.probes, err = j.d.DB.ProbeHistories(); err != nil {
 		return in, fmt.Errorf("read the speed probes: %w", err)
