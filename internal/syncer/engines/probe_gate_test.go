@@ -307,3 +307,86 @@ func TestFilmProbeGate(t *testing.T) {
 	}
 	_ = dir
 }
+
+// The syncs probe a torrent before they file it too: a slow one is passed over for the next
+// candidate, and an absent episode takes the best slow one when every candidate is slow.
+func TestSyncFilesOnlyAFastTorrent(t *testing.T) {
+	items := []map[string]any{
+		torrentItem(1, "Show.S01E01.1080p.WEB.h264-SLOW", 2),
+		torrentItem(2, "Show.S01E01.720p.WEB.h264-FAST", 1),
+	}
+	files := map[string][]FileStat{
+		torrentHash(1): episodeFiles("Show.S01E%02d.1080p.WEB.h264-SLOW.mkv", 1),
+		torrentHash(2): episodeFiles("Show.S01E%02d.720p.WEB.h264-FAST.mkv", 1),
+	}
+	show := tmdb.TVShow{ID: 1, Name: "Show", FirstAirDate: "2020-01-01"}
+	key := library.EpisodeKey("Show", "2020-01-01", 1, 1)
+
+	e, _, _ := langShowEngine(t, items, files)
+	e.weights.Res720p = 100
+	calls := withProbe(t, map[string]bool{torrentHash(1): true})
+	e.processShow(context.Background(), show, 1)
+	if got := strings.ToLower(e.registry[key].Hash); got != torrentHash(2) {
+		t.Fatalf("filed %q (probes %v); want the fast one", got, *calls)
+	}
+
+	e, _, _ = langShowEngine(t, items, files)
+	e.weights.Res720p = 100
+	calls = withProbe(t, map[string]bool{torrentHash(1): true, torrentHash(2): true})
+	e.processShow(context.Background(), show, 1)
+	if got := strings.ToLower(e.registry[key].Hash); got != torrentHash(1) {
+		t.Fatalf("every candidate slow: filed %q (probes %v); want the best slow one", got, *calls)
+	}
+	if len(*calls) != 2 {
+		t.Errorf("probes %v; want each candidate once, none for the fallback", *calls)
+	}
+}
+
+// A season pack is probed once, not once per episode it files.
+func TestPackProbedOnce(t *testing.T) {
+	items := []map[string]any{torrentItem(1, "Show.S01.1080p.WEB.h264-GRP", 16)}
+	files := map[string][]FileStat{
+		torrentHash(1): episodeFiles("Show.S01E%02d.1080p.WEB.h264-GRP.mkv", 1, 2, 3, 4, 5, 6, 7, 8),
+	}
+	e, _, _ := langShowEngine(t, items, files)
+	calls := withProbe(t, nil)
+	e.processShow(context.Background(), tmdb.TVShow{ID: 1, Name: "Show", FirstAirDate: "2020-01-01"}, 1)
+	filed := 0
+	for _, ent := range e.registry {
+		if strings.EqualFold(ent.Hash, torrentHash(1)) {
+			filed++
+		}
+	}
+	if filed != 8 || len(*calls) != 1 {
+		t.Fatalf("%d episodes filed with %d probes (%v); want 8 with one", filed, len(*calls), *calls)
+	}
+}
+
+// The movie sync never swaps a film that plays for a torrent its probe found slow; an absent
+// film takes the best slow one.
+func TestMovieSyncProbeGate(t *testing.T) {
+	torrents := []map[string]any{
+		torrentItem(1, "Film.2020.1080p.BluRay.x264-SLOW", 8),
+		torrentItem(2, "Film.2020.1080p.WEB-DL.x264-SLOWER", 7),
+	}
+	all := map[string]bool{torrentHash(1): true, torrentHash(2): true}
+
+	h, _, dir, old := healthFilm(t, torrents)
+	withProbe(t, all)
+	if h.e.evaluateTitle(context.Background(), "tt1", "Film", "2020", 2020, movieFile{path: old, hash: "abcdef12"}, map[string]bool{}) {
+		t.Fatal("a film that plays was upgraded to a slow torrent")
+	}
+	if got := filmHashes(t, dir); len(got) != 1 || !strings.HasPrefix(got[0], "abcdef12") {
+		t.Fatalf("stubs %v; want the old one alone", got)
+	}
+
+	h, _, dir, old = healthFilm(t, torrents)
+	os.Remove(old)
+	withProbe(t, all)
+	if !h.e.evaluateTitle(context.Background(), "tt1", "Film", "2020", 2020, movieFile{}, map[string]bool{}) {
+		t.Fatal("an absent film with only slow candidates got nothing")
+	}
+	if got := filmHashes(t, dir); len(got) != 1 || got[0] != torrentHash(1) {
+		t.Fatalf("filed %v; want the best slow one", got)
+	}
+}

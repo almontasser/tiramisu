@@ -613,7 +613,7 @@ func defaults() Config {
 
 		Usenet: UsenetConfig{Movies: true, TV: true, Anime: true},
 
-		Health: HealthConfig{DryRun: true, LowReadsPerRun: 60, UpgradeSeasonsPerRun: 200, ProbesPerRun: 200},
+		Health: HealthConfig{DryRun: true, LowReadsPerRun: 60, UpgradeSeasonsPerRun: 200, ProbesPerRun: 200, FilingProbes: true},
 		// Owner decision 9 and release-selection.md, "Caps": guards against a bug or bad data
 		// swapping the library, not a pace.
 		ChangeBudget: ChangeBudgetConfig{Episodes: 2000, Films: 200, UpgradeEpisodes: 2000, UpgradeFilms: 200},
@@ -853,6 +853,12 @@ type HealthConfig struct {
 	// row, it is replaced like a release slow in playback, within tv.max_upgrades_per_run
 	// episodes and movies.max_upgrades_per_run films a run. 0 none.
 	ProbesPerRun int `json:"probes_per_run"`
+	// FilingProbes speed-probes a torrent before the syncs, searches and the health job file
+	// it, one at a time (two minutes or more each): a slow one is passed over for the next
+	// candidate, and filed only when every candidate is slow and the title has no live release.
+	// A hand add (add_release) is filed either way, with a warning when slow. Default true;
+	// false files every torrent unprobed, as before.
+	FilingProbes bool `json:"filing_probes"`
 }
 
 // ChangeBudgetConfig is the daily change_budget's caps. 0 allows no change of that kind.

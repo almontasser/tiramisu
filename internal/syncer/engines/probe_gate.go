@@ -48,9 +48,10 @@ type slowCand struct {
 // probeGate reports whether a TV candidate's torrent may be filed: a Usenet release always (it
 // is no swarm), a torrent once a speed probe of the file about to be filed found it fast enough
 // to play. A slow one is kept for the fallback; a probe with no verdict files it, as a playback
-// with no bitrate is judged by nothing either. For the health job's passes.
+// with no bitrate is judged by nothing either. The syncs, the feed, Find missing and the health
+// job's passes all file through it.
 func (e *TVGoEngine) probeGate(ctx context.Context, stream TVStream, magnet, hash string, f FileStat) bool {
-	if e.probeOff || stream.Source == "usenet" || e.hp == nil {
+	if e.probeOff || stream.Source == "usenet" {
 		return true
 	}
 	slow, err := probeCandidate(ctx, hash, f.ID, f.Length)
@@ -96,6 +97,13 @@ func (e *TVGoEngine) fileSlowCandidates(ctx context.Context, showName, showIMDB,
 	return created
 }
 
+// ProbeFiled is the speed probe of a torrent filed by hand (add_release): why it would be a slow
+// playback, "" when it would not; an error when it judged nothing. Its probe is stored like a
+// candidate's, so a slow one is probed again first by the health job.
+func ProbeFiled(ctx context.Context, hash string, fileID int, size int64) (string, error) {
+	return probeCandidate(ctx, hash, fileID, size)
+}
+
 // usenetFirst puts the Usenet candidates first, keeping each kind's order: the health job's
 // replacement of a release its speed probes found slow tries the releases no swarm serves
 // before the torrents, each of which must pass a probe of its own.
@@ -132,9 +140,9 @@ func (e *MovieGoEngine) slowAllowed(imdbID string, present bool) bool {
 }
 
 // probeFilm reports why a film candidate's torrent would be a slow playback, "" when it may be
-// filed: always for a Usenet release, and for any candidate outside the health job's passes.
+// filed: always for a Usenet release, and when the probe judged nothing.
 func (e *MovieGoEngine) probeFilm(ctx context.Context, c MovieStream, hash string, f FileStat) string {
-	if c.Source == "usenet" || e.hp == nil {
+	if c.Source == "usenet" {
 		return ""
 	}
 	slow, err := probeCandidate(ctx, hash, f.ID, f.Length)

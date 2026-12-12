@@ -179,6 +179,8 @@ func (e *WatchlistGoEngine) Run(ctx context.Context) error {
 
 		mkvCreated := false
 		tried := make(map[string]bool, len(candidates))
+		// held is the best candidate a speed probe found slow: filed only when no other is.
+		var held *watchHeld
 		for _, candidate := range candidates {
 			infoHash, src, ok := fetchRelease(ctx, e.prowlarr, candidate.InfoHash, item.Title, candidate.DownloadURL, e.logger.Printf)
 			if !ok || tried[infoHash] {
@@ -228,6 +230,17 @@ func (e *WatchlistGoEngine) Run(ctx context.Context) error {
 				continue
 			}
 
+			// A torrent is filed once a speed probe found it fast enough to play.
+			if slow, _ := probeCandidate(ctx, hash, bestFile.ID, bestFile.Length); slow != "" {
+				e.logger.Printf("[WatchlistSync] %s: %s probed slow (%s): the next candidate is tried", item.Title, hash[:min(8, len(hash))], slow)
+				if held == nil {
+					held = &watchHeld{title: candidate.Title, hash: hash, magnet: magnet, file: *bestFile}
+				} else {
+					_, _ = e.dropTorrent(ctx, hash)
+				}
+				continue
+			}
+
 			mkvPath, err := e.createMKV(hash, candidate.Title, bestFile.ID, bestFile.Length, magnet, item.IMDBID, item.Title, item.Year)
 			if err != nil || mkvPath == "" {
 				// No stub came of it: the torrent goes unless something else cites it.
@@ -238,6 +251,21 @@ func (e *WatchlistGoEngine) Run(ctx context.Context) error {
 			added++
 			mkvCreated = true
 			break
+		}
+		// Every candidate was slow: the film is absent, so it takes the best of them rather
+		// than nothing; its slow probe is stored, so the health job probes it again first.
+		if held != nil {
+			if !mkvCreated {
+				if p, err := e.createMKV(held.hash, held.title, held.file.ID, held.file.Length, held.magnet, item.IMDBID, item.Title, item.Year); err == nil && p != "" {
+					e.logger.Printf("[WatchlistSync] %s: filed %s though its speed probe was slow: no other candidate was fast enough", item.Title, held.hash[:min(8, len(held.hash))])
+					added++
+					mkvCreated = true
+				} else {
+					_, _ = e.dropTorrent(ctx, held.hash)
+				}
+			} else {
+				_, _ = e.dropTorrent(ctx, held.hash)
+			}
 		}
 
 		if !mkvCreated {
@@ -255,6 +283,12 @@ func (e *WatchlistGoEngine) Run(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// watchHeld is a watchlist candidate a speed probe found slow, kept added for the fallback.
+type watchHeld struct {
+	title, hash, magnet string
+	file                FileStat
 }
 
 // withoutBlacklisted drops the streams whose info hash is blacklisted.

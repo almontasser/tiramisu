@@ -284,6 +284,12 @@ func (e *TVGoEngine) feedFileShow(ctx context.Context, show tmdb.TVShow, streams
 
 	e.lockedSeasons, e.absoluteOnly = map[int]bool{}, map[int]int{}
 	e.triedHashes = map[string]bool{}
+	e.slowCands = nil
+	// An episode every release of which probed slow takes the best of them rather than nothing
+	// (it is absent: the feed files nothing else).
+	defer func() {
+		e.stats.EpisodesCreated += e.fileSlowCandidates(ctx, name, ids.IMDb, e.showDir(show), show.FirstAirDate, ref.titles)
+	}()
 	e.unresolvedSeasons, e.resolvedSeasons = map[int]bool{}, map[int]bool{}
 	folder := filepath.Base(library.ShowDir(e.showDir(show), name, show.FirstAirDate))
 	checked := map[int]bool{}

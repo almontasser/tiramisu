@@ -70,8 +70,9 @@ func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager], tv *engi
 		// sync and the film upgrades).
 		engines.SetVideoSizes(jellyfinReporter.VideoSizes)
 	}
-	// The filing gate: a torrent candidate of the health job's passes is filed once a speed probe
-	// found it fast enough to play.
+	// The filing gate: a torrent candidate of the syncs, the TV feed, Find missing or the health
+	// job's passes is filed once a speed probe found it fast enough to play; add_release files
+	// the user's choice and warns when its probe is slow (health.filing_probes).
 	if probe != nil {
 		since := func() time.Time {
 			if lr, ok := j.Last(); ok {
@@ -79,7 +80,8 @@ func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager], tv *engi
 			}
 			return time.Now() // no run known: no probe is recent enough to answer for a torrent
 		}
-		engines.SetCandidateProbe(candidateProbe(probe, stateDB, since, usenetStore.Listed, time.Now))
+		on := func() bool { return gc().Health.FilingProbes }
+		engines.SetCandidateProbe(candidateProbe(probe, stateDB, on, since, usenetStore.Listed, time.Now))
 	}
 	engines.SetHealthSource(j.Source())
 	// Without a state DB there is no budget to keep: the syncs change as upstream does.

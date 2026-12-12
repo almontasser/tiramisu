@@ -122,15 +122,22 @@ func oneAtATime(p probeFunc) probeFunc {
 // errNotTorrent: a Usenet release is no swarm, so it has no speed probe.
 var errNotTorrent = errors.New("a Usenet release, not a torrent")
 
-// candidateProbe is the filing gate's probe (engines.SetCandidateProbe), and the hand add's: a
+// errProbesOff: health.filing_probes is off, so candidates are filed unprobed.
+var errProbesOff = errors.New("filing probes are off")
+
+// candidateProbe is the filing gate's probe (engines.SetCandidateProbe), and the hand add's,
+// while on says health.filing_probes is on: a
 // torrent probed since the last health run started is answered by that probe; any other is
 // probed (one at a time, with the health job's) and the probe stored as a filing probe, which
 // the health job reads to probe a release filed slow again first. Stored, an unfiled
 // candidate's probe lasts until the next run prunes the probes of releases not filed, so a
 // slow candidate is probed again at most once between two runs.
-func candidateProbe(probe probeFunc, db *metadb.DB, since func() time.Time, usenet func(string) bool, now func() time.Time) func(ctx context.Context, hash string, fileID int, size int64) (string, error) {
+func candidateProbe(probe probeFunc, db *metadb.DB, on func() bool, since func() time.Time, usenet func(string) bool, now func() time.Time) func(ctx context.Context, hash string, fileID int, size int64) (string, error) {
 	return func(ctx context.Context, hash string, fileID int, size int64) (string, error) {
 		hash = strings.ToLower(hash)
+		if on != nil && !on() {
+			return "", errProbesOff
+		}
 		if usenet != nil && usenet(hash) {
 			return "", errNotTorrent
 		}

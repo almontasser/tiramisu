@@ -207,6 +207,9 @@ type AddResponse struct {
 	Type           string      `json:"type"`
 	Files          []AddedFile `json:"files"`
 	AlreadyPresent bool        `json:"already_present"`
+	// Warning: add_release filed a torrent its speed probe found slow (the user's choice is
+	// filed either way).
+	Warning string `json:"warning,omitempty"`
 }
 
 type RemoveRequest struct {

@@ -159,7 +159,8 @@ func TestCandidateProbe(t *testing.T) {
 		return health.ProbeResult{Slow: "a read gave up", Bitrate: 1000}, nil
 	}
 	usenet := func(h string) bool { return h == "dddd" }
-	p := candidateProbe(probe, db, func() time.Time { return runStart }, usenet, func() time.Time { return now })
+	on := true
+	p := candidateProbe(probe, db, func() bool { return on }, func() time.Time { return runStart }, usenet, func() time.Time { return now })
 
 	if slow, err := p(context.Background(), "AAAA", 0, 1); err != nil || slow == "" {
 		t.Fatalf("first probe: %q %v", slow, err)
@@ -187,5 +188,10 @@ func TestCandidateProbe(t *testing.T) {
 	}
 	if _, err := p(context.Background(), "dddd", 0, 1); !errors.Is(err, errNotTorrent) || calls != 3 {
 		t.Errorf("a Usenet release: %v, %d probes", err, calls)
+	}
+	// health.filing_probes off: no verdict, no probe.
+	on = false
+	if _, err := p(context.Background(), "eeee", 0, 1); !errors.Is(err, errProbesOff) || calls != 3 {
+		t.Errorf("probes off: %v, %d probes", err, calls)
 	}
 }

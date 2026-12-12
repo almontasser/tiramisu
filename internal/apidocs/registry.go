@@ -283,7 +283,8 @@ var Groups = []Group{
 		{
 			Method: "POST", Path: "/api/library/add-release", Summary: "Add the release chosen from a search",
 			Desc: "Files the candidate as the sync would: title, year, quality tags and score come from the search; a TV release is checked against the show's names. " +
-				"Starts a job; its add holds the files written. Refused on a node whose library comes from a friend. MCP: add_release (its explicit mode, for a release named outside a search, works here too).",
+				"Starts a job; its add holds the files written. A torrent is speed-probed once filed (two minutes or more, health.filing_probes): " +
+				"it stays filed, and the add's warning says when the probe was slow. Refused on a node whose library comes from a friend. MCP: add_release (its explicit mode, for a release named outside a search, works here too).",
 			ParamsIn: "body",
 			Params: []Param{
 				{"job_id", "string", true, "The search the release came from"},

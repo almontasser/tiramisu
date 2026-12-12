@@ -146,10 +146,30 @@ func (s *server) addRelease(ctx context.Context, _ *sdk.CallToolRequest, in AddI
 				req.TorrentFile = src.File
 			}
 		}
-		return s.deps.Library.Add(ctx, req)
+		res, err := s.deps.Library.Add(ctx, req)
+		if err == nil {
+			probeWarning(ctx, res)
+		}
+		return res, err
 	})
 	if err != nil {
 		return errResult(err), JobStarted{}, nil
 	}
 	return nil, JobStarted{JobID: job.ID}, nil
+}
+
+// probeWarning speed-probes the torrent an add filed (its first file, as the syncs probe a pack
+// at its first episode): the release is filed either way, a slow probe is said in the result.
+// The probe is stored, so the health job probes the release again first. A Usenet release, a
+// release already present and a probe with no verdict say nothing.
+func probeWarning(ctx context.Context, r *library.AddResponse) {
+	if r == nil || r.AlreadyPresent || len(r.Files) == 0 {
+		return
+	}
+	f := r.Files[0]
+	slow, err := engines.ProbeFiled(ctx, r.Hash, f.FileIndex, f.Size)
+	if err != nil || slow == "" {
+		return
+	}
+	r.Warning = "filed, but its speed probe was slow (" + slow + "): playback may stall. The health job probes it again first and replaces it after two slow probes in a row"
 }
