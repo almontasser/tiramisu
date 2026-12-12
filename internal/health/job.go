@@ -35,7 +35,8 @@ type Config struct {
 	BadHashesFile string
 	// UpgradeSeasonsPerRun bounds the seasons the upgrade pass searches a run.
 	UpgradeSeasonsPerRun int
-	// ProbesPerRun is how many filed torrents a run speed-probes (probeTorrents); 0 none.
+	// ProbesPerRun is how many filed torrents a run speed-probes, one at a time
+	// (probeTorrents); 0 none.
 	ProbesPerRun int
 	// Caps are the daily caps of change_budget, shared with the syncs.
 	Caps metadb.BudgetCaps
@@ -278,8 +279,8 @@ func (j *Job) runOnce(ctx context.Context, cfg Config) (*measured, error) {
 
 // tail runs after the run is saved: the Usenet article checks (the first run checks every
 // release; what a check finds condemns a release only on the next run's verdicts, two failed
-// checks) and the torrent probes (minutes each, changing nothing yet). They use different
-// servers, so they run together.
+// checks) and the torrent probes (minutes each, one at a time, changing nothing yet). They use
+// different servers, so they run together.
 func (j *Job) tail(ctx context.Context, cfg Config, m *measured) {
 	var wg sync.WaitGroup
 	wg.Add(1)

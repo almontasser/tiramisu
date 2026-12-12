@@ -6,8 +6,11 @@ import (
 	"errors"
 	"math"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"tiramisu/internal/health"
 )
 
 // mkvHead is the head of a Matroska file lasting dur: EBML, Segment, Info with
@@ -96,4 +99,41 @@ func TestSpeedProbeNeedsABitrate(t *testing.T) {
 	if !errors.Is(err, errNoBitrate) {
 		t.Errorf("a head with no duration: %v; want errNoBitrate", err)
 	}
+}
+
+// Probes wait for one another, whoever runs them: never two at once in the process.
+func TestProbesRunOneAtATime(t *testing.T) {
+	var mu sync.Mutex
+	running, most := 0, 0
+	p := oneAtATime(func(ctx context.Context, hash string, fileID int, size int64) (health.ProbeResult, error) {
+		mu.Lock()
+		running++
+		most = max(most, running)
+		mu.Unlock()
+		time.Sleep(5 * time.Millisecond)
+		mu.Lock()
+		running--
+		mu.Unlock()
+		return health.ProbeResult{}, nil
+	})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = p(context.Background(), "h", 0, 1)
+		}()
+	}
+	wg.Wait()
+	if most != 1 {
+		t.Errorf("%d probes ran at once; want 1", most)
+	}
+	// A probe waiting for the slot gives up with its context.
+	probeSlot <- struct{}{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := p(ctx, "h", 0, 1); !errors.Is(err, context.Canceled) {
+		t.Errorf("a cancelled wait: %v", err)
+	}
+	<-probeSlot
 }

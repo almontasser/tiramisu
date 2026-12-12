@@ -24,7 +24,7 @@ const probeStep = time.Second
 // the rest of the second, so the probe never reads ahead of the film. No streaming torrent
 // client publishes a speed rule to take instead (TorrServer, Elementum, Stremio's enginefs,
 // WebTorrent, Popcorn Time: none rejects a slow swarm), so the fork's own is used.
-func speedProbe(read probeReader, sleep func(context.Context, time.Duration) error, now func() time.Time) func(ctx context.Context, hash string, fileID int, size int64) (health.ProbeResult, error) {
+func speedProbe(read probeReader, sleep func(context.Context, time.Duration) error, now func() time.Time) probeFunc {
 	return func(ctx context.Context, hash string, fileID int, size int64) (health.ProbeResult, error) {
 		var res health.ProbeResult
 		head := make([]byte, min(int64(filmHeaderProbe), size))
@@ -94,6 +94,26 @@ func speedProbe(read probeReader, sleep func(context.Context, time.Duration) err
 			res.Slow = fmt.Sprintf("reads waited %.0f%% of the time", 100*res.Waited.Seconds()/res.Late.Seconds())
 		}
 		return res, nil
+	}
+}
+
+// probeFunc is a speed probe of one torrent file (speedProbe).
+type probeFunc func(ctx context.Context, hash string, fileID int, size int64) (health.ProbeResult, error)
+
+// probeSlot lets one speed probe run at a time in the process: the health job's and the filing
+// gate's (health.probeWorkers says why).
+var probeSlot = make(chan struct{}, 1)
+
+// oneAtATime makes p wait for the probe slot, or for ctx.
+func oneAtATime(p probeFunc) probeFunc {
+	return func(ctx context.Context, hash string, fileID int, size int64) (health.ProbeResult, error) {
+		select {
+		case probeSlot <- struct{}{}:
+		case <-ctx.Done():
+			return health.ProbeResult{}, ctx.Err()
+		}
+		defer func() { <-probeSlot }()
+		return p(ctx, hash, fileID, size)
 	}
 }
 

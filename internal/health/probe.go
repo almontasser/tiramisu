@@ -4,8 +4,9 @@ import (
 	"context"
 	"path/filepath"
 	"sort"
-	"sync"
 	"time"
+
+	"tiramisu/internal/metadb"
 )
 
 // ProbeResult is what a speed probe of a torrent file found (the app's speedProbe): Slow says
@@ -18,18 +19,62 @@ type ProbeResult struct {
 	Longest time.Duration // the longest wait in it
 }
 
-// probeTorrents plays ProbesPerRun filed torrents for a couple of minutes each, the ones
-// played lately first, then never probed, then the longest since their last probe, readWorkers at a time, and
-// stores what each found. Log only for now: a probe is no verdict, so nothing is replaced on
-// its word until its verdicts were compared with real playback.
+// probeWorkers is how many speed probes run at once: one (the app also lets one run at a time
+// across the process, the filing gate's included). The 184 probes of 2026-12-12 ran 4 at a time
+// beside real playback, and 100 came back slow: 9 of them on swarms of 50 to 756 seeders, and
+// 12 of the 43 judged by their waiting share just past the 10 % line, at 10 to 14 %. Four probes
+// share the engine's connections and the host's bandwidth, so those results cannot tell a slow
+// swarm from probes slowing each other down. A probe stands for one playback; one at a time
+// takes the other probes out of what it measures.
+const probeWorkers = 1
+
+// countedProbes are the probes a verdict rests on: the health job's own (ProbeRun), run one at
+// a time, that judged something. The rows from before (4 at a time), the filing gate's (a
+// candidate cold from its add) and those that found no bitrate are left out.
+func countedProbes(rows []metadb.ProbeRow) []metadb.ProbeRow {
+	var out []metadb.ProbeRow
+	for _, p := range rows {
+		if p.Source == metadb.ProbeRun && p.Workers == probeWorkers && !p.Unknown() {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// probesSlow: the last two counted probes, from two runs, were both slow.
+func probesSlow(rows []metadb.ProbeRow) bool {
+	c := countedProbes(rows)
+	n := len(c)
+	return n >= 2 && c[n-1].Slow != "" && c[n-2].Slow != ""
+}
+
+// probeStrike: the last counted probe was slow and no second one confirms it yet, so the next
+// run probes the torrent again first.
+func probeStrike(rows []metadb.ProbeRow) bool {
+	c := countedProbes(rows)
+	n := len(c)
+	return n >= 1 && c[n-1].Slow != "" && (n < 2 || c[n-2].Slow == "")
+}
+
+// probeTorrents plays ProbesPerRun filed torrents for a couple of minutes each, one at a time,
+// and stores what each found (release_probes). The torrents whose last probe was slow come
+// first: a probe that found a torrent slow is repeated in the next run, and only two slow
+// probes in a row count. Then the ones played lately, then never probed, then the longest
+// since their last probe. Log only for now: no probe makes a verdict.
 func (j *Job) probeTorrents(ctx context.Context, cfg Config, m *measured) {
 	if j.d.ProbeSpeed == nil || cfg.ProbesPerRun <= 0 {
 		return
 	}
-	last, err := j.d.DB.LastProbes()
+	hist, err := j.d.DB.ProbeHistories()
 	if err != nil {
 		j.logf("WARNING: could not read the speed probes: %v", err)
 		return
+	}
+	last := func(h string) int64 {
+		if rows := hist[h]; len(rows) > 0 {
+			return rows[len(rows)-1].At
+		}
+		return 0
 	}
 	var hashes []string
 	for h, rows := range m.byHash {
@@ -45,62 +90,62 @@ func (j *Job) probeTorrents(ctx context.Context, cfg Config, m *measured) {
 		}
 		hashes = append(hashes, h)
 	}
-	// Played in the last 14 days first: those have a playback verdict to set the probe's
-	// against. Then never probed, then the longest since a probe.
+	strike := map[string]bool{}
+	for _, h := range hashes {
+		strike[h] = probeStrike(hist[h])
+	}
 	sort.Slice(hashes, func(a, b int) bool {
-		if pa, pb := m.played[hashes[a]], m.played[hashes[b]]; pa != pb {
+		ha, hb := hashes[a], hashes[b]
+		if strike[ha] != strike[hb] {
+			return strike[ha]
+		}
+		if pa, pb := m.played[ha], m.played[hb]; pa != pb {
 			return pa
 		}
-		x, y := last[hashes[a]], last[hashes[b]]
-		if x != y {
+		if x, y := last(ha), last(hb); x != y {
 			return x < y
 		}
-		return hashes[a] < hashes[b]
+		return ha < hb
 	})
 	picked := hashes[:min(len(hashes), cfg.ProbesPerRun)]
-	work := make(chan string)
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	probed, slow, unknown := 0, 0, 0
+	probed, slow, unknown, again, confirmed := 0, 0, 0, 0, 0
 	start := time.Now()
-	for range readWorkers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for h := range work {
-				r := largest(m.byHash[h])
-				res, err := j.d.ProbeSpeed(ctx, h, r.FileIndex, r.Size)
-				if ctx.Err() != nil {
-					return
-				}
-				mu.Lock()
-				if err != nil {
-					unknown++
-					mu.Unlock()
-					continue
-				}
-				probed++
-				if res.Slow != "" {
-					slow++
-				}
-				mu.Unlock()
-				if err := j.d.DB.AddProbe(h, j.d.Now(), res.Slow, res.Bitrate, res.Waited, res.Longest); err != nil {
-					j.logf("WARNING: could not store the probe of %s: %v", h[:8], err)
-				}
-				if res.Slow != "" {
-					j.logf("  probe %s slow (%s): %s", h[:8], res.Slow, filepath.Base(r.Path))
-				}
-			}
-		}()
-	}
 	for _, h := range picked {
 		if ctx.Err() != nil {
 			break
 		}
-		work <- h
+		// The probes take hours: one that started playing since the list was made is left alone.
+		if j.d.Playing != nil && j.d.Playing(h) {
+			continue
+		}
+		r := largest(m.byHash[h])
+		res, err := j.d.ProbeSpeed(ctx, h, r.FileIndex, r.Size)
+		if ctx.Err() != nil {
+			break
+		}
+		row := metadb.ProbeRow{Hash: h, At: j.d.Now().Unix(), Workers: probeWorkers, Source: metadb.ProbeRun}
+		if err != nil {
+			// No bitrate in the file's head: no pace, no verdict. Stored, so the rotation moves on.
+			unknown++
+		} else {
+			probed++
+			row.Slow, row.Bitrate, row.Waited, row.Longest = res.Slow, res.Bitrate, res.Waited, res.Longest
+		}
+		if strike[h] && err == nil {
+			again++
+		}
+		if err := j.d.DB.AddProbe(row); err != nil {
+			j.logf("WARNING: could not store the probe of %s: %v", h[:8], err)
+		}
+		hist[h] = append(hist[h], row)
+		if res.Slow != "" && err == nil {
+			slow++
+			if probesSlow(hist[h]) {
+				confirmed++
+			}
+			j.logf("  probe %s slow (%s): %s", h[:8], res.Slow, filepath.Base(r.Path))
+		}
 	}
-	close(work)
-	wg.Wait()
-	j.summary("speed probes (log only): %d of %d torrents probed in %s, %d slow, %d without a bitrate",
-		probed, len(hashes), time.Since(start).Round(time.Second), slow, unknown)
+	j.summary("speed probes (log only): %d of %d torrents probed one at a time in %s, %d slow (%d of %d probed again slow twice in a row), %d without a bitrate",
+		probed, len(hashes), time.Since(start).Round(time.Second), slow, confirmed, again, unknown)
 }

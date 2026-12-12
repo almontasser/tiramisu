@@ -161,6 +161,7 @@ func TestProbeRotation(t *testing.T) {
 	}
 	var mu sync.Mutex
 	var probed []string
+	running, most := 0, 0
 	c := &clock{now: time.Unix(1_800_000_000, 0)}
 	var out bytes.Buffer
 	j := New(Deps{DB: db, Config: func() Config { return Config{DryRun: true, ProbesPerRun: 2} },
@@ -174,11 +175,17 @@ func TestProbeRotation(t *testing.T) {
 		ProbeSpeed: func(ctx context.Context, hash string, fileID int, size int64) (ProbeResult, error) {
 			mu.Lock()
 			probed = append(probed, hash)
+			running++
+			most = max(most, running)
+			mu.Unlock()
+			time.Sleep(5 * time.Millisecond)
+			mu.Lock()
+			running--
 			mu.Unlock()
 			return ProbeResult{Slow: "reads waited 20% of the time", Bitrate: 1 << 20}, nil
 		}})
 	j.scrapeWait = testScrapeWait
-	if err := db.AddProbe(tors[0], c.now.Add(-day), "", 1<<20, 0, 0); err != nil {
+	if err := db.AddProbe(metadb.ProbeRow{Hash: tors[0], At: c.now.Add(-day).Unix(), Bitrate: 1 << 20, Workers: probeWorkers}); err != nil {
 		t.Fatal(err)
 	}
 	if err := j.Run(context.Background()); err != nil {
@@ -188,12 +195,108 @@ func TestProbeRotation(t *testing.T) {
 	if want := []string{tors[1], tors[2]}; fmt.Sprint(probed) != fmt.Sprint(want) {
 		t.Errorf("probed %v; want the two never probed %v", probed, want)
 	}
-	last, _ := db.LastProbes()
-	if last[tors[1]] == 0 || last[nntp] != 0 {
-		t.Errorf("stored probes %v", last)
+	if most != 1 {
+		t.Errorf("%d probes ran at once; want one at a time", most)
+	}
+	hist, _ := db.ProbeHistories()
+	if len(hist[tors[1]]) != 1 || len(hist[nntp]) != 0 {
+		t.Errorf("stored probes %v", hist)
+	}
+	if p := hist[tors[1]][0]; p.Workers != probeWorkers || p.Source != metadb.ProbeRun || p.Slow == "" {
+		t.Errorf("stored probe %+v", p)
 	}
 	if v := j.Source().Verdict(tors[1]); v == Slow {
 		t.Errorf("a slow probe gave a verdict: %q", v)
+	}
+}
+
+// Only the job's own probes, run one at a time, with a verdict, count; two slow ones in a row
+// are what a verdict needs, and a single slow one is a strike the next run probes again.
+func TestCountedProbes(t *testing.T) {
+	run := func(slow string) metadb.ProbeRow {
+		return metadb.ProbeRow{Slow: slow, Bitrate: 1 << 20, Workers: probeWorkers, Source: metadb.ProbeRun}
+	}
+	legacy := metadb.ProbeRow{Slow: "a read gave up", Bitrate: 1 << 20, Workers: 0, Source: metadb.ProbeRun}
+	filing := metadb.ProbeRow{Slow: "a read gave up", Bitrate: 1 << 20, Workers: probeWorkers, Source: metadb.ProbeFiling}
+	unknown := metadb.ProbeRow{Workers: probeWorkers, Source: metadb.ProbeRun}
+	cases := []struct {
+		name         string
+		rows         []metadb.ProbeRow
+		slow, strike bool
+	}{
+		{"none", nil, false, false},
+		{"one slow", []metadb.ProbeRow{run("x")}, false, true},
+		{"two slow", []metadb.ProbeRow{run("x"), run("y")}, true, false},
+		{"slow, fast", []metadb.ProbeRow{run("x"), run("")}, false, false},
+		{"fast, slow", []metadb.ProbeRow{run(""), run("x")}, false, true},
+		{"a legacy slow row is no strike", []metadb.ProbeRow{legacy, run("x")}, false, true},
+		{"legacy rows alone", []metadb.ProbeRow{legacy, legacy}, false, false},
+		{"a filing probe is no strike", []metadb.ProbeRow{filing, run("x")}, false, true},
+		{"no bitrate is skipped", []metadb.ProbeRow{run("x"), unknown, run("y")}, true, false},
+	}
+	for _, c := range cases {
+		if got := probesSlow(c.rows); got != c.slow {
+			t.Errorf("%s: probesSlow %v; want %v", c.name, got, c.slow)
+		}
+		if got := probeStrike(c.rows); got != c.strike {
+			t.Errorf("%s: probeStrike %v; want %v", c.name, got, c.strike)
+		}
+	}
+}
+
+// A torrent whose last probe was slow is probed again first in the next run; a probe that
+// found no bitrate is stored, so the rotation moves past it.
+func TestProbeStrikeFirst(t *testing.T) {
+	db := testDB(t)
+	tors := []string{hashN(21), hashN(22), hashN(23)}
+	var items []library.Item
+	for i, h := range tors {
+		items = append(items, library.Item{Path: "/m/tv/Show (2020)/Season.01/Show_S01E0" + string(rune('1'+i)) + "_y.mkv", Hash: h, Size: 1 << 30})
+	}
+	c := &clock{now: time.Unix(1_800_000_000, 0)}
+	var probed []string
+	j := New(Deps{DB: db, Config: func() Config { return Config{DryRun: true, ProbesPerRun: 2} },
+		Library: func(kind string) ([]library.Item, error) {
+			if kind == "tv" {
+				return items, nil
+			}
+			return nil, nil
+		},
+		Now: c.Now,
+		ProbeSpeed: func(ctx context.Context, hash string, fileID int, size int64) (ProbeResult, error) {
+			probed = append(probed, hash)
+			if hash == tors[0] {
+				return ProbeResult{}, fmt.Errorf("no bitrate")
+			}
+			return ProbeResult{Slow: "a read gave up", Bitrate: 1 << 20}, nil
+		}})
+	j.scrapeWait = testScrapeWait
+	// tors[2] was probed slow once, long ago: it heads the list though tors[0] and tors[1] never were.
+	if err := db.AddProbe(metadb.ProbeRow{Hash: tors[2], At: c.now.Add(-3 * day).Unix(), Slow: "a read gave up", Bitrate: 1 << 20,
+		Workers: probeWorkers, Source: metadb.ProbeRun}); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{tors[2], tors[0]}; fmt.Sprint(probed) != fmt.Sprint(want) {
+		t.Errorf("probed %v; want the strike first, then one never probed %v", probed, want)
+	}
+	hist, _ := db.ProbeHistories()
+	if rows := hist[tors[0]]; len(rows) != 1 || !rows[0].Unknown() {
+		t.Errorf("a probe without a bitrate: stored %+v; want one row with no verdict", rows)
+	}
+	if !probesSlow(hist[tors[2]]) {
+		t.Errorf("two slow probes in a row: %+v", hist[tors[2]])
+	}
+	// The next run moves on to the one not yet probed.
+	probed = nil
+	c.add(day)
+	if err := j.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(probed) == 0 || probed[0] != tors[1] {
+		t.Errorf("second run probed %v; want %s first", probed, tors[1][:8])
 	}
 }
 

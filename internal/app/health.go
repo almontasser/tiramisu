@@ -33,9 +33,9 @@ func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager], tv *engi
 	if nativeBridge != nil {
 		reader = nativeBridge.ReadRange
 	}
-	var probe func(ctx context.Context, hash string, fileID int, size int64) (health.ProbeResult, error)
+	var probe probeFunc
 	if reader != nil {
-		probe = speedProbe(reader, sleepCtx, time.Now)
+		probe = oneAtATime(speedProbe(reader, sleepCtx, time.Now))
 	}
 	j := health.New(health.Deps{
 		DB:     stateDB,

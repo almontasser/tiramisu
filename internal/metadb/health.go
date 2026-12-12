@@ -46,12 +46,24 @@ func (d *DB) execHealthSchema() error {
 		return err
 	}
 	_, _ = d.db.Exec(`INSERT OR IGNORE INTO schema_version (version, description) VALUES (1008, 'add release_probes')`)
+	// Additive: how many probes ran at once, and who probed. The rows from before ran 4 at a
+	// time (workers 0 here) and are never counted toward a verdict.
+	if err := d.addColumn("release_probes", "workers", `ALTER TABLE release_probes ADD COLUMN workers INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
+	}
+	if err := d.addColumn("release_probes", "source", `ALTER TABLE release_probes ADD COLUMN source TEXT NOT NULL DEFAULT 'run'`); err != nil {
+		return err
+	}
+	_, _ = d.db.Exec(`INSERT OR IGNORE INTO schema_version (version, description) VALUES (1009, 'add release_probes.workers, source')`)
 	return nil
 }
 
-// release_probes keeps the health job's speed probes of filed torrents: slow is why the probe
-// would have been a slow playback (” when not), with the film's bitrate (bytes/s), the
-// waiting past the grace and its longest wait (ms). The last KeepReads of a release are kept.
+// release_probes keeps the speed probes of torrents: slow is why the probe would have been a
+// slow playback (” when not), with the film's bitrate (bytes/s), the waiting past the grace
+// and its longest wait (ms). A probe that found no bitrate in the file's head has neither slow
+// nor bitrate: it judged nothing. workers is how many probes ran at once (0: a row from before
+// the column, when 4 did); source is ProbeRun or ProbeFiling. The last KeepReads of a release
+// are kept.
 const releaseProbesSchema = `
 CREATE TABLE IF NOT EXISTS release_probes (
     hash       TEXT    NOT NULL,
@@ -63,16 +75,43 @@ CREATE TABLE IF NOT EXISTS release_probes (
 );
 CREATE INDEX IF NOT EXISTS idx_release_probes ON release_probes(hash, at);`
 
+// The sources of a speed probe.
+const (
+	// ProbeRun is the health job's probe of a filed torrent.
+	ProbeRun = "run"
+	// ProbeFiling is a candidate's probe before it was filed, or a hand-filed torrent's.
+	ProbeFiling = "filing"
+)
+
+// ProbeRow is one speed probe of a torrent.
+type ProbeRow struct {
+	Hash    string
+	At      int64  // Unix seconds
+	Slow    string // why it would have been a slow playback; "" when it would not
+	Bitrate int64  // the film's bytes per second; 0 with Slow "" when the probe judged nothing
+	Waited  time.Duration
+	Longest time.Duration
+	// Workers is how many probes ran at once: 0 for a row from before the column.
+	Workers int
+	Source  string // ProbeRun or ProbeFiling
+}
+
+// Unknown: the probe found no bitrate in the file's head, so it judged nothing.
+func (p ProbeRow) Unknown() bool { return p.Slow == "" && p.Bitrate <= 0 }
+
 // AddProbe stores one speed probe of a torrent and keeps its last KeepReads.
-func (d *DB) AddProbe(hash string, at time.Time, slow string, bitrate int64, waited, longest time.Duration) error {
+func (d *DB) AddProbe(p ProbeRow) error {
 	tx, err := d.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	hash = strings.ToLower(hash)
-	if _, err := tx.Exec(`INSERT INTO release_probes (hash, at, slow, bitrate, waited_ms, longest_ms) VALUES (?, ?, ?, ?, ?, ?)`,
-		hash, at.Unix(), slow, bitrate, waited.Milliseconds(), longest.Milliseconds()); err != nil {
+	hash := strings.ToLower(p.Hash)
+	if p.Source == "" {
+		p.Source = ProbeRun
+	}
+	if _, err := tx.Exec(`INSERT INTO release_probes (hash, at, slow, bitrate, waited_ms, longest_ms, workers, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		hash, p.At, p.Slow, p.Bitrate, p.Waited.Milliseconds(), p.Longest.Milliseconds(), p.Workers, p.Source); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM release_probes WHERE hash = ? AND rowid NOT IN
@@ -83,23 +122,46 @@ func (d *DB) AddProbe(hash string, at time.Time, slow string, bitrate int64, wai
 	return tx.Commit()
 }
 
-// LastProbes returns when each torrent was last probed (Unix seconds).
-func (d *DB) LastProbes() (map[string]int64, error) {
-	rows, err := d.reader().Query(`SELECT hash, MAX(at) FROM release_probes GROUP BY hash`)
+// ProbeHistories returns the stored speed probes of every torrent, oldest first.
+func (d *DB) ProbeHistories() (map[string][]ProbeRow, error) {
+	rows, err := d.reader().Query(`SELECT hash, at, slow, bitrate, waited_ms, longest_ms, workers, source
+		FROM release_probes ORDER BY hash, at, rowid`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[string]int64{}
+	out := map[string][]ProbeRow{}
 	for rows.Next() {
-		var h string
-		var at int64
-		if err := rows.Scan(&h, &at); err != nil {
+		p, err := scanProbe(rows)
+		if err != nil {
 			return nil, err
 		}
-		out[h] = at
+		out[p.Hash] = append(out[p.Hash], p)
 	}
 	return out, rows.Err()
+}
+
+// LatestProbe returns a torrent's last stored speed probe, false when it has none.
+func (d *DB) LatestProbe(hash string) (ProbeRow, bool, error) {
+	rows, err := d.reader().Query(`SELECT hash, at, slow, bitrate, waited_ms, longest_ms, workers, source
+		FROM release_probes WHERE hash = ? ORDER BY at DESC, rowid DESC LIMIT 1`, strings.ToLower(hash))
+	if err != nil {
+		return ProbeRow{}, false, err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		return ProbeRow{}, false, rows.Err()
+	}
+	p, err := scanProbe(rows)
+	return p, err == nil, err
+}
+
+func scanProbe(rows *sql.Rows) (ProbeRow, error) {
+	var p ProbeRow
+	var waited, longest int64
+	err := rows.Scan(&p.Hash, &p.At, &p.Slow, &p.Bitrate, &waited, &longest, &p.Workers, &p.Source)
+	p.Waited, p.Longest = time.Duration(waited)*time.Millisecond, time.Duration(longest)*time.Millisecond
+	return p, err
 }
 
 // release_checks keeps the health job's article checks of each filed Usenet release (a STAT

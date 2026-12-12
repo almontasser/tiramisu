@@ -847,7 +847,9 @@ type HealthConfig struct {
 	// average stored score first (release-selection.md, "Caps": 200). 0 searches none.
 	UpgradeSeasonsPerRun int `json:"upgrade_seasons_per_run"`
 	// ProbesPerRun is how many filed torrents a run plays for two minutes at their bitrate,
-	// judged as a playback is (owner, 2026-12-11: 200). Logged and stored only. 0 none.
+	// judged as a playback is (owner, 2026-12-11: 200), one at a time: 200 take about seven
+	// hours. A torrent probed slow is probed again first in the next run. Logged and stored
+	// only. 0 none.
 	ProbesPerRun int `json:"probes_per_run"`
 }
 
