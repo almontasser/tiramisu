@@ -185,7 +185,7 @@ func TestProbeRotation(t *testing.T) {
 			return ProbeResult{Slow: "reads waited 20% of the time", Bitrate: 1 << 20}, nil
 		}})
 	j.scrapeWait = testScrapeWait
-	if err := db.AddProbe(metadb.ProbeRow{Hash: tors[0], At: c.now.Add(-day).Unix(), Bitrate: 1 << 20, Workers: probeWorkers}); err != nil {
+	if err := db.AddProbe(metadb.ProbeRow{Hash: tors[0], At: c.now.Add(-day).Unix(), Bitrate: 1 << 20, Workers: ProbeWorkers}); err != nil {
 		t.Fatal(err)
 	}
 	if err := j.Run(context.Background()); err != nil {
@@ -202,7 +202,7 @@ func TestProbeRotation(t *testing.T) {
 	if len(hist[tors[1]]) != 1 || len(hist[nntp]) != 0 {
 		t.Errorf("stored probes %v", hist)
 	}
-	if p := hist[tors[1]][0]; p.Workers != probeWorkers || p.Source != metadb.ProbeRun || p.Slow == "" {
+	if p := hist[tors[1]][0]; p.Workers != ProbeWorkers || p.Source != metadb.ProbeRun || p.Slow == "" {
 		t.Errorf("stored probe %+v", p)
 	}
 	if v := j.Source().Verdict(tors[1]); v == Slow {
@@ -214,11 +214,11 @@ func TestProbeRotation(t *testing.T) {
 // are what a verdict needs, and a single slow one is a strike the next run probes again.
 func TestCountedProbes(t *testing.T) {
 	run := func(slow string) metadb.ProbeRow {
-		return metadb.ProbeRow{Slow: slow, Bitrate: 1 << 20, Workers: probeWorkers, Source: metadb.ProbeRun}
+		return metadb.ProbeRow{Slow: slow, Bitrate: 1 << 20, Workers: ProbeWorkers, Source: metadb.ProbeRun}
 	}
 	legacy := metadb.ProbeRow{Slow: "a read gave up", Bitrate: 1 << 20, Workers: 0, Source: metadb.ProbeRun}
-	filing := metadb.ProbeRow{Slow: "a read gave up", Bitrate: 1 << 20, Workers: probeWorkers, Source: metadb.ProbeFiling}
-	unknown := metadb.ProbeRow{Workers: probeWorkers, Source: metadb.ProbeRun}
+	filing := metadb.ProbeRow{Slow: "a read gave up", Bitrate: 1 << 20, Workers: ProbeWorkers, Source: metadb.ProbeFiling}
+	unknown := metadb.ProbeRow{Workers: ProbeWorkers, Source: metadb.ProbeRun}
 	cases := []struct {
 		name         string
 		rows         []metadb.ProbeRow
@@ -273,7 +273,7 @@ func TestProbeStrikeFirst(t *testing.T) {
 	j.scrapeWait = testScrapeWait
 	// tors[2] was probed slow once, long ago: it heads the list though tors[0] and tors[1] never were.
 	if err := db.AddProbe(metadb.ProbeRow{Hash: tors[2], At: c.now.Add(-3 * day).Unix(), Slow: "a read gave up", Bitrate: 1 << 20,
-		Workers: probeWorkers, Source: metadb.ProbeRun}); err != nil {
+		Workers: ProbeWorkers, Source: metadb.ProbeRun}); err != nil {
 		t.Fatal(err)
 	}
 	if err := j.Run(context.Background()); err != nil {

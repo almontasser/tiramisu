@@ -10,16 +10,18 @@ import (
 // under slow), the dead and thin ones by the last measurements, and the last run with its
 // summary lines verbatim, for the stack's Telegram cron.
 type Report struct {
-	Slow    []metadb.ReleasePlayback `json:"slow"`
-	Dead    []Finding                `json:"dead"`
-	Thin    []Finding                `json:"thin"`
-	Holed   []Finding                `json:"holed"`
-	LastRun *LastRun                 `json:"last_run"`
+	Slow  []metadb.ReleasePlayback `json:"slow"`
+	Dead  []Finding                `json:"dead"`
+	Thin  []Finding                `json:"thin"`
+	Holed []Finding                `json:"holed"`
+	// ProbeSlow are the torrents slow in their last two speed probes, by the last verdicts.
+	ProbeSlow []Finding `json:"probe_slow"`
+	LastRun   *LastRun  `json:"last_run"`
 }
 
 // Report builds the answer of GET /api/library/health.
 func (j *Job) Report() (Report, error) {
-	r := Report{Dead: []Finding{}, Thin: []Finding{}, Holed: []Finding{}}
+	r := Report{Dead: []Finding{}, Thin: []Finding{}, Holed: []Finding{}, ProbeSlow: []Finding{}}
 	slow, err := j.d.DB.SlowReleases(j.d.Now().Add(-slowWindow))
 	if err != nil {
 		return r, err
@@ -33,9 +35,13 @@ func (j *Job) Report() (Report, error) {
 			r.Thin = append(r.Thin, f)
 		case Holed:
 			r.Holed = append(r.Holed, f)
+		case Slow:
+			if f.Probe {
+				r.ProbeSlow = append(r.ProbeSlow, f)
+			}
 		}
 	}
-	for _, l := range [][]Finding{r.Dead, r.Thin, r.Holed} {
+	for _, l := range [][]Finding{r.Dead, r.Thin, r.Holed, r.ProbeSlow} {
 		sort.Slice(l, func(a, b int) bool { return l[a].Hash < l[b].Hash })
 	}
 	if lr, ok := j.Last(); ok {

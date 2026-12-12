@@ -442,7 +442,8 @@ type Config struct {
 	// ChangeBudget caps, per local day, what the health job, the sync reaper, the syncs'
 	// in-run upgrades and a Library search's replace mode change together (P13b section 6).
 	ChangeBudget ChangeBudgetConfig `json:"change_budget"`
-	// TV and Movies cap each sync run's in-run upgrades.
+	// TV and Movies cap each sync run's in-run upgrades, and each health run's replacements of
+	// releases slow in their speed probes alone (episodes for tv, films for movies).
 	TV     SyncUpgradeConfig `json:"tv"`
 	Movies SyncUpgradeConfig `json:"movies"`
 
@@ -848,8 +849,9 @@ type HealthConfig struct {
 	UpgradeSeasonsPerRun int `json:"upgrade_seasons_per_run"`
 	// ProbesPerRun is how many filed torrents a run plays for two minutes at their bitrate,
 	// judged as a playback is (owner, 2026-12-11: 200), one at a time: 200 take about seven
-	// hours. A torrent probed slow is probed again first in the next run. Logged and stored
-	// only. 0 none.
+	// hours. A torrent probed slow is probed again first in the next run; slow in two in a
+	// row, it is replaced like a release slow in playback, within tv.max_upgrades_per_run
+	// episodes and movies.max_upgrades_per_run films a run. 0 none.
 	ProbesPerRun int `json:"probes_per_run"`
 }
 

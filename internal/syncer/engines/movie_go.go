@@ -755,6 +755,56 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 	change := ""
 	defer func() { e.releaseFilmChange(change) }()
 
+	// file writes the film's stub from a candidate's torrent; true once it exists.
+	file := func(c MovieStream, hash, magnet string, bestFile FileStat) bool {
+		filename := e.buildMovieFilename(title, releaseDate, c)
+		mkvPath := filepath.Join(e.moviesDir, filename)
+		streamURL := fmt.Sprintf("%s/stream?link=%s&index=%d&play", e.gostorm.baseURL, hash, bestFile.ID)
+		if !e.createMKV(mkvPath, streamURL, bestFile.Length, magnet, imdbID) {
+			return false
+		}
+		change = "" // spent
+		// The old release goes only once the new one exists: a failed create no
+		// longer leaves the title with nothing.
+		if existingPath != "" && existingPath != mkvPath {
+			e.logger.Printf("[MovieSync] Upgrade: removing %s", filepath.Base(existingPath))
+			e.removeStub(ctx, existingPath, existing.hash)
+		}
+		res := "4K"
+		if !c.Is4K {
+			res = "1080p"
+		}
+		// The title has a live release again: the flag must not survive, or a later
+		// run with no candidates would drop the replacement we just created.
+		delete(e.deadTitles, imdbID)
+		// The index was built before the run: without this the reap pass, which
+		// runs at the end with the same map, cannot see what the loop just wrote
+		// and would add the very same release a second time.
+		if len(hash) >= 8 {
+			diskHashes[strings.ToLower(hash[len(hash)-8:])] = true
+		}
+		e.logger.Printf("[MovieSync] Created: %s (%s, %.1fGB, score:%d)", filename, res, float64(bestFile.Length)/1024/1024/1024, c.QualityScore)
+		if c.Dubbed {
+			e.logger.Printf("[MovieSync] %s: filed a dub (%s): no healthy non-dubbed release (search Strict)", title, strings.Join(c.Audio, ","))
+		}
+		e.setCache(e.recheckCache, imdbID, CacheEntry{Title: title, Reason: "processed", TS: time.Now().Unix()})
+		return true
+	}
+	// held is the best candidate a speed probe found slow, still added: filed when nothing
+	// else is (slowAllowed), dropped otherwise. probedSlow: some candidate was passed over as
+	// slow, so the search found no live release only because it judged them too slow.
+	var held *heldSlow
+	probedSlow := false
+	defer func() {
+		if held != nil {
+			_, _ = e.dropTorrent(ctx, held.hash)
+		}
+	}()
+	// The health job's replacement of a film its speed probes found slow tries Usenet first.
+	if e.hp != nil && e.hp.usenetFirst {
+		usenetFirst(candidates, func(c MovieStream) bool { return c.Source == "usenet" })
+	}
+
 	// Try candidates
 	for _, c := range candidates {
 		isUsenet := c.Source == "usenet"
@@ -879,48 +929,44 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 			continue
 		}
 
-		filename := e.buildMovieFilename(title, releaseDate, c)
-		mkvPath := filepath.Join(e.moviesDir, filename)
-		streamURL := fmt.Sprintf("%s/stream?link=%s&index=%d&play", e.gostorm.baseURL, hash, bestFile.ID)
+		// A torrent is filed once a speed probe of the film found it fast enough to play.
+		if slow := e.probeFilm(ctx, c, hash, *bestFile); slow != "" {
+			probedSlow = true
+			e.logger.Printf("[MovieSync] %s: %s probed slow (%s): the next candidate is tried", title, hash[:8], slow)
+			if held == nil {
+				held = &heldSlow{c: c, hash: hash, magnet: magnet, bestFile: *bestFile, slow: slow}
+			} else {
+				_, _ = e.dropTorrent(ctx, hash)
+			}
+			continue
+		}
 
-		if e.createMKV(mkvPath, streamURL, bestFile.Length, magnet, imdbID) {
-			change = "" // spent
-			// The old release goes only once the new one exists: a failed create no
-			// longer leaves the title with nothing.
-			if existingPath != "" && existingPath != mkvPath {
-				e.logger.Printf("[MovieSync] Upgrade: removing %s", filepath.Base(existingPath))
-				e.removeStub(ctx, existingPath, existing.hash)
-			}
-			res := "4K"
-			if !c.Is4K {
-				res = "1080p"
-			}
-			// The title has a live release again: the flag must not survive, or a later
-			// run with no candidates would drop the replacement we just created.
-			delete(e.deadTitles, imdbID)
-			// The index was built before the run: without this the reap pass, which
-			// runs at the end with the same map, cannot see what the loop just wrote
-			// and would add the very same release a second time.
-			if len(hash) >= 8 {
-				diskHashes[strings.ToLower(hash[len(hash)-8:])] = true
-			}
-			e.logger.Printf("[MovieSync] Created: %s (%s, %.1fGB, score:%d)", filename, res, float64(bestFile.Length)/1024/1024/1024, c.QualityScore)
-			if c.Dubbed {
-				e.logger.Printf("[MovieSync] %s: filed a dub (%s): no healthy non-dubbed release (search Strict)", title, strings.Join(c.Audio, ","))
-			}
-			e.setCache(e.recheckCache, imdbID, CacheEntry{Title: title, Reason: "processed", TS: time.Now().Unix()})
+		if file(c, hash, magnet, *bestFile) {
 			return true
 		}
 
 		_, _ = e.dropTorrent(ctx, hash)
 	}
 
+	// Every candidate a probe passed over was slow: an absent or dead film takes the best of
+	// them rather than nothing. Its slow probe is stored, so the health job probes it again
+	// first.
+	if held != nil && e.slowAllowed(imdbID, existingPath != "") {
+		h := held
+		held = nil
+		if file(h.c, h.hash, h.magnet, h.bestFile) {
+			e.logger.Printf("[MovieSync] %s: filed %s though its speed probe was slow: no other candidate was fast enough", title, h)
+			return true
+		}
+		_, _ = e.dropTorrent(ctx, h.hash)
+	}
+
 	// Every candidate was exhausted without a live one: the stub points at a swarm
 	// that cannot serve it. A live candidate would have returned above through the
 	// ordinary upgrade path.
 	// A drop without replacement needs every targeted indexer to have answered (Strict), and
-	// no Usenet release in play.
-	e.dropDeadStub(ctx, imdbID, existing, !addFailed && !usenetSeen && search.Strict && (unresolved == 0 || resolved > 0), search.HadRaw)
+	// no Usenet release in play; nor a candidate passed over only because its probe was slow.
+	e.dropDeadStub(ctx, imdbID, existing, !addFailed && !usenetSeen && !probedSlow && search.Strict && (unresolved == 0 || resolved > 0), search.HadRaw)
 
 	e.setCache(e.recheckCache, imdbID, CacheEntry{Title: title, Reason: "no_better_stream", TS: time.Now().Unix()})
 	return false

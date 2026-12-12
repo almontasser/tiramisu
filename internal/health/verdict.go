@@ -16,7 +16,8 @@ const (
 	Dead Verdict = "dead"
 	// Thin: a torrent with at most 2 seeders in both.
 	Thin Verdict = "thin"
-	// Slow: slow in real playback on two days of the last 14, and neither dead nor thin.
+	// Slow: slow in real playback on two days of the last 14, or in the last two speed probes
+	// of a torrent, from two runs (Finding.Probe); and neither dead nor thin.
 	Slow Verdict = "slow"
 	// Holed: a Usenet release whose last two article checks each found an article on no server.
 	// It mostly plays, so it is replaced like a slow release: never by a dub, never dropped.
@@ -89,6 +90,9 @@ type Finding struct {
 	Usenet  bool    `json:"usenet"`
 	Seeders *int    `json:"seeders,omitempty"` // the latest scrape's, for a torrent
 	Reason  string  `json:"reason"`
+	// Probe: slow on the word of its speed probes alone, not of real playback. Such
+	// replacements have a cap of their own a run (Config.ProbeEpisodesPerRun, ProbeFilmsPerRun).
+	Probe bool `json:"probe,omitempty"`
 }
 
 // verdictInputs is everything a verdict is computed from.
@@ -98,6 +102,7 @@ type verdictInputs struct {
 	parked    func(hash string) bool // an Easynews post this build cannot serve
 	failed    map[string]bool        // past upstream's failure threshold
 	slow      map[string]bool
+	probes    map[string][]metadb.ProbeRow // the speed probes of each torrent, oldest first
 }
 
 // judge gives one filed release its verdict: "" when healthy or unknown.
@@ -133,6 +138,9 @@ func judge(hash string, in verdictInputs) Finding {
 	}
 	if (f.Verdict == "" || f.Verdict == Low) && in.slow[hash] {
 		f.Verdict, f.Reason = Slow, "slow in playback on two days of the last 14"
+	}
+	if (f.Verdict == "" || f.Verdict == Low) && !f.Usenet && probesSlow(in.probes[hash]) {
+		f.Verdict, f.Reason, f.Probe = Slow, "its last two speed probes, in two runs, were slow", true
 	}
 	return f
 }

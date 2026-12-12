@@ -19,14 +19,14 @@ type ProbeResult struct {
 	Longest time.Duration // the longest wait in it
 }
 
-// probeWorkers is how many speed probes run at once: one (the app also lets one run at a time
+// ProbeWorkers is how many speed probes run at once: one (the app also lets one run at a time
 // across the process, the filing gate's included). The 184 probes of 2026-12-12 ran 4 at a time
 // beside real playback, and 100 came back slow: 9 of them on swarms of 50 to 756 seeders, and
 // 12 of the 43 judged by their waiting share just past the 10 % line, at 10 to 14 %. Four probes
 // share the engine's connections and the host's bandwidth, so those results cannot tell a slow
 // swarm from probes slowing each other down. A probe stands for one playback; one at a time
 // takes the other probes out of what it measures.
-const probeWorkers = 1
+const ProbeWorkers = 1
 
 // countedProbes are the probes a verdict rests on: the health job's own (ProbeRun), run one at
 // a time, that judged something. The rows from before (4 at a time), the filing gate's (a
@@ -34,7 +34,7 @@ const probeWorkers = 1
 func countedProbes(rows []metadb.ProbeRow) []metadb.ProbeRow {
 	var out []metadb.ProbeRow
 	for _, p := range rows {
-		if p.Source == metadb.ProbeRun && p.Workers == probeWorkers && !p.Unknown() {
+		if p.Source == metadb.ProbeRun && p.Workers == ProbeWorkers && !p.Unknown() {
 			out = append(out, p)
 		}
 	}
@@ -58,9 +58,10 @@ func probeStrike(rows []metadb.ProbeRow) bool {
 
 // probeTorrents plays ProbesPerRun filed torrents for a couple of minutes each, one at a time,
 // and stores what each found (release_probes). The torrents whose last probe was slow come
-// first: a probe that found a torrent slow is repeated in the next run, and only two slow
-// probes in a row count. Then the ones played lately, then never probed, then the longest
-// since their last probe. Log only for now: no probe makes a verdict.
+// first: a probe that found a torrent slow is repeated in the next run, and a torrent slow in
+// two in a row is slow on the next run's verdicts (judge), which the replacement pass acts on
+// within its probe caps. Then the ones played lately, then never probed, then the longest
+// since their last probe.
 func (j *Job) probeTorrents(ctx context.Context, cfg Config, m *measured) {
 	if j.d.ProbeSpeed == nil || cfg.ProbesPerRun <= 0 {
 		return
@@ -81,8 +82,8 @@ func (j *Job) probeTorrents(ctx context.Context, cfg Config, m *measured) {
 		if m.usenet[h] || len(h) != 40 || (j.d.Playing != nil && j.d.Playing(h)) {
 			continue
 		}
-		// Already condemned by its scrapes: the replacement pass has it.
-		if v := m.findings[h].Verdict; v == Dead || v == Thin {
+		// Already condemned, by its scrapes, playback or probes: the replacement pass has it.
+		if m.findings[h].Verdict.unhealthy() {
 			continue
 		}
 		if largest(rows).Size <= 0 {
@@ -123,7 +124,7 @@ func (j *Job) probeTorrents(ctx context.Context, cfg Config, m *measured) {
 		if ctx.Err() != nil {
 			break
 		}
-		row := metadb.ProbeRow{Hash: h, At: j.d.Now().Unix(), Workers: probeWorkers, Source: metadb.ProbeRun}
+		row := metadb.ProbeRow{Hash: h, At: j.d.Now().Unix(), Workers: ProbeWorkers, Source: metadb.ProbeRun}
 		if err != nil {
 			// No bitrate in the file's head: no pace, no verdict. Stored, so the rotation moves on.
 			unknown++
@@ -146,6 +147,6 @@ func (j *Job) probeTorrents(ctx context.Context, cfg Config, m *measured) {
 			j.logf("  probe %s slow (%s): %s", h[:8], res.Slow, filepath.Base(r.Path))
 		}
 	}
-	j.summary("speed probes (log only): %d of %d torrents probed one at a time in %s, %d slow (%d of %d probed again slow twice in a row), %d without a bitrate",
+	j.summary("speed probes: %d of %d torrents probed one at a time in %s, %d slow (%d of %d probed again slow twice in a row), %d without a bitrate",
 		probed, len(hashes), time.Since(start).Round(time.Second), slow, confirmed, again, unknown)
 }

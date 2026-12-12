@@ -114,7 +114,8 @@ func (j *Job) act(ctx context.Context, cfg Config, m *measured) error {
 	}
 	var owned []string
 	for h, f := range m.findings {
-		if f.Verdict == Dead || f.Verdict == Thin || f.Verdict == Holed {
+		// A torrent slow in two probes in a row is no candidate either.
+		if f.Verdict == Dead || f.Verdict == Thin || f.Verdict == Holed || f.Probe {
 			w.unusable[h] = true
 		}
 		if f.Verdict.unhealthy() {
@@ -183,6 +184,7 @@ func (j *Job) act(ctx context.Context, cfg Config, m *measured) error {
 type epItem struct {
 	entry   metadb.EpisodeEntry
 	verdict Verdict
+	probe   bool // slow on the word of its speed probes alone (Finding.Probe)
 	rank    int
 	folder  string
 	season  int
@@ -280,7 +282,7 @@ func (j *Job) replaceEpisodes(ctx context.Context, w *work) {
 			case w.groups[filepath.Base(filepath.Dir(filepath.Dir(en.FilePath)))]:
 				skipped["episode group order"]++
 			default:
-				items = append(items, epItem{entry: en, verdict: f.Verdict, rank: workRank(f.Verdict, w.m.played[h]),
+				items = append(items, epItem{entry: en, verdict: f.Verdict, probe: f.Probe, rank: workRank(f.Verdict, w.m.played[h]),
 					folder: filepath.Base(filepath.Dir(filepath.Dir(en.FilePath))), season: seasonOfKey(en.EpisodeKey)})
 			}
 		}
@@ -302,13 +304,32 @@ func (j *Job) replaceEpisodes(ctx context.Context, w *work) {
 	}
 	order := rotate(groups)
 	left := j.Budget().left(metadb.BudgetEpisodes)
-	j.logf("unhealthy episodes %d in %d seasons; episode budget left today %d; left out %v", len(items), len(order), left, skipped)
+	probeLeft := w.cfg.ProbeEpisodesPerRun
+	j.logf("unhealthy episodes %d in %d seasons; episode budget left today %d, for slow speed probes this run %d; left out %v",
+		len(items), len(order), left, probeLeft, skipped)
 
+	probeCapped := 0
 	for _, g := range order {
 		if ctx.Err() != nil || left <= 0 {
 			break
 		}
 		sort.Slice(g.items, func(a, b int) bool { return g.items[a].entry.EpisodeKey < g.items[b].entry.EpisodeKey })
+		// Episodes slow on their probes' word alone take this run's probe cap as well.
+		kept := g.items[:0]
+		for _, it := range g.items {
+			if it.probe {
+				if probeLeft <= 0 {
+					probeCapped++
+					continue
+				}
+				probeLeft--
+			}
+			kept = append(kept, it)
+		}
+		g.items = kept
+		if len(g.items) == 0 {
+			continue
+		}
 		if len(g.items) > left {
 			g.items = g.items[:left]
 		}
@@ -317,6 +338,10 @@ func (j *Job) replaceEpisodes(ctx context.Context, w *work) {
 	}
 	if ctx.Err() == nil && left <= 0 && len(order) > 0 {
 		j.logf("the day's episode budget is spent: the rest waits for tomorrow")
+	}
+	if probeCapped > 0 {
+		j.logf("%d episode(s) slow in their speed probes wait for the next run: this run's cap of %d is spent",
+			probeCapped, w.cfg.ProbeEpisodesPerRun)
 	}
 }
 
@@ -338,12 +363,15 @@ func (j *Job) replaceSeason(ctx context.Context, w *work, g group) {
 		req.Exclude = append(req.Exclude, h)
 	}
 	req.DubAllowed = map[string]bool{}
+	req.UsenetFirst = len(g.items) > 0
 	for _, it := range g.items {
 		req.Entries = append(req.Entries, it.entry)
 		req.Exclude = append(req.Exclude, w.replaced["ep:"+it.entry.EpisodeKey]...)
 		verdicts[it.entry.EpisodeKey] = it.verdict
 		// A thin or slow release still plays: only a dead one gives way to a dub.
 		req.DubAllowed[it.entry.EpisodeKey] = it.verdict == Dead
+		// Usenet first when every release replaced was found slow by its probes.
+		req.UsenetFirst = req.UsenetFirst && it.probe
 	}
 	w.stats.epTried += len(g.items)
 	res, err := j.d.TV.Season(ctx, req)
@@ -440,6 +468,7 @@ func truncate(s string, n int) string {
 type filmItem struct {
 	r       row
 	verdict Verdict
+	probe   bool // slow on the word of its speed probes alone (Finding.Probe)
 	rank    int
 }
 
@@ -465,7 +494,7 @@ func (j *Job) replaceFilms(ctx context.Context, w *work) {
 			case w.triedRecently("film:" + r.IMDB):
 				skipped["tried this week"]++
 			default:
-				items = append(items, filmItem{r: r, verdict: f.Verdict, rank: workRank(f.Verdict, w.m.played[h])})
+				items = append(items, filmItem{r: r, verdict: f.Verdict, probe: f.Probe, rank: workRank(f.Verdict, w.m.played[h])})
 			}
 		}
 	}
@@ -476,21 +505,36 @@ func (j *Job) replaceFilms(ctx context.Context, w *work) {
 		return items[a].r.Path < items[b].r.Path
 	})
 	left := j.Budget().left(metadb.BudgetFilms)
-	j.logf("unhealthy films %d; film budget left today %d; left out %v", len(items), left, skipped)
+	probeLeft := w.cfg.ProbeFilmsPerRun
+	j.logf("unhealthy films %d; film budget left today %d, for slow speed probes this run %d; left out %v", len(items), left, probeLeft, skipped)
 	exclude := make([]string, 0, len(w.unusable))
 	for h := range w.unusable {
 		exclude = append(exclude, h)
 	}
+	probeCapped := 0
+	defer func() {
+		if probeCapped > 0 {
+			j.logf("%d film(s) slow in their speed probes wait for the next run: this run's cap of %d is spent",
+				probeCapped, w.cfg.ProbeFilmsPerRun)
+		}
+	}()
 	for _, it := range items {
 		if ctx.Err() != nil || left <= 0 {
 			break
+		}
+		if it.probe {
+			if probeLeft <= 0 {
+				probeCapped++
+				continue
+			}
+			probeLeft--
 		}
 		left--
 		w.stats.filmTried++
 		key := "film:" + it.r.IMDB
 		name := filepath.Base(it.r.Path)
 		res, err := j.d.Movies.Film(ctx, engines.FilmRequest{IMDB: it.r.IMDB, Replace: true, DryRun: w.cfg.DryRun, DubAllowed: it.verdict == Dead,
-			Exclude: append(append([]string{}, exclude...), w.replaced[key]...)})
+			UsenetFirst: it.probe, Exclude: append(append([]string{}, exclude...), w.replaced[key]...)})
 		switch {
 		case err != nil:
 			j.logf("  ! %s: %s", name, errString(err))

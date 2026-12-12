@@ -5,12 +5,14 @@ import (
 	"encoding/binary"
 	"errors"
 	"math"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"tiramisu/internal/health"
+	"tiramisu/internal/metadb"
 )
 
 // mkvHead is the head of a Matroska file lasting dur: EBML, Segment, Info with
@@ -136,4 +138,54 @@ func TestProbesRunOneAtATime(t *testing.T) {
 		t.Errorf("a cancelled wait: %v", err)
 	}
 	<-probeSlot
+}
+
+// The filing gate's probe stores what it found as a filing probe, answers from a probe made
+// since the last health run without probing again, and never probes a Usenet release.
+func TestCandidateProbe(t *testing.T) {
+	db, err := metadb.New(filepath.Join(t.TempDir(), "s.db"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Unix(1_800_000_000, 0)
+	runStart := now.Add(-time.Hour)
+	calls := 0
+	probe := func(ctx context.Context, hash string, fileID int, size int64) (health.ProbeResult, error) {
+		calls++
+		if hash == "cccc" {
+			return health.ProbeResult{}, errNoBitrate
+		}
+		return health.ProbeResult{Slow: "a read gave up", Bitrate: 1000}, nil
+	}
+	usenet := func(h string) bool { return h == "dddd" }
+	p := candidateProbe(probe, db, func() time.Time { return runStart }, usenet, func() time.Time { return now })
+
+	if slow, err := p(context.Background(), "AAAA", 0, 1); err != nil || slow == "" {
+		t.Fatalf("first probe: %q %v", slow, err)
+	}
+	if slow, err := p(context.Background(), "aaaa", 0, 1); err != nil || slow == "" || calls != 1 {
+		t.Errorf("a probe since the last run answers: %q %v, %d probes", slow, err, calls)
+	}
+	last, ok, _ := db.LatestProbe("aaaa")
+	if !ok || last.Source != metadb.ProbeFiling || last.Workers != health.ProbeWorkers || last.Slow == "" {
+		t.Errorf("stored %+v", last)
+	}
+	// A probe from before the last run started does not answer: the torrent is probed again.
+	if err := db.AddProbe(metadb.ProbeRow{Hash: "bbbb", At: runStart.Add(-time.Minute).Unix(), Bitrate: 1000, Workers: health.ProbeWorkers}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p(context.Background(), "bbbb", 0, 1); err != nil || calls != 2 {
+		t.Errorf("an old probe: %v, %d probes", err, calls)
+	}
+	// No bitrate: no verdict, stored, and answered as such afterwards.
+	if _, err := p(context.Background(), "cccc", 0, 1); !errors.Is(err, errNoBitrate) {
+		t.Errorf("no bitrate: %v", err)
+	}
+	if _, err := p(context.Background(), "cccc", 0, 1); !errors.Is(err, errNoBitrate) || calls != 3 {
+		t.Errorf("no bitrate, again: %v, %d probes", err, calls)
+	}
+	if _, err := p(context.Background(), "dddd", 0, 1); !errors.Is(err, errNotTorrent) || calls != 3 {
+		t.Errorf("a Usenet release: %v, %d probes", err, calls)
+	}
 }

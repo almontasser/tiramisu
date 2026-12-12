@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"tiramisu/internal/health"
+	"tiramisu/internal/metadb"
 	"tiramisu/internal/mkvinfo"
 )
 
@@ -101,7 +103,7 @@ func speedProbe(read probeReader, sleep func(context.Context, time.Duration) err
 type probeFunc func(ctx context.Context, hash string, fileID int, size int64) (health.ProbeResult, error)
 
 // probeSlot lets one speed probe run at a time in the process: the health job's and the filing
-// gate's (health.probeWorkers says why).
+// gate's (health.ProbeWorkers says why).
 var probeSlot = make(chan struct{}, 1)
 
 // oneAtATime makes p wait for the probe slot, or for ctx.
@@ -114,6 +116,47 @@ func oneAtATime(p probeFunc) probeFunc {
 		}
 		defer func() { <-probeSlot }()
 		return p(ctx, hash, fileID, size)
+	}
+}
+
+// errNotTorrent: a Usenet release is no swarm, so it has no speed probe.
+var errNotTorrent = errors.New("a Usenet release, not a torrent")
+
+// candidateProbe is the filing gate's probe (engines.SetCandidateProbe), and the hand add's: a
+// torrent probed since the last health run started is answered by that probe; any other is
+// probed (one at a time, with the health job's) and the probe stored as a filing probe, which
+// the health job reads to probe a release filed slow again first. Stored, an unfiled
+// candidate's probe lasts until the next run prunes the probes of releases not filed, so a
+// slow candidate is probed again at most once between two runs.
+func candidateProbe(probe probeFunc, db *metadb.DB, since func() time.Time, usenet func(string) bool, now func() time.Time) func(ctx context.Context, hash string, fileID int, size int64) (string, error) {
+	return func(ctx context.Context, hash string, fileID int, size int64) (string, error) {
+		hash = strings.ToLower(hash)
+		if usenet != nil && usenet(hash) {
+			return "", errNotTorrent
+		}
+		if db != nil {
+			if p, ok, err := db.LatestProbe(hash); err == nil && ok && p.Workers == health.ProbeWorkers && p.At >= since().Unix() {
+				if p.Unknown() {
+					return "", errNoBitrate
+				}
+				return p.Slow, nil
+			}
+		}
+		res, err := probe(ctx, hash, fileID, size)
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		row := metadb.ProbeRow{Hash: hash, At: now().Unix(), Workers: health.ProbeWorkers, Source: metadb.ProbeFiling}
+		if err == nil {
+			row.Slow, row.Bitrate, row.Waited, row.Longest = res.Slow, res.Bitrate, res.Waited, res.Longest
+		}
+		if db != nil {
+			_ = db.AddProbe(row)
+		}
+		if err != nil {
+			return "", err
+		}
+		return res.Slow, nil
 	}
 }
 

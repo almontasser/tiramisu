@@ -36,6 +36,9 @@ type tvHealthPass struct {
 	// replacement may file a dub over (nil outside Season: every dead row).
 	undub      bool
 	dubAllowed map[string]bool
+	// usenetFirst tries the Usenet singles before the packs: the release replaced was found
+	// slow by its speed probes.
+	usenetFirst bool
 }
 
 func (p *tvHealthPass) plan(e *TVGoEngine, key string, s TVStream) {
@@ -131,6 +134,9 @@ type SeasonRequest struct {
 	// DubAllowed lets a replacement file a dub over an entry when no other release is healthy:
 	// true for the entries whose release is dead.
 	DubAllowed map[string]bool
+	// UsenetFirst tries the Usenet releases before the torrents: every entry's release was found
+	// slow by its speed probes, and a torrent candidate must pass a probe before it is filed.
+	UsenetFirst bool
 }
 
 // SeasonResult is what the search did.
@@ -183,7 +189,7 @@ func (h *HealthTV) Season(ctx context.Context, req SeasonRequest) (SeasonResult,
 	e.processedThisRun = make(map[string]bool)
 	e.hp = &tvHealthPass{dryRun: req.DryRun, noSkip: true, offered: map[string]bool{},
 		offeredSeasons: map[int]bool{}, planned: map[string]string{}, usenet: map[string]bool{},
-		undub: req.Undub, dubAllowed: map[string]bool{}}
+		undub: req.Undub, dubAllowed: map[string]bool{}, usenetFirst: req.UsenetFirst}
 	for k, ok := range req.DubAllowed {
 		e.hp.dubAllowed[k] = ok
 	}
@@ -290,6 +296,8 @@ type movieHealthPass struct {
 	// undub: a dubbed film, replaced by any non-dubbed candidate, no margin, never a dub.
 	// dubAllowed lets a replacement file a dub when nothing else is healthy: a dead film only.
 	undub, dubAllowed bool
+	// usenetFirst tries the Usenet candidates first (FilmRequest.UsenetFirst).
+	usenetFirst bool
 }
 
 func (p *movieHealthPass) searched(conclusive bool) { p.strict = p.strict || conclusive }
@@ -346,6 +354,8 @@ type FilmRequest struct {
 	Undub bool
 	// DubAllowed lets a replacement file a dub when no other release is healthy: a dead film.
 	DubAllowed bool
+	// UsenetFirst tries the Usenet candidates before the torrents (SeasonRequest.UsenetFirst).
+	UsenetFirst bool
 }
 
 // FilmResult is what the search did.
@@ -373,7 +383,7 @@ func (h *HealthMovies) Film(ctx context.Context, req FilmRequest) (FilmResult, e
 		releaseDate = fmt.Sprint(year)
 	}
 	e.hp = &movieHealthPass{dryRun: req.DryRun, replace: req.Replace, undub: req.Undub, dubAllowed: req.DubAllowed,
-		exclude: map[string]bool{}}
+		usenetFirst: req.UsenetFirst, exclude: map[string]bool{}}
 	defer func() { e.hp = nil }()
 	for _, x := range append(req.Exclude, cur.hash) {
 		e.hp.exclude[strings.ToLower(x)] = true

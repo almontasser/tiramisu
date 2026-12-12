@@ -96,6 +96,14 @@ type TVGoEngine struct {
 	undubKeys map[string]bool
 	dubPass   bool
 
+	// slowCands are the candidates of the show in progress a speed probe found slow (probeGate);
+	// slowFallback and probeOff are set while fileSlowCandidates files them, and fallbackMagnet
+	// is the magnet of the one it is on.
+	slowCands      []slowCand
+	slowFallback   bool
+	probeOff       bool
+	fallbackMagnet string
+
 	invalidatePath func(string)
 
 	reITA         *regexp.Regexp
@@ -1133,6 +1141,7 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 	e.unresolvedSeasons = make(map[int]bool)
 	e.resolvedSeasons = make(map[int]bool)
 	e.triedHashes = make(map[string]bool)
+	e.slowCands = nil
 	for _, s := range streams {
 		if s.Hash != "" && s.Source != "usenet" {
 			e.resolvedSeasons[s.Season] = true
@@ -1160,12 +1169,31 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 	// was filed (dubKeyAllowed). An undub request never files a dub. The singles limit counts
 	// tries across both passes.
 	singlesProcessed := 0
+	usenetTried := map[int]bool{}
 	for _, dubs := range []bool{false, true} {
 		if dubs && e.hp != nil && e.hp.undub {
 			break
 		}
 		e.dubPass = dubs
 		before := created
+		// The health job's replacement of releases its speed probes found slow tries the
+		// Usenet releases first: no swarm serves them, and each torrent must pass a probe.
+		if !dubs && e.hp != nil && e.hp.usenetFirst {
+			for i, stream := range streams {
+				if stream.IsFullpack || stream.Dubbed || stream.Source != "usenet" || skippedSeasons[stream.Season] || seasonsComplete[stream.Season] {
+					continue
+				}
+				if singlesProcessed >= tvSinglesLimit {
+					break
+				}
+				usenetTried[i] = true
+				count, tried := e.processSingle(ctx, showName, imdbID, e.showDir(show), stream, show.FirstAirDate, knownTitles)
+				created += count
+				if tried {
+					singlesProcessed++
+				}
+			}
+		}
 		for _, stream := range streams {
 			if !stream.IsFullpack || stream.Dubbed != dubs {
 				continue
@@ -1205,8 +1233,8 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 		}
 
 		// Process singles
-		for _, stream := range streams {
-			if stream.IsFullpack || stream.Dubbed != dubs {
+		for i, stream := range streams {
+			if stream.IsFullpack || stream.Dubbed != dubs || usenetTried[i] {
 				continue
 			}
 			if dubs && !searched[stream.Season].Strict {
@@ -1236,6 +1264,9 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 		}
 	}
 	e.dubPass = false
+	// Episodes every candidate of which a speed probe found slow take the best of them, when
+	// absent or dead.
+	created += e.fileSlowCandidates(ctx, showName, imdbID, e.showDir(show), show.FirstAirDate, knownTitles)
 
 	// A season whose only releases gave no hash was not searched to the end: the reaper
 	// must not read it as "nothing replaces it". One failing link among releases that
@@ -1932,6 +1963,11 @@ func (e *TVGoEngine) extractSeeders(title string) int {
 // pickedMagnet resolves the release about to be added, when the indexer listed it
 // without a hash, and applies the hash gates classifyStream could not run without one.
 func (e *TVGoEngine) pickedMagnet(ctx context.Context, stream TVStream, title string) (string, bool) {
+	// The fallback files a candidate tried before: its magnet, without a second fetch.
+	if m := e.fallbackMagnet; m != "" {
+		e.fallbackMagnet = ""
+		return m, true
+	}
 	if stream.Hash != "" && e.triedHashes[strings.ToLower(stream.Hash)] {
 		return "", false
 	}
@@ -2003,6 +2039,7 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB, ta
 
 	created := 0
 	skipped := 0
+	probed := false
 	showDir := library.ShowDir(targetDir, showName, firstAirDate)
 	notTMDB := map[int]int{} // files left out, by a season TMDB doesn't list
 
@@ -2032,8 +2069,9 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB, ta
 		if e.processedThisRun[key] || replacedFrom("ep:"+key, hash) {
 			continue
 		}
-		// A dubbed pack never passes a live row, whatever its score.
-		if e.dubPass && !e.dubKeyAllowed(key) {
+		// A dubbed pack never passes a live row, whatever its score; nor does a pack its speed
+		// probe found slow.
+		if (e.dubPass || e.slowFallback) && !e.dubKeyAllowed(key) {
 			continue
 		}
 
@@ -2059,6 +2097,15 @@ func (e *TVGoEngine) processFullpack(ctx context.Context, showName, showIMDB, ta
 		if !ok {
 			e.processedThisRun[key] = true
 			continue
+		}
+		// One speed probe for the pack, at the first episode it would file: a pack that would
+		// file nothing costs no probe.
+		if !probed {
+			probed = true
+			if !e.probeGate(ctx, stream, magnet, hash, vf) {
+				e.releaseChange(kind)
+				break
+			}
 		}
 		if !e.createMKV(epPath, streamURL, vf.Length, magnet) {
 			e.releaseChange(kind)
@@ -2116,8 +2163,9 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 	if e.processedThisRun[key] || replacedFrom("ep:"+key, stream.Hash) {
 		return 0, false
 	}
-	// A dubbed release never passes a live row, whatever its score.
-	if e.dubPass && !e.dubKeyAllowed(key) {
+	// A dubbed release never passes a live row, whatever its score; nor does one its speed
+	// probe found slow.
+	if (e.dubPass || e.slowFallback) && !e.dubKeyAllowed(key) {
 		return 0, false
 	}
 
@@ -2200,6 +2248,10 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 	streamURL := fmt.Sprintf("%s/stream?link=%s&index=%d&play", e.gostorm.baseURL, hash, bestFile.ID)
 
 	if e.servedElsewhere(key, epPath, streamURL) {
+		return 0, true
+	}
+	if !e.probeGate(ctx, stream, magnet, hash, *bestFile) {
+		_, _ = e.dropTorrent(ctx, hash)
 		return 0, true
 	}
 	if e.createMKV(epPath, streamURL, bestFile.Length, magnet) {

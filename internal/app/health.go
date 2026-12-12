@@ -38,8 +38,11 @@ func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager], tv *engi
 		probe = oneAtATime(speedProbe(reader, sleepCtx, time.Now))
 	}
 	j := health.New(health.Deps{
-		DB:     stateDB,
-		Config: func() health.Config { return healthConfig(gc().Health, gc().ChangeBudget) },
+		DB: stateDB,
+		Config: func() health.Config {
+			c := gc()
+			return healthConfig(c.Health, c.ChangeBudget, c.TV, c.Movies)
+		},
 		Library: func(kind string) ([]library.Item, error) {
 			m := lib.Load()
 			if m == nil {
@@ -67,6 +70,17 @@ func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager], tv *engi
 		// sync and the film upgrades).
 		engines.SetVideoSizes(jellyfinReporter.VideoSizes)
 	}
+	// The filing gate: a torrent candidate of the health job's passes is filed once a speed probe
+	// found it fast enough to play.
+	if probe != nil {
+		since := func() time.Time {
+			if lr, ok := j.Last(); ok {
+				return lr.Started
+			}
+			return time.Now() // no run known: no probe is recent enough to answer for a torrent
+		}
+		engines.SetCandidateProbe(candidateProbe(probe, stateDB, since, usenetStore.Listed, time.Now))
+	}
 	engines.SetHealthSource(j.Source())
 	// Without a state DB there is no budget to keep: the syncs change as upstream does.
 	if stateDB != nil {
@@ -76,7 +90,9 @@ func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager], tv *engi
 	return j
 }
 
-func healthConfig(c config.HealthConfig, b config.ChangeBudgetConfig) health.Config {
+// healthConfig is the job's configuration. Its caps on replacements of releases slow in their
+// speed probes alone are the syncs' caps on replacing a release that still plays in one run.
+func healthConfig(c config.HealthConfig, b config.ChangeBudgetConfig, tv, movies config.SyncUpgradeConfig) health.Config {
 	return health.Config{
 		DryRun:               c.DryRun,
 		LowReadsPerRun:       c.LowReadsPerRun,
@@ -84,6 +100,8 @@ func healthConfig(c config.HealthConfig, b config.ChangeBudgetConfig) health.Con
 		Caps:                 metadb.BudgetCaps(b),
 		UpgradeSeasonsPerRun: c.UpgradeSeasonsPerRun,
 		ProbesPerRun:         c.ProbesPerRun,
+		ProbeEpisodesPerRun:  tv.MaxUpgradesPerRun,
+		ProbeFilmsPerRun:     movies.MaxUpgradesPerRun,
 	}
 }
 

@@ -38,6 +38,13 @@ type Config struct {
 	// ProbesPerRun is how many filed torrents a run speed-probes, one at a time
 	// (probeTorrents); 0 none.
 	ProbesPerRun int
+	// ProbeEpisodesPerRun and ProbeFilmsPerRun cap a run's replacements of releases slow on the
+	// word of their speed probes alone (Finding.Probe), in episodes and films: the syncs' caps on
+	// replacing a release that still plays in one run (tv.max_upgrades_per_run,
+	// movies.max_upgrades_per_run), so a probe gone wrong cannot swap more in a run than an
+	// upgrade sync may. The day's change budget applies too. 0 replaces none.
+	ProbeEpisodesPerRun int
+	ProbeFilmsPerRun    int
 	// Caps are the daily caps of change_budget, shared with the syncs.
 	Caps metadb.BudgetCaps
 }
@@ -279,8 +286,8 @@ func (j *Job) runOnce(ctx context.Context, cfg Config) (*measured, error) {
 
 // tail runs after the run is saved: the Usenet article checks (the first run checks every
 // release; what a check finds condemns a release only on the next run's verdicts, two failed
-// checks) and the torrent probes (minutes each, one at a time, changing nothing yet). They use
-// different servers, so they run together.
+// checks) and the torrent probes (minutes each, one at a time; a torrent slow in two probes in
+// a row is slow on the next run's verdicts). They use different servers, so they run together.
 func (j *Job) tail(ctx context.Context, cfg Config, m *measured) {
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -351,13 +358,16 @@ func (j *Job) measure(ctx context.Context, cfg Config) (*measured, error) {
 			m.findings[h] = f
 		}
 	}
-	slowFiled := 0
+	slowFiled, probeSlow := 0, 0
 	for _, f := range m.findings {
-		if f.Verdict == Slow {
+		switch {
+		case f.Verdict == Slow && f.Probe:
+			probeSlow++
+		case f.Verdict == Slow:
 			slowFiled++
 		}
 	}
-	j.logf("  slow in playback: %d listed, %d filed here", len(in.slow), slowFiled)
+	j.logf("  slow in playback: %d listed, %d filed here; slow in two speed probes in a row: %d", len(in.slow), slowFiled, probeSlow)
 	j.readLows(ctx, cfg, m)
 	j.report(m)
 	return m, nil
@@ -394,6 +404,9 @@ func (j *Job) inputs(now time.Time) (inputs, error) {
 	}
 	if in.played, err = j.d.DB.PlayedSince(now.Add(-slowWindow)); err != nil {
 		return in, fmt.Errorf("read the playbacks: %w", err)
+	}
+	if in.probes, err = j.d.DB.ProbeHistories(); err != nil {
+		return in, fmt.Errorf("read the speed probes: %w", err)
 	}
 	return in, nil
 }
