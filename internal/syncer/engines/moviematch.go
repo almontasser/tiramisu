@@ -182,6 +182,9 @@ type movieFilenameValidator struct {
 	loaded     bool
 	titles     []string
 	year       int
+	// yearRefused: a release was refused only for its year (fork). The fork's own rule keeps a
+	// dead film whose releases differ by the year alone (TestDeadFilmKeptWhenOnlyTheYearDiffers).
+	yearRefused bool
 }
 
 func (v *movieFilenameValidator) allows(ctx context.Context, filename, release, hash string) bool {
@@ -226,6 +229,9 @@ func (v *movieFilenameValidator) allowsName(ctx context.Context, mode, name, rel
 		v.logger.Printf("[MovieReleaseMatch] mode=%s imdb=%s hash=%s release=%q expected_titles=%q expected_year=%d reason=%s", mode, v.imdb, hash, release, v.titles, v.year, reason)
 	} else {
 		v.logger.Printf("[MovieMatch] mode=%s imdb=%s hash=%s file=%q release=%q: filename contradicts TMDB titles/year", mode, v.imdb, hash, name, release)
+	}
+	if mode == "enforce" && reason == "year_mismatch" {
+		v.yearRefused = true
 	}
 	return mode != "enforce"
 }

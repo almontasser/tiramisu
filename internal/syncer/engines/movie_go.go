@@ -1039,8 +1039,9 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 	// ordinary upgrade path.
 	// A drop without replacement needs every targeted indexer to have answered (Strict), and
 	// no Usenet release in play; nor a candidate passed over only because its probe was slow.
-	// Name rejection exhausts a resolved candidate, as upstream has it.
-	e.dropDeadStub(ctx, imdbID, existing, !addFailed && !usenetSeen && !probedSlow && search.Strict && (unresolved == 0 || resolved > 0), search.HadRaw)
+	// Upstream's name checks: a release refused as another film counts as tried, one refused
+	// only for its year keeps the stub, as the search's own name rule does.
+	e.dropDeadStub(ctx, imdbID, existing, !addFailed && !usenetSeen && !probedSlow && !filenameCheck.yearRefused && search.Strict && (unresolved == 0 || resolved > 0), search.HadRaw)
 
 	reason = "no_better_stream"
 	if releaseTitleRejected {
