@@ -71,15 +71,20 @@ func legacyLoadConfig() Config {
 
 		MusicDiscovery: DefaultMusicDiscovery(),
 
-		TorrentioURL:     "https://torrentio.strem.fun",
-		AnimeEnabled:     true,           // fork
-		AnimeGenreIDs:    []int{16},      // fork
-		AnimeLanguages:   []string{"ja"}, // fork
-		GoStormBaseURL:   "http://127.0.0.1:8090",
-		ProxyListenPort:  8080,
-		MetricsPort:      9080,
-		BlockListEnabled: false,
-		StallNotice:      true,
+		TorrentioURL:       "https://torrentio.strem.fun",
+		AnimeEnabled:       true,           // fork
+		AnimeGenreIDs:      []int{16},      // fork
+		AnimeLanguages:     []string{"ja"}, // fork
+		GoStormBaseURL:     "http://127.0.0.1:8090",
+		ProxyListenPort:    8080,
+		MetricsPort:        9080,
+		BlockListEnabled:   false,
+		StallNotice:        true,
+		BonjourEnabled:     true,
+		MovieFilenameCheck: "enforce",
+
+		MovieReleaseTitleCheck:  "enforce",
+		MovieRequireHomeRelease: true,
 
 		EnableTelemetry: true,
 		TelemetryURL:    "https://telemetry.gostream.workers.dev",

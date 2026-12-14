@@ -107,6 +107,7 @@ read only at import; a database moved elsewhere is set with `TIRAMISU_STATE_DB`.
 | `music_discovery.similar.max_fans` | `100000` | Similar artists with more Deezer fans are too known to suggest (0 = no limit) |
 | `music_discovery.similar.debut_years` | `15` | A similar artist's first album or EP must be at most this old (0 = any age) |
 | `tmdb_api_key` | *(none)* | TMDB API key |
+| `mdblist_api_key` | *(none)* | MDBList API key. The engine does not use it: paired player apps receive it for ratings. No Control Panel field yet: set it with `--import-config` |
 | `prowlarr.enabled` | `false` | Also search your Prowlarr indexers. Optional for movies and series, required for the music sync |
 | `prowlarr.api_key` | *(none)* | Prowlarr API key (Settings → General → API Key) |
 | `prowlarr.url` | *(none)* | Prowlarr base URL (e.g. `http://<prowlarr-host>:9696`) |
@@ -181,6 +182,134 @@ once and then let you fine-tune single fields:
   for when cold starts matter more than a Dolby Vision bump.
 - **Max Quality**: pushes resolution, HDR, Atmos and remux higher and tightens
   the seeder floor, for a library where quality always wins.
+
+### Movie release-title validation
+
+`movie_release_title_check` checks the indexer release name in movie and movie
+watchlist syncs before adding the candidate to the torrent engine. It takes effect
+after restart and is configurable through the existing configuration API/import.
+
+- Omitted or `"enforce"` (default): skip a contradictory release and try the next
+  scored candidate.
+- `"report"`: log clear contradictions without changing candidate selection, scoring,
+  or cleanup behavior.
+- `"off"`, empty, or unknown values: disable the release-title check.
+
+Both release and selected-file checks use the same matcher, including title/alias
+normalization and the adjacent-year tolerance. A label such as `Dune.1984` conflicts
+with the requested 2021 film; missing years, opaque IDs, incomplete subtitles,
+unknown translations, and unavailable TMDB metadata remain acceptable. Only known
+video extensions are removed, so a dotted year is not discarded as an extension.
+Only the first line of a name is matched; Torrentio's additional statistics lines
+are not title/year evidence.
+
+`[MovieReleaseMatch]` log entries contain the mode, requested IMDb ID, resolved hash,
+full release label, expected TMDB titles and year, and a reason (`year_mismatch`,
+`title_mismatch`, or `title_and_year_mismatch`). Labels are quoted so embedded
+newlines stay inside the log entry. A hashless indexer result is resolved through
+the existing fetch path before this check; an enforced rejection is not added to
+the torrent engine and needs no torrent removal.
+
+The two name checks share one lazy TMDB title/alias lookup sequence per title search
+(up to two requests). With release checking enabled, that sequence can run before
+addition; the later filename check reuses it. Disabling both name checks avoids
+these requests. Availability checking is independent. Report mode can still be
+followed by a rejection from the separately configured filename check.
+
+An exhausted search with enforced release-title rejections uses an IMDb-scoped
+recheck delay. It does not blacklist the hash for other movies, and switching out
+of enforce ignores that cooldown. The existing reaper condition is unchanged:
+a resolved but rejected candidate counts as searched and unusable, so it cannot
+keep an already-dead entry indefinitely. Live entries, incomplete searches,
+engine add failures, and cancellation retain their existing protections.
+Raw Library API/MCP additions, TV sync, and audio preferences are outside this check.
+
+### Movie filename validation
+
+`movie_filename_check` controls validation of the selected video filename after
+metadata arrives, in the movie and watchlist syncs. It takes effect after restart;
+set it through the existing configuration API or configuration import. There is
+no dedicated Control Panel field.
+
+```json
+{
+  "movie_filename_check": "enforce"
+}
+```
+
+- Omitted or `"enforce"` (default): skip a contradictory candidate and try the next
+  scored release.
+- `"report"`: log clear contradictions with `[MovieMatch]`, including the IMDb ID,
+  hash, selected filename and candidate release label; keep the existing selection.
+- `"off"`: no filename check or filename-only TMDB lookups.
+- Unrecognized values disable the check, rather than enabling rejection accidentally.
+
+The requested IMDb ID resolves the TMDB title, original title, alternative titles,
+and release year. These lookups happen at most once per candidate search (two TMDB
+requests, shared across that title's candidates and the release-title check).
+When release-title checking is disabled, they wait until a usable video file
+arrives. A lookup failure makes the check undecidable and allows the candidate;
+failed lookups are retried on the next search.
+
+Only the selected video's basename is checked, not the enclosing directory or a
+smaller matching file. The matcher shares the TV check's accent and punctuation
+normalization, strips common group/site prefixes and edition suffixes, and recognizes
+numbered forms such as "Part Two" and "2". Year, technical, and language markers
+bound the title. A shortened subtitle, an opaque ID, or a name sharing no meaningful
+word with a known title is undecidable and accepted. Different recognizable
+installments or conflicting years can be rejected. Missing evidence or unavailable
+TMDB titles are accepted. Missing years are allowed; adjacent years are tolerated for local
+release-date differences. Correctly named files can still contain different media,
+and TMDB's alias list can be incomplete: this is not media-content verification.
+
+A rejection does not blacklist the hash or cache it as invalid for other movies.
+When no candidate succeeds, the requested IMDb ID gets the existing recheck delay
+(6 hours for a 1080p entry, 48 hours for 4K, or 24 hours without an entry). This
+filename cooldown survives restarts and dead-release flags; switching to report/off
+ignores it. Filename rejection does not mark an existing stub dead. If the stub
+was already flagged dead, a complete search with no usable replacement can remove
+it under the existing reaper rules, even when every candidate fails the filename
+check. Incomplete searches, engine add failures, and cancellation still prevent
+reaping. Live stubs remain protected.
+The unused candidate follows the existing guarded release path. Report/off modes
+add no cleanup. Cancellation stops the sync without treating it as a filename
+contradiction. Existing stubs are not retrospectively
+validated. Raw Library API additions, candidate-label matching, release availability,
+TV validation, audio preference, and size policy are outside this check.
+
+### Movie release availability
+
+`movie_require_home_release` defaults to `true`. When enabled, movie and movie
+watchlist syncs require a digital or physical release date that has already passed
+before searching indexers or adding torrents. Turn it off through the configuration API
+or configuration import and restart; there is no dedicated Control Panel field.
+
+```json
+{
+  "movie_require_home_release": false
+}
+```
+
+The requested IMDb ID resolves to a single TMDB movie. Its
+[`release_dates`](https://developer.themoviedb.org/reference/movie-release-dates)
+entries qualify only for digital (type 4) or physical (type 5) releases. A qualifying
+release in any country is sufficient; theatrical/premiere and TV dates do not count.
+Timestamps are compared with the current instant, respecting their timezone;
+date-only values mean midnight UTC. Future, missing, or malformed dates do not qualify.
+
+Missing or ambiguous movie identity and failed TMDB requests defer the title for
+this sync. Availability deferrals do not create negative search caches, blacklist
+torrents, or remove existing entries, including entries already flagged dead.
+They are retried on the next eligible search, so updated dates or recovered metadata
+can allow the movie later. Once availability is confirmed, existing selection,
+filename validation, and dead-release cleanup rules apply normally.
+
+Set it to `false` to turn the check off: no availability requests are made. Enabled
+adds up to two TMDB lookups per eligible title evaluation, before the candidate
+search. This is independent of `movie_filename_check`; no persistent availability
+cache is added. Raw Library API/MCP additions and TV sync are outside this policy.
+A reported release date is metadata, not proof that a particular torrent is genuine
+or available in the user's country.
 
 ### Language
 

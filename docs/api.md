@@ -301,6 +301,63 @@ configuration and never in its history. If sign-in is on and that database canno
 
 ---
 
+## Player API (`/api/player/v1`)
+
+The Tiramisu player app pairs with the engine (the user approves the device in
+**Access → Devices**) and keeps a **player token**, which opens
+`/api/player/v1` and `POST /api/library/remove` (deleting a title from its page)
+and nothing else, even with sign-in off. The full list of
+endpoints is in `/api-docs`.
+
+The pairing hands the app the keys it uses itself: `tmdb_key` (artwork) and
+`mdblist_key` (ratings, from `mdblist_api_key`; empty when not set). A device
+already paired reads the current ones again, without pairing anew:
+
+```bash
+curl -H "Authorization: Bearer $PLAYER_TOKEN" http://127.0.0.1:9080/api/player/v1/keys
+# {"tmdb_key":"…","mdblist_key":"…"}
+```
+
+For a film file, the app can show what the engine knows of it, the same facts
+as the Library drawer: whether it starts instantly (`ready`: `instant`, `cold`
+or `dead` for no peers), the torrent name, size, duration and average bitrate,
+how much of the head is on the SSD and whether the tail is, when it was added
+and last played, and the failed swarm checks:
+
+```bash
+curl -H "Authorization: Bearer $PLAYER_TOKEN" \
+  'http://127.0.0.1:9080/api/player/v1/title?path=movies%2FDune_2021_2160p_DV_1a2b3c4d.mkv'
+# {"ready":"instant","release":"Dune.2021.2160p…","tags":["4K","DV"],"audio":["Atmos"],
+#  "size":61203456789,"duration_sec":9339,"bitrate_kbps":52421,"head_bytes":67108864,
+#  "tail_ready":true,"added_ns":1764500000000000000,"last_used":1764900000}
+```
+
+With Plex or Jellyfin configured, the app can play straight from the media
+server. It asks Tiramisu for a credential of its own; the admin token in the
+configuration never leaves the engine:
+
+```bash
+curl -H "Authorization: Bearer $PLAYER_TOKEN" http://127.0.0.1:9080/api/player/v1/mediaserver
+# {"type":"plex","url":"http://192.168.1.5:32400","name":"Living Room",
+#  "token":"transient-…","expires_at":1796569200}
+```
+
+- **Plex:** a transient token from the Plex server (`/security/token`). Plex
+  keeps it up to 48 hours and drops it when the server restarts; `expires_at`
+  is announced at 47 hours and Tiramisu hands out the same token until an hour
+  before that. Revoking the device cannot revoke a token already issued: it lapses
+  on its own.
+- **Jellyfin:** an API key per device, named `Tiramisu-<token id> <device>` in
+  the Jellyfin dashboard and reused on every call (`expires_at` is `0`). Revoking
+  the device in **Access → Devices** deletes its key. Like every Jellyfin API key,
+  it carries administrator rights on the Jellyfin server.
+- A media server configured as `localhost` is answered with the address the
+  device used to reach Tiramisu. `404` means no media server is configured,
+  `502` that it could not be reached or refused the admin token. After a `401`
+  from the media server, call again with `?refresh=1`.
+
+---
+
 ## HTTPS
 
 `:9080` can serve HTTPS itself: **Control Panel → Access → HTTPS**, switch it on,
@@ -377,7 +434,7 @@ whether a restart is pending; with sign-in on it needs a browser session, like t
 rest of `/api/auth/*` (tokens are refused).
 
 **Secrets are write-only.** `GET /api/config` never returns `plex.token`,
-`tmdb_api_key` or `prowlarr.api_key`: it reports whether each is set in
+`tmdb_api_key`, `prowlarr.api_key` or `mdblist_api_key`: it reports whether each is set in
 `secrets_configured`. A `POST` that leaves one empty keeps the stored value.
 
 ---

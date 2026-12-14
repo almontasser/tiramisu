@@ -30,6 +30,10 @@ func shortAwayFromEOF(n, want int, off, size int64) bool {
 // refetched; if they still cannot be produced, EIO is returned, which the kernel does not
 // cache, so the read is retried instead of a hole being made permanent.
 func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	// Shutdown's drain cancels the gated context, so a blocked read ends before os.Exit.
+	fuseCtx, done := vfs.ReadGate.Enter(fuseCtx)
+	defer done()
+
 	// A read against a swarm with no seeders never returns on its own, and the
 	// caller inherits that: a media scanner's probe blocks forever, the scanner
 	// retries, and the blocked probes pile up until nothing else gets a slot.
@@ -76,7 +80,7 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (fuse.
 		return nil, syscall.EIO
 	}
 	if errno != 0 || res == nil {
-		return res, errno
+		return res, vfs.ReadGate.Errno(errno)
 	}
 
 	total := stallNotices.Guard(h.path, dest, off, res.Size())
@@ -91,7 +95,7 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (fuse.
 
 	for attempt := 0; attempt < shortReadRefillAttempts && shortAwayFromEOF(total, len(dest), off, h.size); attempt++ {
 		if fuseCtx.Err() != nil {
-			return nil, syscall.EINTR
+			return nil, vfs.ReadGate.Errno(syscall.EINTR)
 		}
 		if time.Now().After(deadline) {
 			break // a blocked FUSE read puts smbd in D-state; bail out rather than hang
@@ -224,20 +228,7 @@ func (h *MkvHandle) readInner(fuseCtx context.Context, dest []byte, off int64) (
 	// stream where this uncached path work reached ~29% of total CPU).
 	// Checked after SSD path above so initial reads within warmup zone are still served.
 	if h.state.Load() == stateWarmup {
-		isSeek := false
-		naturalProgression := false
-		if prevOff == -1 {
-			if off >= warmup.FileSize {
-				isSeek = true
-			}
-		} else if off != 0 && !headerRead {
-			budget := int64(gc().ReadAheadBudget)
-			if off > prevOff+budget || prevOff > off+budget {
-				isSeek = true
-			} else if off >= warmup.FileSize {
-				naturalProgression = true
-			}
-		}
+		isSeek, naturalProgression := streampolicy.WarmupExit(prevOff, off, headerRead, int64(gc().ReadAheadBudget), warmup.FileSize, h.size, warmup.TailWarmupSize)
 		if isSeek || naturalProgression {
 			h.state.Store(stateStreaming)
 			if naturalProgression {

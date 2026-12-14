@@ -29,6 +29,10 @@ import (
 
 // MovieGoEngine is the pure Go implementation of movie sync.
 type MovieGoEngine struct {
+	movieReleaseTitleCheck  string
+	movieRequireHomeRelease bool
+	movieFilenameCheck      string
+
 	gostorm   *GoStormClient
 	tmdb      *tmdb.Client
 	torrentio *torrentio.Client
@@ -104,6 +108,10 @@ type BlacklistData struct {
 
 // MovieEngineConfig holds config for the movie engine.
 type MovieEngineConfig struct {
+	MovieReleaseTitleCheck  string
+	MovieRequireHomeRelease bool
+	MovieFilenameCheck      string
+
 	GoStormURL      string
 	Torrents        Backend // the engine (stub URLs still use GoStormURL)
 	TMDBAPIKey      string
@@ -192,6 +200,10 @@ func NewMovieGoEngine(cfg MovieEngineConfig) *MovieGoEngine {
 	logger := log.New(io.MultiWriter(os.Stdout, logFile), "[MovieSync] ", log.LstdFlags)
 
 	e := &MovieGoEngine{
+		movieReleaseTitleCheck:  cfg.MovieReleaseTitleCheck,
+		movieRequireHomeRelease: cfg.MovieRequireHomeRelease,
+		movieFilenameCheck:      cfg.MovieFilenameCheck,
+
 		gostorm:   NewGoStormClient(cfg.Torrents, cfg.GoStormURL),
 		tmdb:      tmdb.NewClient(cfg.TMDBAPIKey),
 		torrentio: torrentio.NewClient(cfg.TorrentioURL, torrentioOptions),
@@ -302,13 +314,14 @@ func (e *MovieGoEngine) flagDeadTitles(existingIndex map[string]movieFile) {
 		}
 		e.deadTitles[imdbID] = true
 		e.setCache(e.noMKVCache, mf.hash, CacheEntry{Reason: "dead_swarm", TS: time.Now().Unix()})
-		// Every negative cache has to go, not just the recheck one: a title that hit
-		// no_streams (24h) or add_failed (168h) would log "re-searching" and then return
-		// from evaluateTitle without searching anything, for up to a week.
-		delete(e.recheckCache, imdbID)
+		// Clear stale search failures, but preserve title-scoped name-check cooldowns.
+		// A dead existing release does not change the identity of rejected candidates.
+		if reason := e.recheckCache[imdbID].Reason; reason != "filename_mismatch" && reason != "release_title_mismatch" {
+			delete(e.recheckCache, imdbID)
+		}
 		delete(e.noStreamsCache, imdbID)
 		delete(e.addFailCache, imdbID)
-		e.logger.Printf("[MovieSync] Dead release for %s (%s): re-searching", filepath.Base(mf.path), mf.hash[:8])
+		e.logger.Printf("[MovieSync] Dead release for %s (%s): flagged for replacement search", filepath.Base(mf.path), mf.hash[:8])
 	}
 }
 
@@ -673,6 +686,9 @@ func candidateBlocked(stubDead bool, candidateScore, existingScore int) (blocked
 // older than the six-month window - can still be reached, which is the only way the
 // reaper sees an aging library.
 func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releaseDate string, year int, existing movieFile, diskHashes map[string]bool) bool {
+	if ctx.Err() != nil {
+		return false
+	}
 	// TTL recheck upgrade-aware: 1080p esistente → 6h (cerca upgrade 4K),
 	// 4K esistente → 48h, nessun file → 24h.
 	recheckTTL := recheckNoFileTTL
@@ -681,6 +697,21 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 			recheckTTL = recheckCacheTTL
 		} else {
 			recheckTTL = recheck1080pTTL
+		}
+	}
+
+	reason := e.recheckCache[imdbID].Reason
+	if reason == "filename_mismatch" || reason == "release_title_mismatch" {
+		mode := e.movieFilenameCheck
+		if reason == "release_title_mismatch" {
+			mode = e.movieReleaseTitleCheck
+		}
+		if mode != "enforce" {
+			delete(e.recheckCache, imdbID)
+		} else if e.hp == nil && e.isInCache(e.recheckCache, imdbID, recheckTTL) {
+			// The cooldown is for the syncs, dead stubs included, as upstream has it; the health
+			// job's requests skip it, as they skip the negative caches below.
+			return false
 		}
 	}
 
@@ -704,9 +735,19 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 	// gate leaves the Usenet indexers out of the search, it filters nothing afterwards.
 	usenetOK := e.usenetRun && (existing.path == "" || e.deadTitles[imdbID])
 
+	// The home-release requirement keeps a film the library lacks from being filed off a
+	// theatrical rip. A film already filed is upgraded or replaced whatever TMDB lists: many
+	// older films have no digital or physical date there.
+	if existing.path == "" && e.hp == nil && !movieHomeReleaseAllowed(ctx, e.movieRequireHomeRelease, imdbID, e.tmdb, e.logger) {
+		return false
+	}
+
 	// Get streams
 	e.logger.Printf("[MovieSync] Processing: %s (%s)", title, imdbID)
 	candidates, search, err := e.getMovieStreams(ctx, imdbID, title, year, 0, usenetOK)
+	if ctx.Err() != nil {
+		return false
+	}
 	if err != nil {
 		// A search that never completed says nothing about the title. Caching it would
 		// hide the film for a day over a transient indexer timeout.
@@ -805,8 +846,14 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 		usenetFirst(candidates, func(c MovieStream) bool { return c.Source == "usenet" })
 	}
 
+	filenameCheck := movieFilenameValidator{mode: e.movieFilenameCheck, imdb: imdbID, client: e.tmdb, logger: e.logger}
+	filenameRejected, releaseTitleRejected := false, false
+
 	// Try candidates
 	for _, c := range candidates {
+		if ctx.Err() != nil {
+			return false
+		}
 		isUsenet := c.Source == "usenet"
 		// A release the health job excludes (the incumbent, an unhealthy or failing one) says
 		// nothing about what Usenet holds for the film.
@@ -875,9 +922,20 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 			continue
 		}
 		tried[hash] = true
+		allowedRelease := filenameCheck.allowsRelease(ctx, e.movieReleaseTitleCheck, c.Title, hash)
+		if ctx.Err() != nil {
+			return false
+		}
+		if !allowedRelease {
+			releaseTitleRejected = true
+			continue
+		}
 
 		magnet := releaseMagnetFrom(ctx, e.gostorm, hash, title, src, e.logger.Printf)
 		addedHash, confirmed, err := e.gostorm.AddTorrentConfirmed(ctx, magnet, title)
+		if ctx.Err() != nil {
+			return false
+		}
 		// Sonarr's grab loop (ProcessDownloadDecisions.cs, 03f822c782, lines 51-114 and
 		// 196-227): a release that is not available is passed for the next one, with no cap;
 		// once the download client is unavailable, no other release of that protocol is tried.
@@ -906,6 +964,9 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 		}
 
 		info, err := e.gostorm.GetTorrentInfo(ctx, hash, maxWait)
+		if ctx.Err() != nil {
+			return false
+		}
 		if err != nil {
 			e.setCache(e.noMKVCache, hash, CacheEntry{Reason: "metadata_timeout", TS: time.Now().Unix()})
 			_, _ = e.dropTorrent(ctx, hash)
@@ -925,6 +986,15 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 		if bestFile == nil {
 			e.logger.Printf("[MovieSync] %s: cannot tell which file of %s is the movie, skipping it", title, c.Hash[:8])
 			e.setCache(e.noMKVCache, hash, CacheEntry{Reason: "ambiguous_files", TS: time.Now().Unix()})
+			_, _ = e.dropTorrent(ctx, hash)
+			continue
+		}
+		allowed := filenameCheck.allows(ctx, bestFile.Path, c.Title, hash)
+		if ctx.Err() != nil {
+			return false
+		}
+		if !allowed {
+			filenameRejected = true
 			_, _ = e.dropTorrent(ctx, hash)
 			continue
 		}
@@ -948,6 +1018,9 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 		_, _ = e.dropTorrent(ctx, hash)
 	}
 
+	if ctx.Err() != nil {
+		return false
+	}
 	// Every candidate a probe passed over was slow: an absent or dead film takes the best of
 	// them rather than nothing. Its slow probe is stored, so the health job probes it again
 	// first.
@@ -966,9 +1039,17 @@ func (e *MovieGoEngine) evaluateTitle(ctx context.Context, imdbID, title, releas
 	// ordinary upgrade path.
 	// A drop without replacement needs every targeted indexer to have answered (Strict), and
 	// no Usenet release in play; nor a candidate passed over only because its probe was slow.
+	// Name rejection exhausts a resolved candidate, as upstream has it.
 	e.dropDeadStub(ctx, imdbID, existing, !addFailed && !usenetSeen && !probedSlow && search.Strict && (unresolved == 0 || resolved > 0), search.HadRaw)
 
-	e.setCache(e.recheckCache, imdbID, CacheEntry{Title: title, Reason: "no_better_stream", TS: time.Now().Unix()})
+	reason = "no_better_stream"
+	if releaseTitleRejected {
+		reason = "release_title_mismatch"
+	}
+	if filenameRejected {
+		reason = "filename_mismatch"
+	}
+	e.setCache(e.recheckCache, imdbID, CacheEntry{Title: title, Reason: reason, TS: time.Now().Unix()})
 	return false
 }
 

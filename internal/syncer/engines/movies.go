@@ -20,6 +20,10 @@ type MoviesSyncer struct {
 
 // MoviesSyncerConfig holds config for the Go movie engine.
 type MoviesSyncerConfig struct {
+	MovieReleaseTitleCheck  string
+	MovieRequireHomeRelease bool
+	MovieFilenameCheck      string
+
 	GoStormURL      string
 	Torrents        Backend // the engine (stub URLs still use GoStormURL)
 	TMDBAPIKey      string
@@ -74,6 +78,10 @@ func NewMoviesSyncer(cfg MoviesSyncerConfig) *MoviesSyncer {
 	}
 
 	engineCfg := MovieEngineConfig{
+		MovieReleaseTitleCheck:  cfg.MovieReleaseTitleCheck,
+		MovieRequireHomeRelease: cfg.MovieRequireHomeRelease,
+		MovieFilenameCheck:      cfg.MovieFilenameCheck,
+
 		GoStormURL:      cfg.GoStormURL,
 		Torrents:        cfg.Torrents,
 		TMDBAPIKey:      cfg.TMDBAPIKey,

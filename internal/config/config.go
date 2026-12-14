@@ -374,6 +374,8 @@ type Config struct {
 	// StallNotice plays a notice in place of a film whose swarm cannot carry it at startup. On by
 	// default; no Control Panel field: export/import the configuration to turn it off.
 	StallNotice bool `json:"stall_notice"`
+	// BonjourEnabled announces the player API on the LAN as _tiramisu._tcp. Read at startup.
+	BonjourEnabled bool `json:"bonjour_enabled"`
 	// BlockListFilter keeps only the ranges whose description matches this regexp.
 	// Empty keeps the whole list. See blockedIP.go for why published lists need it.
 	BlockListFilter string `json:"blocklist_filter"`
@@ -428,8 +430,10 @@ type Config struct {
 		TVLibraryID    int    `json:"tv_library_id"`
 		MusicLibraryID int    `json:"music_library_id"`
 	} `json:"plex"`
-	TMDBAPIKey   string `json:"tmdb_api_key"`
-	TorrentioURL string `json:"torrentio_url"` // Torrentio base URL; empty turns Torrentio off
+	TMDBAPIKey string `json:"tmdb_api_key"`
+	// MDBListAPIKey is not used by the engine: paired player apps receive it for ratings.
+	MDBListAPIKey string `json:"mdblist_api_key"`
+	TorrentioURL  string `json:"torrentio_url"` // Torrentio base URL; empty turns Torrentio off
 
 	// --- Prowlarr Indexer ---
 	Prowlarr prowlarr.ConfigProwlarr `json:"prowlarr"`
@@ -494,6 +498,15 @@ type Config struct {
 
 	// --- Quality Scoring ---
 	QualityScoringConfig QualityScoringConfig `json:"quality_scoring"`
+
+	// MovieFilenameCheck: "enforce" (default), "report", or "off" (also unknown values).
+	MovieFilenameCheck string `json:"movie_filename_check,omitempty"`
+
+	// MovieReleaseTitleCheck: "enforce" (default), "report", or "off" (also empty/unknown).
+	MovieReleaseTitleCheck string `json:"movie_release_title_check"`
+
+	// MovieRequireHomeRelease defers movie sync until a digital/physical release date has passed. On by default.
+	MovieRequireHomeRelease bool `json:"movie_require_home_release"`
 
 	// --- Language Matching ---
 	Language LanguageConfig `json:"language"`
@@ -622,16 +635,21 @@ func defaults() Config {
 
 		MusicDiscovery: DefaultMusicDiscovery(),
 
-		TorrentioURL:     "https://torrentio.strem.fun",
-		TVMaxSeasons:     0,
-		AnimeEnabled:     true,
-		AnimeGenreIDs:    []int{16},      // TMDB "Animation"
-		AnimeLanguages:   []string{"ja"}, // original_language
-		GoStormBaseURL:   "http://127.0.0.1:8090",
-		ProxyListenPort:  8080,
-		MetricsPort:      9080,
-		BlockListEnabled: false,
-		StallNotice:      true,
+		TorrentioURL:       "https://torrentio.strem.fun",
+		TVMaxSeasons:       0,
+		AnimeEnabled:       true,
+		AnimeGenreIDs:      []int{16},      // TMDB "Animation"
+		AnimeLanguages:     []string{"ja"}, // original_language
+		GoStormBaseURL:     "http://127.0.0.1:8090",
+		ProxyListenPort:    8080,
+		MetricsPort:        9080,
+		BlockListEnabled:   false,
+		StallNotice:        true,
+		BonjourEnabled:     true,
+		MovieFilenameCheck: "enforce",
+
+		MovieReleaseTitleCheck:  "enforce",
+		MovieRequireHomeRelease: true,
 
 		EnableTelemetry: true,
 		TelemetryURL:    "https://telemetry.gostream.workers.dev",
