@@ -1167,7 +1167,7 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 	// Two passes (the language rules): every release but the dubbed ones, packs then singles;
 	// then the dubbed ones, only for seasons searched Strict and only where no healthy release
 	// was filed (dubKeyAllowed). An undub request never files a dub. The singles limit counts
-	// tries across both passes.
+	// tries across both passes; the episodes the health job replaces have none (singleSpent).
 	singlesProcessed := 0
 	usenetTried := map[int]bool{}
 	for _, dubs := range []bool{false, true} {
@@ -1183,13 +1183,15 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 				if stream.IsFullpack || stream.Dubbed || stream.Source != "usenet" || skippedSeasons[stream.Season] || seasonsComplete[stream.Season] {
 					continue
 				}
-				if singlesProcessed >= tvSinglesLimit {
-					break
+				key := e.episodeKey(showName, show.FirstAirDate, stream.Season, stream.EpisodeNum)
+				if e.singleSpent(key, singlesProcessed) {
+					continue
 				}
 				usenetTried[i] = true
+				unhealthy := e.unhealthyKey(key)
 				count, tried := e.processSingle(ctx, showName, imdbID, e.showDir(show), stream, show.FirstAirDate, knownTitles)
 				created += count
-				if tried {
+				if tried && !unhealthy {
 					singlesProcessed++
 				}
 			}
@@ -1204,7 +1206,7 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 			if skippedSeasons[stream.Season] {
 				continue
 			}
-			if seasonsComplete[stream.Season] {
+			if seasonsComplete[stream.Season] || e.hp.late() {
 				continue
 			}
 			// Pre-check: if season is already complete in registry at equal/lower quality, skip
@@ -1240,22 +1242,25 @@ func (e *TVGoEngine) processShow(ctx context.Context, show tmdb.TVShow, seasons 
 			if dubs && !searched[stream.Season].Strict {
 				continue
 			}
-			if singlesProcessed >= tvSinglesLimit {
-				break
-			}
 			if skippedSeasons[stream.Season] {
 				continue
 			}
 			if seasonsComplete[stream.Season] {
 				continue
 			}
+			key := e.episodeKey(showName, show.FirstAirDate, stream.Season, stream.EpisodeNum)
+			if e.singleSpent(key, singlesProcessed) {
+				continue
+			}
 
+			unhealthy := e.unhealthyKey(key)
 			count, tried := e.processSingle(ctx, showName, imdbID, e.showDir(show), stream, show.FirstAirDate, knownTitles)
 			created += count
 			// Only a release that reached the swarm counts: one skipped because its episode is
 			// already on disk costs nothing, and counting it let the episodes on disk use up the
-			// limit before any missing one was tried.
-			if tried {
+			// limit before any missing one was tried. Nor does a try for an episode the health
+			// job replaces (singleSpent).
+			if tried && !unhealthy {
 				singlesProcessed++
 			}
 		}
@@ -2150,6 +2155,7 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 	}
 	usenet := stream.Source == "usenet"
 	if usenet && e.usenetDown {
+		e.passOver(e.episodeKey(showName, firstAirDate, season, episode))
 		return 0, false
 	}
 	// A Usenet release's size is known before the grab: one under the floor would cost an
@@ -2202,11 +2208,17 @@ func (e *TVGoEngine) processSingle(ctx context.Context, showName, showIMDB, targ
 
 	magnet, ok := e.pickedMagnet(ctx, stream, title)
 	if !ok {
+		e.noteTried(key)
 		return 0, true
 	}
 	hash, err := e.gostorm.AddTorrent(ctx, magnet, title)
 	if usenet && err != nil {
 		e.usenetAddFailed(stream.Hash, title, err)
+	}
+	if usenet && e.usenetDown {
+		e.passOver(key) // Usenet failed, not the release
+	} else {
+		e.noteTried(key)
 	}
 	if err != nil || hash == "" {
 		return 0, true

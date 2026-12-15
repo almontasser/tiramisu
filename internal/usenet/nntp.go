@@ -93,6 +93,31 @@ func (s *Server) get(ctx context.Context) (*conn, error) {
 	}
 }
 
+// fresh opens a new connection, never a pooled one: a server that closed one idle connection
+// has usually closed the others too. At the cap it closes an idle one to make room.
+func (s *Server) fresh(ctx context.Context) (*conn, error) {
+	for {
+		select {
+		case s.slots <- struct{}{}:
+			c, err := s.connect(ctx)
+			if err != nil {
+				<-s.slots
+				return nil, err
+			}
+			return c, nil
+		default:
+		}
+		select {
+		case c := <-s.idle:
+			s.drop(c)
+		case s.slots <- struct{}{}:
+			<-s.slots // a slot came free: the loop takes it
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+}
+
 func (s *Server) put(c *conn) {
 	select {
 	case s.idle <- c:
@@ -146,11 +171,15 @@ func (c *conn) cmd(format string, args ...any) (int, string, error) {
 }
 
 // do runs one command on a pooled connection. A connection that failed, or that the context
-// interrupted, is closed rather than pooled: it may be mid-answer. One that came from the pool
-// gets one retry on a fresh connection, since the server may have closed it while idle.
+// interrupted, is closed rather than pooled: it may be mid-answer. The command gets one retry,
+// always on a new connection, since the server may have closed the pooled ones while idle.
 func (s *Server) do(ctx context.Context, f func(c *conn) error) error {
 	for attempt := 0; ; attempt++ {
-		c, err := s.get(ctx)
+		open := s.get
+		if attempt > 0 {
+			open = s.fresh
+		}
+		c, err := open(ctx)
 		if err != nil {
 			if ctx.Err() == nil {
 				s.errs.Add(1)

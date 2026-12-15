@@ -100,6 +100,7 @@ func healthConfig(c config.HealthConfig, b config.ChangeBudgetConfig, tv, movies
 		LowReadsPerRun:       c.LowReadsPerRun,
 		BadHashesFile:        c.BadHashesFile,
 		Caps:                 metadb.BudgetCaps(b),
+		ReplaceMinutes:       c.ReplaceMinutes,
 		UpgradeSeasonsPerRun: c.UpgradeSeasonsPerRun,
 		ProbesPerRun:         c.ProbesPerRun,
 		ProbeEpisodesPerRun:  tv.MaxUpgradesPerRun,

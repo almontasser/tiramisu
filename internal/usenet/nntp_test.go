@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/textproto"
 	"strings"
 	"testing"
 	"time"
@@ -139,5 +140,23 @@ func TestAStrayArticleMakesWayForTheNextServer(t *testing.T) {
 	// Filing: a first article that is not a file's first makes way too.
 	if _, err := Build(context.Background(), Servers{stray, good}, []NZBFile{{IDs: []string{"a@x"}}}, []string{"v.mkv"}); err != nil && strings.Contains(err.Error(), "starts at byte") {
 		t.Fatalf("build took the stray first article: %v", err)
+	}
+}
+
+// A server that closed its idle connections closed them all: the retry opens a new one rather
+// than taking the next dead one from the pool, and the cap on connections holds.
+func TestRetryNeverTakesAPooledConnection(t *testing.T) {
+	s := fakeServer("430")
+	for range cap(s.idle) {
+		client, srv := net.Pipe()
+		srv.Close()
+		s.slots <- struct{}{}
+		s.idle <- &conn{nc: client, tp: textproto.NewConn(client)}
+	}
+	if ok, err := s.Stat(context.Background(), "a@x"); ok || err != nil {
+		t.Fatalf("with every pooled connection dead: %v %v; want the server's answer", ok, err)
+	}
+	if n := len(s.slots); n > cap(s.slots) || n != len(s.idle) {
+		t.Errorf("%d slots held for %d idle connections", n, len(s.idle))
 	}
 }

@@ -33,6 +33,9 @@ type Config struct {
 	LowReadsPerRun int
 	// BadHashesFile lists releases (one hash a line) never replaced or filed; "" for none.
 	BadHashesFile string
+	// ReplaceMinutes ends a run's episode replacements, the rest waiting for the next run; 0: no
+	// limit.
+	ReplaceMinutes int
 	// UpgradeSeasonsPerRun bounds the seasons the upgrade pass searches a run.
 	UpgradeSeasonsPerRun int
 	// ProbesPerRun is how many filed torrents a run speed-probes, one at a time

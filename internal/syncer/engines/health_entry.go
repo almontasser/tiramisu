@@ -39,6 +39,57 @@ type tvHealthPass struct {
 	// usenetFirst tries the Usenet singles before the packs: the release replaced was found
 	// slow by its speed probes.
 	usenetFirst bool
+	// replace: a Replace request, whose episodes are tried until a candidate files, past
+	// tvSinglesLimit, up to until (zero: no limit).
+	replace bool
+	until   time.Time
+	// tried: a candidate for the key was tried and the failure was the candidate's own;
+	// passedOver: one was left untried (until passed, Usenet unavailable). A key passed over and
+	// never tried was not searched to an end: SeasonResult.Deferred.
+	tried, passedOver map[string]bool
+	// cut: until passed with releases of the season left.
+	cut bool
+}
+
+// late reports that the pass's time is up.
+func (p *tvHealthPass) late() bool {
+	if p == nil || p.until.IsZero() || time.Now().Before(p.until) {
+		return false
+	}
+	p.cut = true
+	return true
+}
+
+// unhealthyKey reports a key the health job asked to replace, not replaced yet.
+func (e *TVGoEngine) unhealthyKey(key string) bool {
+	return e.hp != nil && e.hp.replace && e.deadEpisodeKeys[key]
+}
+
+// singleSpent reports whether a single is left untried: past the pass's time, or past
+// tvSinglesLimit tries, which the episodes the health job replaces neither count in nor stop at
+// (Sonarr's grab loop goes down an episode's releases until one is grabbed). Left untried, an
+// unhealthy episode is noted, so the job searches it again on its next run.
+func (e *TVGoEngine) singleSpent(key string, tries int) bool {
+	if e.hp.late() {
+		e.passOver(key)
+		return true
+	}
+	return tries >= tvSinglesLimit && !e.unhealthyKey(key)
+}
+
+// passOver notes a candidate for an unhealthy episode left untried, unless the episode was
+// settled already or the candidate is a dub it may not take.
+func (e *TVGoEngine) passOver(key string) {
+	if e.unhealthyKey(key) && !e.processedThisRun[key] && (!e.dubPass || e.dubKeyAllowed(key)) {
+		e.hp.passedOver[key] = true
+	}
+}
+
+// noteTried notes that a candidate for key was tried to an end.
+func (e *TVGoEngine) noteTried(key string) {
+	if e.hp != nil && e.hp.tried != nil {
+		e.hp.tried[key] = true
+	}
 }
 
 func (p *tvHealthPass) plan(e *TVGoEngine, key string, s TVStream) {
@@ -137,6 +188,9 @@ type SeasonRequest struct {
 	// UsenetFirst tries the Usenet releases before the torrents: every entry's release was found
 	// slow by its speed probes, and a torrent candidate must pass a probe before it is filed.
 	UsenetFirst bool
+	// Until ends the tries of a Replace request, zero for none: the episodes not tried by then
+	// are Deferred.
+	Until time.Time
 }
 
 // SeasonResult is what the search did.
@@ -153,12 +207,15 @@ type SeasonResult struct {
 	Planned  map[string]string
 	Offered  map[string]bool
 	Usenet   map[string]bool
+	// Deferred are the keys with a candidate none of which was tried, for want of time or of
+	// Usenet: nothing is known of them, so they are neither stamped nor dropped.
+	Deferred map[string]bool
 }
 
 // Season searches one season of a show; the caller holds Begin.
 func (h *HealthTV) Season(ctx context.Context, req SeasonRequest) (SeasonResult, error) {
 	e := h.e
-	res := SeasonResult{Replaced: map[string]string{}, Planned: map[string]string{}, Offered: map[string]bool{}, Usenet: map[string]bool{}}
+	res := SeasonResult{Replaced: map[string]string{}, Planned: map[string]string{}, Offered: map[string]bool{}, Usenet: map[string]bool{}, Deferred: map[string]bool{}}
 	entries := e.focusEntries(req.Entries)
 	show, _, err := e.resolveShow(ctx, entries)
 	if err != nil {
@@ -189,7 +246,8 @@ func (h *HealthTV) Season(ctx context.Context, req SeasonRequest) (SeasonResult,
 	e.processedThisRun = make(map[string]bool)
 	e.hp = &tvHealthPass{dryRun: req.DryRun, noSkip: true, offered: map[string]bool{},
 		offeredSeasons: map[int]bool{}, planned: map[string]string{}, usenet: map[string]bool{},
-		undub: req.Undub, dubAllowed: map[string]bool{}, usenetFirst: req.UsenetFirst}
+		undub: req.Undub, dubAllowed: map[string]bool{}, usenetFirst: req.UsenetFirst,
+		replace: req.Replace, until: req.Until, tried: map[string]bool{}, passedOver: map[string]bool{}}
 	for k, ok := range req.DubAllowed {
 		e.hp.dubAllowed[k] = ok
 	}
@@ -227,6 +285,9 @@ func (h *HealthTV) Season(ctx context.Context, req SeasonRequest) (SeasonResult,
 		if p, ok := e.hp.planned[k]; ok {
 			res.Planned[k] = p
 			res.Usenet[k] = e.hp.usenet[k]
+		}
+		if res.Replaced[k] == "" && !e.hp.tried[k] && (e.hp.passedOver[k] || e.hp.cut) {
+			res.Deferred[k] = true
 		}
 		res.Offered[k] = e.hp.offered[k] || e.hp.offeredSeasons[seasonFromEpisodeKey(k)]
 	}

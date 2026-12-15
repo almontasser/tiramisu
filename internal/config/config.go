@@ -626,7 +626,7 @@ func defaults() Config {
 
 		Usenet: UsenetConfig{Movies: true, TV: true, Anime: true},
 
-		Health: HealthConfig{DryRun: true, LowReadsPerRun: 60, UpgradeSeasonsPerRun: 200, ProbesPerRun: 200, FilingProbes: true},
+		Health: HealthConfig{DryRun: true, LowReadsPerRun: 60, ReplaceMinutes: 180, UpgradeSeasonsPerRun: 200, ProbesPerRun: 200, FilingProbes: true},
 		// Owner decision 9 and release-selection.md, "Caps": guards against a bug or bad data
 		// swapping the library, not a pace.
 		ChangeBudget: ChangeBudgetConfig{Episodes: 2000, Films: 200, UpgradeEpisodes: 2000, UpgradeFilms: 200},
@@ -862,6 +862,10 @@ type HealthConfig struct {
 	// BadHashesFile lists releases, one info hash a line, that the job never replaces, files
 	// or upgrades (the stack's bridge-state/bad-hashes.txt). Empty: none.
 	BadHashesFile string `json:"bad_hashes_file"`
+	// ReplaceMinutes ends a run's episode replacements after so long, worst releases first; the
+	// rest waits for the next run. Meanwhile the TV feed and Library searches wait. Default 180,
+	// this fork's own choice: the longest run before it took 2 h 24 min (2026-12-08). 0: no limit.
+	ReplaceMinutes int `json:"replace_minutes"`
 	// UpgradeSeasonsPerRun is how many seasons the upgrade pass searches a run, the lowest
 	// average stored score first (release-selection.md, "Caps": 200). 0 searches none.
 	UpgradeSeasonsPerRun int `json:"upgrade_seasons_per_run"`

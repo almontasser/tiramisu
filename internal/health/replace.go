@@ -308,9 +308,21 @@ func (j *Job) replaceEpisodes(ctx context.Context, w *work) {
 	j.logf("unhealthy episodes %d in %d seasons; episode budget left today %d, for slow speed probes this run %d; left out %v",
 		len(items), len(order), left, probeLeft, skipped)
 
-	probeCapped := 0
-	for _, g := range order {
+	// The pass holds the series trees, and with them the feed and people's searches: past its
+	// time the rest, unstamped, waits for the next run, the worst first again.
+	var until time.Time
+	if w.cfg.ReplaceMinutes > 0 {
+		until = j.d.Now().Add(time.Duration(w.cfg.ReplaceMinutes) * time.Minute)
+	}
+	probeCapped, late := 0, 0
+	for i, g := range order {
 		if ctx.Err() != nil || left <= 0 {
+			break
+		}
+		if !until.IsZero() && !j.d.Now().Before(until) {
+			for _, g := range order[i:] {
+				late += len(g.items)
+			}
 			break
 		}
 		sort.Slice(g.items, func(a, b int) bool { return g.items[a].entry.EpisodeKey < g.items[b].entry.EpisodeKey })
@@ -334,10 +346,13 @@ func (j *Job) replaceEpisodes(ctx context.Context, w *work) {
 			g.items = g.items[:left]
 		}
 		left -= len(g.items)
-		j.replaceSeason(ctx, w, g)
+		j.replaceSeason(ctx, w, g, until)
 	}
 	if ctx.Err() == nil && left <= 0 && len(order) > 0 {
 		j.logf("the day's episode budget is spent: the rest waits for tomorrow")
+	}
+	if late > 0 {
+		j.logf("%d episode(s) wait for the next run: the replacement's %d minutes are over", late, w.cfg.ReplaceMinutes)
 	}
 	if probeCapped > 0 {
 		j.logf("%d episode(s) slow in their speed probes wait for the next run: this run's cap of %d is spent",
@@ -356,8 +371,9 @@ func seasonOfKey(key string) int {
 }
 
 // replaceSeason searches one season for its unhealthy episodes and acts on the outcome.
-func (j *Job) replaceSeason(ctx context.Context, w *work, g group) {
-	req := engines.SeasonRequest{Season: g.season, Replace: true, DryRun: w.cfg.DryRun}
+// Until ends its tries; an episode not tried (Deferred) is not stamped, so the next run takes it.
+func (j *Job) replaceSeason(ctx context.Context, w *work, g group, until time.Time) {
+	req := engines.SeasonRequest{Season: g.season, Replace: true, DryRun: w.cfg.DryRun, Until: until}
 	verdicts := map[string]Verdict{}
 	for h := range w.unusable {
 		req.Exclude = append(req.Exclude, h)
@@ -384,7 +400,7 @@ func (j *Job) replaceSeason(ctx context.Context, w *work, g group) {
 		}
 		return
 	}
-	replaced, usenetN, planned := 0, 0, 0
+	replaced, usenetN, planned, deferred := 0, 0, 0, 0
 	for _, it := range g.items {
 		k := it.entry.EpisodeKey
 		tryKey := "ep:" + k
@@ -403,6 +419,10 @@ func (j *Job) replaceSeason(ctx context.Context, w *work, g group) {
 				usenetN++
 			}
 			j.logf("  %s: would replace (%s) with %s", k, it.verdict, p)
+			continue
+		}
+		if res.Deferred[k] {
+			deferred++
 			continue
 		}
 		locked := res.Locked
@@ -444,6 +464,9 @@ func (j *Job) replaceSeason(ctx context.Context, w *work, g group) {
 	w.stats.epReplaced += replaced + planned
 	w.stats.epUsenet += usenetN
 	extra := ""
+	if deferred > 0 {
+		extra = fmt.Sprintf("; %d not tried, for the next run", deferred)
+	}
 	if res.Locked != "" {
 		extra = "; left for a hand re-file: " + res.Locked
 	}

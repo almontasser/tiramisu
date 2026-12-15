@@ -391,3 +391,46 @@ func TestEpisodeGroupShowsLeftOut(t *testing.T) {
 		t.Errorf("searched %d seasons with the order unknown", len(f.tv.seasons))
 	}
 }
+
+// An episode the search never tried (Deferred) is searched again on the next run and never
+// counts towards the two empty searches that drop a dead one; its neighbour, tried, waits a week.
+func TestDeferredEpisodeIsNeitherStampedNorDropped(t *testing.T) {
+	f := newFixture(t, map[string][2]int{"Show": {1, 2}})
+	f.tv.answer = func(req engines.SeasonRequest) engines.SeasonResult {
+		return engines.SeasonResult{Offered: map[string]bool{"show_s01e02": true}, Strict: true, Complete: true, RawSeen: true,
+			Deferred: map[string]bool{"show_s01e01": true}}
+	}
+	for range 3 {
+		f.run(t)
+		f.c.add(2 * day)
+	}
+	if len(f.tv.dropped) != 0 {
+		t.Fatalf("dropped %v", f.tv.dropped)
+	}
+	if len(f.tv.seasons) != 3 || len(f.tv.seasons[1].Entries) != 1 || f.tv.seasons[1].Entries[0].EpisodeKey != "show_s01e01" {
+		t.Fatalf("requests %+v; want S01E01 alone again on each run", f.tv.seasons)
+	}
+	if !strings.Contains(f.out.String(), "1 not tried, for the next run") {
+		t.Errorf("not logged:\n%s", f.out.String())
+	}
+}
+
+// Past ReplaceMinutes no further season is searched, and the rest is not stamped.
+func TestReplacementStopsAfterItsTime(t *testing.T) {
+	f := newFixture(t, map[string][2]int{"Show": {3, 2}})
+	f.cfg.ReplaceMinutes = 180
+	f.tv.answer = func(req engines.SeasonRequest) engines.SeasonResult {
+		f.c.add(2 * time.Hour)
+		return engines.SeasonResult{Offered: map[string]bool{}}
+	}
+	f.run(t)
+	if len(f.tv.seasons) != 2 || f.tv.seasons[0].Until.IsZero() {
+		t.Fatalf("searched %d seasons, want 2, each with an end", len(f.tv.seasons))
+	}
+	if tries, _ := f.db.HealthTries(); len(tries) != 4 {
+		t.Errorf("%d episodes stamped, want the 4 searched", len(tries))
+	}
+	if !strings.Contains(f.out.String(), "2 episode(s) wait for the next run") {
+		t.Errorf("not logged:\n%s", f.out.String())
+	}
+}
