@@ -684,6 +684,10 @@
                                         <div class="input mono"><input type="text" name="plex_url" data-nested="plex.url" placeholder="http://192.168.1.10:32400  or  http://192.168.1.10:8096"></div>
                                         <div class="hint" data-slave-hint="Refreshed after every change from {m}." title="A LAN broadcast finds servers on the same network, but not one running in a Docker bridge network, so setting this is the reliable way.">Plex or Jellyfin.</div>
                                     </div>
+                                    <div class="field"><label>Public address</label>
+                                        <div class="input mono"><input type="text" name="plex_public_url" data-nested="plex.public_url" placeholder="https://jellyfin.example.com"></div>
+                                        <div class="hint">The address your browser opens, used only by the Library page's Open in Plex or Jellyfin button. Empty: the URL above.</div>
+                                    </div>
                                     <div class="field"><label>Media Server Token</label>
                                         <div class="input mono"><input type="password" name="plex_token" data-nested="plex.token" autocomplete="off"><button type="button" class="btn ghost sm reveal">Show</button></div>
                                         <div class="hint">A Plex token or a Jellyfin API key, needed for the library refresh.</div>
@@ -1961,6 +1965,7 @@
                 const p = originalEngine.plex || originalEngine.Plex;
                 if (p) {
                     form.querySelector('[data-nested="plex.url"]').value = p.url || p.URL || "";
+                    form.querySelector('[data-nested="plex.public_url"]').value = p.public_url || "";
                     form.querySelector('[data-nested="plex.token"]').value = p.token || p.Token || "";
                     form.querySelector('[data-nested="plex.library_id"]').value = p.library_id || p.LibraryID || 0;
                     form.querySelector('[data-nested="plex.tv_library_id"]').value = p.tv_library_id || p.TVLibraryID || 0;
@@ -2080,6 +2085,8 @@
             const oldPlex = originalEngine[plexKey] || {};
             data[plexKey] = {
                 url: formData.get('plex_url') || oldPlex.url || oldPlex.URL || "",
+                // Empty is a real choice: the button goes back to the URL above.
+                public_url: (formData.get('plex_public_url') ?? oldPlex.public_url ?? "").trim(),
                 token: formData.get('plex_token') || oldPlex.token || oldPlex.Token || "",
                 library_id: parseInt(formData.get('plex_library_id')) || oldPlex.library_id || oldPlex.LibraryID || 0,
                 tv_library_id: parseInt(formData.get('plex_tv_library_id')) || oldPlex.tv_library_id || oldPlex.TVLibraryID || 0,

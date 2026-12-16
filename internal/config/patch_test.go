@@ -104,3 +104,27 @@ func TestWriteAtomicIsAtomicAndPrivate(t *testing.T) {
 		t.Fatal("write into a missing dir succeeded")
 	}
 }
+
+// The panel's links take plex.public_url, plex.url when it is empty. Saving it asks for no token
+// again (no secret is sent there) and clearing it goes back.
+func TestMediaServerLink(t *testing.T) {
+	var cur Config
+	cur.Plex.URL, cur.Plex.Token = "http://jellyfin:8096", "secret"
+	if got := cur.MediaServerLink(); got != "http://jellyfin:8096" {
+		t.Errorf("unset: %q", got)
+	}
+	body := []byte(`{"plex":{"public_url":"https://jf.example.com"}}`)
+	next, err := cur.Patch(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := next.SecretsFollowURL(&cur, body); err != nil {
+		t.Errorf("the token was asked for again: %v", err)
+	}
+	if next.MediaServerLink() != "https://jf.example.com" || next.Plex.URL != cur.Plex.URL || next.Plex.Token != "secret" {
+		t.Errorf("set: %+v", next.Plex)
+	}
+	if next, err = next.Patch([]byte(`{"plex":{"public_url":""}}`)); err != nil || next.MediaServerLink() != "http://jellyfin:8096" {
+		t.Errorf("cleared: %q %v", next.MediaServerLink(), err)
+	}
+}

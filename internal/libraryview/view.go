@@ -63,8 +63,8 @@ type Deps struct {
 	Warm    func() Warm
 	Now     func() time.Time
 	Logf    func(format string, args ...any)
-	// MediaServer returns the configured server ("plex" or "jellyfin") and its URL, for the
-	// drawer's link; nil or an empty URL hides it.
+	// MediaServer returns the configured server ("plex" or "jellyfin") and its URL as a
+	// browser reaches it (Config.MediaServerLink), for the drawer's link; nil or an empty URL hides it.
 	MediaServer func() (kind, url string)
 	// TMDBKey and PosterDir enable posters: fetched once from TMDB, kept in PosterDir.
 	TMDBKey   func() string

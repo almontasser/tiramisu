@@ -424,7 +424,10 @@ type Config struct {
 
 	// --- External Services (V1.4.6) ---
 	Plex struct {
-		URL            string `json:"url"`
+		URL string `json:"url"`
+		// PublicURL is the media server's address as a browser reaches it, for the panel's
+		// links only (MediaServerLink). Empty: URL.
+		PublicURL      string `json:"public_url"`
 		Token          string `json:"token"`
 		LibraryID      int    `json:"library_id"`
 		TVLibraryID    int    `json:"tv_library_id"`
@@ -898,4 +901,13 @@ type ChangeBudgetConfig struct {
 // 0 allows none.
 type SyncUpgradeConfig struct {
 	MaxUpgradesPerRun int `json:"max_upgrades_per_run"`
+}
+
+// MediaServerLink is the media server's address for links a person opens: plex.public_url, or
+// plex.url, which may be one only this process reaches (a Docker name), when it is empty.
+func (c Config) MediaServerLink() string {
+	if u := strings.TrimSpace(c.Plex.PublicURL); u != "" {
+		return u
+	}
+	return c.Plex.URL
 }

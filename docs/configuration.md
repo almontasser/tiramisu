@@ -84,6 +84,7 @@ read only at import; a database moved elsewhere is set with `TIRAMISU_STATE_DB`.
 | `blocklist_filter` | `(?i)\bap2p\b\|anti-?p2p` | Keep only ranges whose description matches this regexp; empty loads the list whole |
 | `peer_geoip_enabled` | `false` | Show each peer's country and network (AS and owner) on hover in the swarm view. Downloads the DB-IP Lite country and ASN databases (about 10 MB) once a month into `STATE/geoip/`; peer addresses never reach the browser |
 | `plex.url` | *(none)* | Media server URL: Plex or Jellyfin |
+| `plex.public_url` | *(none)* | The media server's address as your browser reaches it, used only by the Library page's **Open in Plex** / **Open in Jellyfin** button. Set it when `plex.url` is an internal address such as a Docker name; empty uses `plex.url` |
 | `plex.token` | *(none)* | Plex token, or Jellyfin API key |
 | `plex.library_id` | `0` | Plex movies library section ID (0 = skip the refresh) |
 | `plex.tv_library_id` | `0` | Plex TV series library section ID (0 = skip the refresh) |
