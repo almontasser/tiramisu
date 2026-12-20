@@ -42,6 +42,8 @@ type Reporter struct {
 	pending map[string]bool
 	// New titles waiting to be listed so they can be refreshed; see listThenRefresh.
 	awaiting map[string]bool
+	// Stubs of shows Jellyfin lists but has not identified, by show id; see hold.
+	held map[string]map[string]bool
 
 	// Watch state of stubs a release change removed, and the queue that examines
 	// them; see Track. A nil store means nothing is held between restarts.
@@ -85,7 +87,8 @@ func (r *Reporter) Changed(p string) {
 // or show Jellyfin already lists is reported, and Jellyfin refreshes that folder.
 // For a new movie or show, the library is walked for new and missing entries only,
 // with no metadata and no probe (mode None), and the new title alone is refreshed
-// once the walk lists it. A removed path is not sent: Track drops its item.
+// once the walk lists it. A stub of a show listed but not yet identified is held; see
+// hold. A removed path is not sent: Track drops its item.
 func (r *Reporter) flush() {
 	r.mu.Lock()
 	paths := make([]string, 0, len(r.pending))
@@ -107,6 +110,7 @@ func (r *Reporter) flush() {
 	}
 	var known []string
 	walk := map[string]bool{}
+	unidentified := map[string]bool{}
 	for _, p := range paths {
 		// A folder arrives with its stubs, and a removal is Track's.
 		if info, err := os.Stat(p); err != nil || info.IsDir() {
@@ -122,6 +126,19 @@ func (r *Reporter) flush() {
 			continue
 		}
 		if listed {
+			if show := ids[len(ids)-1]; len(ids) > 1 {
+				waits, checked := unidentified[show]
+				if !checked {
+					if waits, err = r.client.unidentified(ctx, show); err != nil {
+						r.logger.Printf("[Jellyfin] WARNING: cannot check the show of %s: %v", filepath.Base(p), err)
+					}
+					unidentified[show] = waits
+				}
+				if waits {
+					r.hold(show, p)
+					continue
+				}
+			}
 			known = append(known, p)
 			continue
 		}
@@ -138,6 +155,65 @@ func (r *Reporter) flush() {
 			r.logger.Printf("[Jellyfin] WARNING: cannot list a new title: %v", err)
 		}
 	}
+}
+
+// holdLimit is how long a stub waits for its show to be identified. The show's refresh
+// can sit in Jellyfin's queue for hours (almost 3 for Stargate SG-1 on 17 October
+// 2026). A day is the interval of Scan Media Library, which would list the stub anyway.
+var holdLimit = 24 * time.Hour
+
+// hold keeps the stub at p back until Jellyfin has a TMDB id for its show, then reports
+// it. Refreshed any earlier, an episode gets no title: with no show to ask about, the
+// TMDB provider answers "nothing found" rather than failing, so Jellyfin marks the
+// episode refreshed and never asks again. On 20 December 2026 some 2,000 episodes
+// were named after their files this way. After holdLimit it is reported regardless, for
+// a show TMDB does not know.
+func (r *Reporter) hold(show, p string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.held == nil {
+		r.held = map[string]map[string]bool{}
+	}
+	if r.held[show] != nil {
+		r.held[show][p] = true
+		return
+	}
+	r.held[show] = map[string]bool{p: true}
+
+	go func() {
+		for deadline := time.Now().Add(holdLimit); time.Now().Before(deadline); {
+			time.Sleep(carryPoll)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			waits, err := r.client.unidentified(ctx, show)
+			cancel()
+			if err == nil && !waits {
+				for _, p := range r.release(show) {
+					r.Changed(p)
+				}
+				return
+			}
+		}
+		paths := r.release(show)
+		r.logger.Printf("[Jellyfin] WARNING: the show of %s was never identified; reporting %d stub(s) without it", filepath.Base(paths[0]), len(paths))
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := r.client.reportChanged(ctx, r.root, paths); err != nil {
+			r.logger.Printf("[Jellyfin] WARNING: cannot report %d changed path(s): %v", len(paths), err)
+		}
+	}()
+}
+
+// release empties a show's held stubs and returns them in order.
+func (r *Reporter) release(show string) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var paths []string
+	for p := range r.held[show] {
+		paths = append(paths, p)
+	}
+	delete(r.held, show)
+	sort.Strings(paths)
+	return paths
 }
 
 // carryRewalk is how long a new title waits to be listed before its library is
@@ -386,6 +462,26 @@ func (c *JellyfinClient) listed(ctx context.Context, ids ...string) (bool, error
 	}
 	err = json.NewDecoder(resp.Body).Decode(&body)
 	return len(body.Items) > 0, err
+}
+
+// unidentified reports whether Jellyfin holds this show without a TMDB id. A show it
+// does not hold is not waited for.
+func (c *JellyfinClient) unidentified(ctx context.Context, show string) (bool, error) {
+	resp, err := c.send(ctx, http.MethodGet,
+		"/Items?enableImages=false&enableUserData=false&fields=ProviderIds&ids="+url.QueryEscape(show), nil)
+	if err != nil {
+		return false, err
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Items []struct {
+			ProviderIds map[string]string `json:"ProviderIds"`
+		} `json:"Items"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return false, err
+	}
+	return len(body.Items) > 0 && body.Items[0].ProviderIds["Tmdb"] == "", nil
 }
 
 // refresh queues a refresh of one item. On a library, mode None only walks its

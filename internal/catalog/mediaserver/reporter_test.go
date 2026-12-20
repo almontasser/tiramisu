@@ -20,6 +20,7 @@ import (
 type fakeLibrary struct {
 	mu     sync.Mutex
 	listed map[string]bool
+	tmdb   map[string]string // TMDB ids of the identified shows
 	calls  []string
 }
 
@@ -54,10 +55,16 @@ func (f *fakeLibrary) serve(t *testing.T) *httptest.Server {
 		case r.URL.Path == "/Users":
 			w.Write([]byte(`[{"Id":"u1"}]`))
 		case r.URL.Path == "/Items":
-			items := []map[string]string{}
+			items := []map[string]any{}
 			for _, id := range strings.Split(q.Get("ids"), ",") {
 				if f.has(id) {
-					items = append(items, map[string]string{"Id": id})
+					f.mu.Lock()
+					ids := map[string]string{}
+					if v := f.tmdb[id]; v != "" {
+						ids["Tmdb"] = v
+					}
+					f.mu.Unlock()
+					items = append(items, map[string]any{"Id": id, "ProviderIds": ids})
 				}
 			}
 			// Jellyfin 12.1 answers a limit=0 query by ids with the number asked for.
@@ -193,6 +200,50 @@ func TestReporterWalksAgainUntilANewTitleIsListed(t *testing.T) {
 			t.Fatalf("never refreshed the title: %q", got)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// An episode refreshed before its show has a TMDB id never gets a title, so its report
+// waits for the id, and goes out without one only after holdLimit.
+func TestReporterHoldsEpisodesOfAnUnidentifiedShow(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "tv", "Show (2020)", "Season.01")
+	e1, e2 := filepath.Join(dir, "Show_S01E01_aaaaaaaa.mkv"), filepath.Join(dir, "Show_S01E02_aaaaaaaa.mkv")
+	touch(t, e1)
+	touch(t, e2)
+	show := itemID(seriesClass, "/media/library/tv/Show (2020)")
+	want := []string{
+		"report /media/library/tv/Show (2020)/Season.01/Show_S01E01_aaaaaaaa.mkv",
+		"report /media/library/tv/Show (2020)/Season.01/Show_S01E02_aaaaaaaa.mkv",
+	}
+	oldPoll, oldLimit := carryPoll, holdLimit
+	carryPoll = 5 * time.Millisecond
+	defer func() { carryPoll, holdLimit = oldPoll, oldLimit }()
+	start := func() *fakeLibrary {
+		f := &fakeLibrary{listed: map[string]bool{show: true}, tmdb: map[string]string{}}
+		r := NewReporter("jellyfin", f.serve(t).URL, "tok", root, log.New(io.Discard, "", 0))
+		r.delay = 10 * time.Millisecond
+		r.Changed(e1)
+		time.Sleep(40 * time.Millisecond)
+		r.Changed(e2) // joins the stub already held
+		return f
+	}
+
+	f := start()
+	time.Sleep(100 * time.Millisecond)
+	if got := f.seen(); len(got) != 0 {
+		t.Fatalf("reported before the show was identified: %q", got)
+	}
+	f.mu.Lock()
+	f.tmdb[show] = "4629"
+	f.mu.Unlock()
+	if got := waitCalls(t, f, 2); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+
+	holdLimit = 200 * time.Millisecond
+	if got := waitCalls(t, start(), 2); !reflect.DeepEqual(got, want) {
+		t.Fatalf("after holdLimit: got %q, want %q", got, want)
 	}
 }
 
