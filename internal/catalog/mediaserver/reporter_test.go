@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -216,6 +217,8 @@ func TestReporterHoldsEpisodesOfAnUnidentifiedShow(t *testing.T) {
 		"report /media/library/tv/Show (2020)/Season.01/Show_S01E01_aaaaaaaa.mkv",
 		"report /media/library/tv/Show (2020)/Season.01/Show_S01E02_aaaaaaaa.mkv",
 	}
+	// The two can go out in separate reports, in either order.
+	sorted := func(calls []string) []string { sort.Strings(calls); return calls }
 	oldPoll, oldLimit := carryPoll, holdLimit
 	carryPoll = 5 * time.Millisecond
 	defer func() { carryPoll, holdLimit = oldPoll, oldLimit }()
@@ -237,12 +240,12 @@ func TestReporterHoldsEpisodesOfAnUnidentifiedShow(t *testing.T) {
 	f.mu.Lock()
 	f.tmdb[show] = "4629"
 	f.mu.Unlock()
-	if got := waitCalls(t, f, 2); !reflect.DeepEqual(got, want) {
+	if got := sorted(waitCalls(t, f, 2)); !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 
 	holdLimit = 200 * time.Millisecond
-	if got := waitCalls(t, start(), 2); !reflect.DeepEqual(got, want) {
+	if got := sorted(waitCalls(t, start(), 2)); !reflect.DeepEqual(got, want) {
 		t.Fatalf("after holdLimit: got %q, want %q", got, want)
 	}
 }
