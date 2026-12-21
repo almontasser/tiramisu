@@ -59,12 +59,11 @@ func TestJudgeProbes(t *testing.T) {
 }
 
 // Releases slow in two probes in a row are replaced as slow ones are (no dub, Usenet first),
-// at most ProbeEpisodesPerRun episodes and ProbeFilmsPerRun films a run; the rest wait for the
+// every episode the budget allows and at most ProbeFilmsPerRun films a run; the rest wait for the
 // next run, and a release slow in playback is not held back by that cap. Their hashes are no
 // candidates.
 func TestProbeReplacementsCapped(t *testing.T) {
 	f := newFixture(t, map[string][2]int{"Probe": {1, 3}, "Played": {1, 1}})
-	f.cfg.ProbeEpisodesPerRun = 2
 	f.cfg.ProbeFilmsPerRun = 1
 	mv := &fakeMovies{res: engines.FilmResult{}}
 	f.j.d.Movies = mv
@@ -123,13 +122,13 @@ func TestProbeReplacementsCapped(t *testing.T) {
 			}
 		}
 	}
-	if probeEps != 2 || playedEps != 1 {
-		t.Errorf("searched %d probe-slow and %d playback-slow episodes; want 2 and 1", probeEps, playedEps)
+	if probeEps != 3 || playedEps != 1 {
+		t.Errorf("searched %d probe-slow and %d playback-slow episodes; want 3 and 1", probeEps, playedEps)
 	}
 	if len(mv.reqs) != 1 || !mv.reqs[0].UsenetFirst || mv.reqs[0].DubAllowed {
 		t.Errorf("film requests %+v; want one, Usenet first, no dub", mv.reqs)
 	}
-	if out := f.out.String(); !strings.Contains(out, "1 episode(s) slow in their speed probes wait for the next run") ||
+	if out := f.out.String(); strings.Contains(out, "episode(s) slow in their speed probes wait") ||
 		!strings.Contains(out, "1 film(s) slow in their speed probes wait for the next run") {
 		t.Errorf("the cap is not logged:\n%s", out)
 	}

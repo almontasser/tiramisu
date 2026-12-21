@@ -41,7 +41,7 @@ func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager], tv *engi
 		DB: stateDB,
 		Config: func() health.Config {
 			c := gc()
-			return healthConfig(c.Health, c.ChangeBudget, c.TV, c.Movies)
+			return healthConfig(c.Health, c.ChangeBudget, c.Movies)
 		},
 		Library: func(kind string) ([]library.Item, error) {
 			m := lib.Load()
@@ -92,9 +92,9 @@ func newHealthJob(logsDir string, lib *atomic.Pointer[library.Manager], tv *engi
 	return j
 }
 
-// healthConfig is the job's configuration. Its caps on replacements of releases slow in their
-// speed probes alone are the syncs' caps on replacing a release that still plays in one run.
-func healthConfig(c config.HealthConfig, b config.ChangeBudgetConfig, tv, movies config.SyncUpgradeConfig) health.Config {
+// healthConfig is the job's configuration. Its cap on replacements of films slow in their
+// speed probes alone is the movie sync's cap on replacing a film that still plays in one run.
+func healthConfig(c config.HealthConfig, b config.ChangeBudgetConfig, movies config.SyncUpgradeConfig) health.Config {
 	return health.Config{
 		DryRun:               c.DryRun,
 		LowReadsPerRun:       c.LowReadsPerRun,
@@ -103,7 +103,6 @@ func healthConfig(c config.HealthConfig, b config.ChangeBudgetConfig, tv, movies
 		ReplaceMinutes:       c.ReplaceMinutes,
 		UpgradeSeasonsPerRun: c.UpgradeSeasonsPerRun,
 		ProbesPerRun:         c.ProbesPerRun,
-		ProbeEpisodesPerRun:  tv.MaxUpgradesPerRun,
 		ProbeFilmsPerRun:     movies.MaxUpgradesPerRun,
 	}
 }

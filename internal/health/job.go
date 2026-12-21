@@ -41,13 +41,11 @@ type Config struct {
 	// ProbesPerRun is how many filed torrents a run speed-probes, one at a time
 	// (probeTorrents); 0 none.
 	ProbesPerRun int
-	// ProbeEpisodesPerRun and ProbeFilmsPerRun cap a run's replacements of releases slow on the
-	// word of their speed probes alone (Finding.Probe), in episodes and films: the syncs' caps on
-	// replacing a release that still plays in one run (tv.max_upgrades_per_run,
-	// movies.max_upgrades_per_run), so a probe gone wrong cannot swap more in a run than an
-	// upgrade sync may. The day's change budget applies too. 0 replaces none.
-	ProbeEpisodesPerRun int
-	ProbeFilmsPerRun    int
+	// ProbeFilmsPerRun caps a run's replacements of films slow on the word of their speed probes
+	// alone (Finding.Probe): the movie sync's cap on replacing a film that still plays in one run
+	// (movies.max_upgrades_per_run). The day's change budget applies too. 0 replaces none.
+	// Episodes have no such cap since 2026-12-22: only the day's budget and ReplaceMinutes.
+	ProbeFilmsPerRun int
 	// Caps are the daily caps of change_budget, shared with the syncs.
 	Caps metadb.BudgetCaps
 }

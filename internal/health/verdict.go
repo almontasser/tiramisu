@@ -91,7 +91,8 @@ type Finding struct {
 	Seeders *int    `json:"seeders,omitempty"` // the latest scrape's, for a torrent
 	Reason  string  `json:"reason"`
 	// Probe: slow on the word of its speed probes alone, not of real playback. Such
-	// replacements have a cap of their own a run (Config.ProbeEpisodesPerRun, ProbeFilmsPerRun).
+	// film
+	// replacements have a cap of their own a run (Config.ProbeFilmsPerRun).
 	Probe bool `json:"probe,omitempty"`
 }
 

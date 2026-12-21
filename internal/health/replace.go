@@ -304,9 +304,8 @@ func (j *Job) replaceEpisodes(ctx context.Context, w *work) {
 	}
 	order := rotate(groups)
 	left := j.Budget().left(metadb.BudgetEpisodes)
-	probeLeft := w.cfg.ProbeEpisodesPerRun
-	j.logf("unhealthy episodes %d in %d seasons; episode budget left today %d, for slow speed probes this run %d; left out %v",
-		len(items), len(order), left, probeLeft, skipped)
+	j.logf("unhealthy episodes %d in %d seasons; episode budget left today %d; left out %v",
+		len(items), len(order), left, skipped)
 
 	// The pass holds the series trees, and with them the feed and people's searches: past its
 	// time the rest, unstamped, waits for the next run, the worst first again.
@@ -314,7 +313,7 @@ func (j *Job) replaceEpisodes(ctx context.Context, w *work) {
 	if w.cfg.ReplaceMinutes > 0 {
 		until = j.d.Now().Add(time.Duration(w.cfg.ReplaceMinutes) * time.Minute)
 	}
-	probeCapped, late := 0, 0
+	late := 0
 	for i, g := range order {
 		if ctx.Err() != nil || left <= 0 {
 			break
@@ -326,22 +325,6 @@ func (j *Job) replaceEpisodes(ctx context.Context, w *work) {
 			break
 		}
 		sort.Slice(g.items, func(a, b int) bool { return g.items[a].entry.EpisodeKey < g.items[b].entry.EpisodeKey })
-		// Episodes slow on their probes' word alone take this run's probe cap as well.
-		kept := g.items[:0]
-		for _, it := range g.items {
-			if it.probe {
-				if probeLeft <= 0 {
-					probeCapped++
-					continue
-				}
-				probeLeft--
-			}
-			kept = append(kept, it)
-		}
-		g.items = kept
-		if len(g.items) == 0 {
-			continue
-		}
 		if len(g.items) > left {
 			g.items = g.items[:left]
 		}
@@ -353,10 +336,6 @@ func (j *Job) replaceEpisodes(ctx context.Context, w *work) {
 	}
 	if late > 0 {
 		j.logf("%d episode(s) wait for the next run: the replacement's %d minutes are over", late, w.cfg.ReplaceMinutes)
-	}
-	if probeCapped > 0 {
-		j.logf("%d episode(s) slow in their speed probes wait for the next run: this run's cap of %d is spent",
-			probeCapped, w.cfg.ProbeEpisodesPerRun)
 	}
 }
 
