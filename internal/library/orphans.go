@@ -98,7 +98,7 @@ func (m *Manager) CollectOrphans(ctx context.Context, req OrphanRequest) (*Orpha
 	}
 	movieStubs, tvStubs := 0, 0
 	for _, s := range snap.stubs {
-		if m.episodeStub(s.Path) {
+		if m.isEpisodeStub(s.Path) {
 			tvStubs++
 		} else {
 			movieStubs++

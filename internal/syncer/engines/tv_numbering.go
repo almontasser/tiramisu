@@ -32,6 +32,20 @@ type seasonNumbers struct {
 // refused and S23E1157 taken (design Q3).
 func (n *seasonNumbers) accepts(ep int) bool { return n != nil && n.numbers[ep] }
 
+// every reports whether have holds for each episode of the season: TMDB's own numbers when it
+// numbers the season absolutely, else 1 to count.
+func (n *seasonNumbers) every(count int, have func(ep int) bool) bool {
+	if n == nil || !n.absolute {
+		return everyEpisode(count, have)
+	}
+	for ep := range n.numbers {
+		if !have(ep) {
+			return false
+		}
+	}
+	return true
+}
+
 // acceptsAired is accepts for an episode that has aired: in a relative season within aired, the
 // count of aired episodes; in any season not dated after now by TMDB.
 func (n *seasonNumbers) acceptsAired(ep, aired int, now time.Time) bool {
@@ -83,6 +97,7 @@ func (e *TVGoEngine) resetNumbering() {
 	e.numbersMu.Lock()
 	e.numbers, e.sourceFiles = nil, nil
 	e.numbersMu.Unlock()
+	e.otherShows = nil
 }
 
 func newSeasonNumbers(eps []tmdb.Episode) *seasonNumbers {

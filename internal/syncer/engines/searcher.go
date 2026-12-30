@@ -59,7 +59,10 @@ type SearchConfig struct {
 	MovieWeights config.MovieWeights
 	TVWeights    config.TVWeights
 	Blacklist    BlacklistStore // read only
-	Logger       *log.Logger
+	// KeepUnresolved lists the releases without a hash too, instead of resolving the best
+	// ones: the caller resolves what it picks (ResolveCandidate).
+	KeepUnresolved bool
+	Logger         *log.Logger
 	// ExtraTags adds the Prowlarr indexers carrying these tags to this search only
 	// (overrides.prowlarr.extra_tags, REST and MCP only).
 	ExtraTags []string
@@ -81,6 +84,7 @@ type Candidate struct {
 	Is4K         bool    `json:"is_4k"`
 	Season       int     `json:"season,omitempty"`
 	Episode      int     `json:"episode,omitempty"` // TV: 0 = season pack
+	Fullpack     bool    `json:"-"`                 // TV: the title says pack; false with Episode 0 = no number found
 	Score        int     `json:"score"`             // TV: Priority, the sort key
 	QualityScore int     `json:"-"`                 // TV: registry score, no pack bonus
 	// Audio is what the name says of its audio languages; Dubbed, that none of them is the
@@ -206,7 +210,10 @@ func finishCandidates(ctx context.Context, pr *prowlarr.Client, out *SearchResul
 }
 
 // MovieSearcher runs getMovieStreams on an engine that holds only what it reads.
-type MovieSearcher struct{ engine *MovieGoEngine }
+type MovieSearcher struct {
+	engine         *MovieGoEngine
+	keepUnresolved bool
+}
 
 func NewMovieSearcher(cfg SearchConfig) *MovieSearcher {
 	e := &MovieGoEngine{
@@ -224,7 +231,7 @@ func NewMovieSearcher(cfg SearchConfig) *MovieSearcher {
 	e.extraTags = cfg.ExtraTags
 	e.blacklistStore = cfg.Blacklist
 	e.blacklist = loadBlacklist(e.blacklistStore, e.logger)
-	return &MovieSearcher{engine: e}
+	return &MovieSearcher{engine: e, keepUnresolved: cfg.KeepUnresolved}
 }
 
 // Search searches a film; tmdbID gives its original language when imdb is empty.
@@ -242,6 +249,9 @@ func (s *MovieSearcher) Search(ctx context.Context, imdb, title string, year, tm
 			Audio: audioList(m.Audio), Dubbed: m.Dubbed,
 		})
 	}
+	if s.keepUnresolved {
+		return out, nil
+	}
 	finishCandidates(ctx, s.engine.prowlarr, &out, func(h string) bool {
 		_, banned := s.engine.blacklist.Hashes[h]
 		return banned
@@ -250,7 +260,10 @@ func (s *MovieSearcher) Search(ctx context.Context, imdb, title string, year, tm
 }
 
 // ShowSearcher runs getStreams the way processShow does, without the run's gates.
-type ShowSearcher struct{ engine *TVGoEngine }
+type ShowSearcher struct {
+	engine         *TVGoEngine
+	keepUnresolved bool
+}
 
 func NewShowSearcher(cfg SearchConfig) *ShowSearcher {
 	e := &TVGoEngine{
@@ -268,7 +281,7 @@ func NewShowSearcher(cfg SearchConfig) *ShowSearcher {
 	e.extraTags = cfg.ExtraTags
 	e.blacklistStore = cfg.Blacklist
 	e.blacklist = loadBlacklist(e.blacklistStore, e.logger)
-	return &ShowSearcher{engine: e}
+	return &ShowSearcher{engine: e, keepUnresolved: cfg.KeepUnresolved}
 }
 
 // KnownTitles fetches the show's details and every name its releases may carry.
@@ -278,6 +291,11 @@ func (s *ShowSearcher) KnownTitles(ctx context.Context, tmdbID int) (*tmdb.TVDet
 		return nil, nil, fmt.Errorf("tmdb details for %d: %w", tmdbID, err)
 	}
 	return details, s.engine.showKnownTitles(ctx, tmdbID, details), nil
+}
+
+// Aired is the last episode out per season of the show.
+func (s *ShowSearcher) Aired(ctx context.Context, tmdbID int, details *tmdb.TVDetail) map[int]int {
+	return s.engine.airedBySeason(ctx, tmdbID, details)
 }
 
 func (s *ShowSearcher) Search(ctx context.Context, imdb string, tmdbID int, seasons ...int) (SearchResult, error) {
@@ -318,9 +336,12 @@ func (s *ShowSearcher) Search(ctx context.Context, imdb string, tmdbID int, seas
 		out.Candidates = append(out.Candidates, Candidate{
 			Hash: t.Hash, Name: firstLine(t.Title), ReleaseTitle: t.Title, DownloadURL: t.DownloadURL, Source: t.Source,
 			SizeGB: t.SizeGB, Seeders: t.Seeders, Is4K: is4KName(t.Title),
-			Season: t.Season, Episode: t.EpisodeNum, Score: t.Priority, QualityScore: t.QualityScore,
+			Season: t.Season, Episode: t.EpisodeNum, Fullpack: t.IsFullpack, Score: t.Priority, QualityScore: t.QualityScore,
 			Audio: audioList(t.Audio), Dubbed: t.Dubbed,
 		})
+	}
+	if s.keepUnresolved {
+		return out, nil
 	}
 	finishCandidates(ctx, s.engine.prowlarr, &out, func(h string) bool {
 		return s.engine.isHashBlacklisted(h) || s.engine.isDeadPackHash(h)
@@ -337,7 +358,9 @@ func (s *ShowSearcher) ShowMatcher(showName string, knownTitles []string, releas
 				files = append(files, FileStat{Path: p})
 			}
 		}
-		if len(files) == 0 || s.engine.contentsBelongToShow(files, knownTitles, showName, releaseTitle) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if len(files) == 0 || s.engine.contentsBelongToShow(ctx, files, knownTitles, showName, releaseTitle) {
 			return nil
 		}
 		return fmt.Errorf("the torrent's files do not belong to %s", showName)

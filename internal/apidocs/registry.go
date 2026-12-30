@@ -73,7 +73,7 @@ var Groups = []Group{
 				{"release_date", "string", false, "Movies: release date; wins over year"},
 				{"imdb", "string", false, "Movies: written into the stub"},
 				{"season", "int", false, "TV: required"},
-				{"episode", "int", false, "TV: leave it out for a season pack, which files every file named SxxEyy (seasons taken from the names) and always answers 201"},
+				{"episode", "int", false, "TV: leave it out for a season pack, which files every file named SxxEyy (seasons taken from the names, specials of season 0 in Season.00) and always answers 201"},
 				{"first_air_date", "string", false, "TV: puts the year in the series folder"},
 				{"quality_score", "int", false, "TV: what the next sync compares against before replacing"},
 				{"is_4k", "bool", false, "Movies: overrides the resolution read from release_title"},
@@ -356,7 +356,7 @@ var Groups = []Group{
 		{
 			Method: "POST", Path: "/api/library/series/{action}", Summary: "Find missing episodes, replace or remove a show",
 			Desc: "action is find, replace or remove; key is the show's folder under tv/ (as list prints it in fuse_path). " +
-				"find searches now, with the TV sync's own rules, only the seasons with episodes missing between those on disk. " +
+				"find searches now, with the TV sync's own rules, only the seasons with episodes missing between those on disk, or already aired after the last one. " +
 				"replace blacklists the show's releases by hash (the show stays wanted) and searches every season again; an episode is swapped only when a new release lands. " +
 				"remove removes every episode and blacklists the releases and the show. started=false: the search waits for the TV sync in progress. " +
 				"replace and remove are refused on a node whose library comes from a friend. MCP: find_missing_episodes, replace_show_releases, remove_show.",
@@ -805,7 +805,8 @@ var Groups = []Group{
 			Desc: "Player token required. start and progress tell the engine the title is playing and raise its download priority (repeats are harmless); " +
 				"pause changes nothing in the engine; stop ends the playback. The title must have been opened through /api/player/v1/file first. " +
 				"An event that carries both position and duration (seconds) also stores them as the title's watch state when it has an IMDb id; the watched flag is left as it was. " +
-				"Without both, stored progress is left alone.",
+				"Without both, stored progress is left alone. " +
+				"A stop answers with the header X-Stall-Notice: 1 when the stall notice took the place of part of the film: drop the bytes cached from that playback.",
 			ParamsIn: "body",
 			Params: []Param{
 				{"session", "string", true, "the session id used for /api/player/v1/file, up to 128 bytes"},
@@ -879,6 +880,29 @@ var Groups = []Group{
 			Response: "{\"ready\": \"instant\", \"release\": \"Dune.2021.2160p…\", \"tags\": [\"4K\", \"DV\"], \"audio\": [\"Atmos\"], \"size\": 61203456789, \"duration_sec\": 9339, \"bitrate_kbps\": 52421, \"head_bytes\": 67108864, \"tail_ready\": true, \"added_ns\": 1764500000000000000, \"last_used\": 1764900000}",
 			OK:       200,
 			Errors:   []Status{{400, "path missing"}, {401, "no valid token"}, {403, "not a player token"}, {404, "no film at that path"}},
+		},
+		{
+			Method: "POST", Path: "/api/player/v1/watchlist", Summary: "Ask for a title the library lacks",
+			Desc: "Player token required. The engine finds the title and files it by itself, with the deployment's own quality profile: a film, or every aired season of a show, " +
+				"skipping the episodes already there. The answer comes before the work starts and says only that the request was taken; the title appears in /api/player/v1/titles when it is ready to play. " +
+				"With movie_require_home_release on, a film without a confirmed digital or physical release date in the past is not looked for. " +
+				"A title already being worked on or already in the library is accepted too, and nothing is done twice. When nothing suitable is found the request ends: ask again later. " +
+				"Nothing is filed when the two ids are of two different titles, or when the library has another show of the same name. " +
+				"Requests in progress do not survive a restart of the engine. The title is filed under its TMDB name.",
+			ParamsIn: "body",
+			Params: []Param{
+				{"type", "string", true, "movie or tv"},
+				{"tmdb_id", "integer", false, "TMDB id; this or imdb_id is required"},
+				{"imdb_id", "string", false, "ttNNNNNNN (7-10 digits); this or tmdb_id is required"},
+				{"title", "string", false, "the title as the app shows it, for the engine's log"},
+				{"year", "integer", false, "release or first-air year, for the engine's log"},
+			},
+			Example:  "curl -X POST -H 'Authorization: Bearer tmr_…' -d '{\"type\":\"movie\",\"tmdb_id\":438631,\"imdb_id\":\"tt1160419\",\"title\":\"Dune\",\"year\":2021}' {{ORIGIN}}/api/player/v1/watchlist",
+			Response: "{\"status\": \"accepted\"}",
+			OK:       202,
+			Errors: []Status{{400, "malformed body, unknown type, bad id or no id at all"}, {401, "no valid token"}, {403, "not a player token"},
+				{409, "this library comes from a friend and cannot be changed here"}, {413, "body over 4 KiB"},
+				{503, "no TMDB key, or the engine is stopping"}},
 		},
 	}},
 }

@@ -40,6 +40,9 @@ var (
 	reEpNxN = regexp.MustCompile(`(?:^|[^0-9A-Za-z.]|[^0-9]\.)(\d{1,2})x(\d{1,4})(?:[^0-9]|$)`)
 	// A file holding several episodes: S01E01-E02, S01E01E02, S01E01-02, s01.e01-e02, 1x01-02.
 	reEpRange = regexp.MustCompile(`(?i)s(\d+)[ ._-]?e(\d+)(?:-?e|-)(\d+)(p?)|(?:^|[^0-9a-z.]|[^0-9]\.)(\d{1,2})x(\d{1,4})-(\d+)(p?)`)
+	// Season 0 in a file name (not the "0x264" of "AAC2.0x264"), or the folder of the specials.
+	reSpecial    = regexp.MustCompile(`[Ss]0+[ ._-]*[Ee]\d|(?:^|\D)0+x\d{1,2}(?:\D|$)`)
+	reSpecialDir = regexp.MustCompile(`(?i)^(?:specials|(?:season|s)[ ._-]?0+)$`)
 )
 
 // MovieName is everything the movie filename is built from. ReleaseTitle is the raw
@@ -217,6 +220,24 @@ func ParseEpisodeRange(filename string) (season, first, last int) {
 		}
 	}
 	return season, first, last
+}
+
+// PackEpisode is the episode a pack's file names; season 0 is a special. Not ok when it names
+// none, or only looks like season 0 ("AAC2.0x264").
+func PackEpisode(path string) (season, episode int, ok bool) {
+	name := filepath.Base(path)
+	season, episode = ParseSeasonEpisode(name)
+	return season, episode, episode > 0 && (season > 0 || reSpecial.MatchString(name))
+}
+
+// isSpecial reports a file of season 0, by its name or its folder, as opposed to one that names
+// no season. A name with a regular season and episode wins over the folder.
+func isSpecial(path string) bool {
+	name := filepath.Base(path)
+	if season, episode := ParseSeasonEpisode(name); season > 0 && episode > 0 {
+		return false
+	}
+	return reSpecial.MatchString(name) || reSpecialDir.MatchString(filepath.Base(filepath.Dir(path)))
 }
 
 func IsVideoFile(path string) bool {

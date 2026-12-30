@@ -669,6 +669,28 @@ func (c *Client) TVLocalizedNames(ctx context.Context, tmdbID int, languages []s
 	return names
 }
 
+// TVTranslatedNames returns a show's name in every language TMDB has it in.
+func (c *Client) TVTranslatedNames(ctx context.Context, tmdbID int) ([]string, error) {
+	var payload struct {
+		Translations []struct {
+			Data struct {
+				Name string `json:"name"`
+			} `json:"data"`
+		} `json:"translations"`
+	}
+	u := fmt.Sprintf("%s/tv/%d/translations?api_key=%s", baseURL, tmdbID, url.QueryEscape(c.apiKey))
+	if err := c.getJSON(ctx, u, 4<<20, &payload); err != nil {
+		return nil, err
+	}
+	var names []string
+	for _, t := range payload.Translations {
+		if t.Data.Name != "" {
+			names = append(names, t.Data.Name)
+		}
+	}
+	return names, nil
+}
+
 // Season represents a TV season.
 type Season struct {
 	SeasonNumber int    `json:"season_number"`

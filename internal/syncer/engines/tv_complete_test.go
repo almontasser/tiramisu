@@ -19,7 +19,7 @@ func TestAbsolutelyNumberedSeasonIsCountedNotSkipped(t *testing.T) {
 		{SeasonNumber: 22, EpisodeCount: 10},
 		{SeasonNumber: 23, EpisodeCount: 23},
 	}}
-	complete := e.getCompleteSeasons("One Piece", "1999-10-20", details)
+	complete := e.getCompleteSeasons(t.Context(), "One Piece", "1999-10-20", details)
 	if _, ok := complete[23]; ok {
 		t.Errorf("season 23 has 1 of 23 episodes and counts as complete: %v", complete[23])
 	}

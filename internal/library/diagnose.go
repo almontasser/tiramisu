@@ -88,7 +88,7 @@ func (m *Manager) Diagnose(ctx context.Context) (*Diagnosis, error) {
 	tvStubs := map[string]bool{}
 	for _, s := range stubs {
 		files[s.Path] = true
-		if m.episodeStub(s.Path) {
+		if m.isEpisodeStub(s.Path) {
 			tvStubs[s.Path] = true
 		}
 	}
@@ -306,8 +306,8 @@ func (s *refSnapshot) unreadableStubs() int {
 // LastDiagnosis is the result of the last check since startup, nil before the first.
 func (m *Manager) LastDiagnosis() *Diagnosis { return m.lastDiag.Load() }
 
-// episodeStub reports whether a stub is an episode: under the tv tree or the anime tree.
-func (m *Manager) episodeStub(path string) bool {
+// isEpisodeStub reports whether a stub is an episode: under the tv tree or the anime tree.
+func (m *Manager) isEpisodeStub(path string) bool {
 	for _, dir := range []string{m.cfg.TVDir, m.cfg.AnimeDir} {
 		if dir != "" && strings.HasPrefix(path, dir+string(filepath.Separator)) {
 			return true

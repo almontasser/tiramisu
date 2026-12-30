@@ -23,6 +23,8 @@ type NativePumpState struct {
 	refCount         int32
 	playerOff        int64       // last known player position, saved on handle release
 	interruptPending atomic.Bool // prevents cascade: only the first handle per seek fires Interrupt()
+	anchor           streampolicy.ResumeAnchor
+	fetch            streampolicy.PumpFetch
 }
 
 // invalidatePumps aborts the pump reads that may hold bytes of a piece that failed its hash.
@@ -250,8 +252,8 @@ func (h *MkvHandle) startNativePump(finalHash string, fileIdx int) {
 		// MaxCachedOffset/0 - without this, resuming at e.g. 19GB left the pump buffering from
 		// scratch while the player was served entirely by FetchBlock until something else caught
 		// up. >2MB matches the existing real-playback-vs-scanner threshold (PlaybackState.IsInferredPlayback).
+		seeded := false
 		if atomic.LoadInt64(&h.lastOff) < 0 {
-			seeded := false
 			if val, ok := playbackRegistry.Load(h.path); ok {
 				if pbs, ok := val.(*PlaybackState); ok {
 					pbs.mu.RLock()
@@ -266,7 +268,7 @@ func (h *MkvHandle) startNativePump(finalHash string, fileIdx int) {
 			// of starting from 0 while the player is served entirely by FetchBlock.
 			if !seeded && stateDB != nil {
 				if rec, err := stateDB.LoadPlaybackStateByPath(h.path); err == nil && rec != nil && rec.LastSeekOff > 0 {
-					if h.seedResumeAnchor(nil, rec.LastSeekOff) {
+					if seeded = h.seedResumeAnchor(nil, rec.LastSeekOff); seeded {
 						logger.Printf("[ResumeAnchor] Seeded pump start from DB: %.1fMB", float64(rec.LastSeekOff)/(1<<20))
 					}
 				}
@@ -327,6 +329,9 @@ func (h *MkvHandle) startNativePump(finalHash string, fileIdx int) {
 			atomic.StoreInt64(&h.lastOff, resumeOffset)
 		}
 
+		if seeded {
+			sharedState.anchor.Seed(resumeOffset)
+		}
 		pumpStart := resumeOffset
 		capturedState := sharedState
 		safeGo(func() {
@@ -479,6 +484,11 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader *bridge.NativeRea
 			return
 		}
 
+		if to := sharedState.anchor.TakeMove(); to > 0 {
+			logger.Printf("[ResumeAnchor] Pump re-anchor: %dMB → %dMB (first read of the player)", offset>>20, to>>20)
+			offset, pumpedBytes, watchSamples = (to/chunkSize)*chunkSize, 0, watchSamples[:0]
+		}
+
 		// Sync to primary handles only; secondary metadata probes cause false 10GB+ jumps.
 		now := time.Now()
 		playerOff := int64(0)
@@ -588,7 +598,7 @@ func (h *MkvHandle) nativePump(ctx context.Context, pumpReader *bridge.NativeRea
 			continue
 		}
 
-		stop, nextOffset := h.nativePumpChunk(pumpReader, offset, chunkSize, playerOff)
+		stop, nextOffset := h.nativePumpChunk(pumpReader, &sharedState.fetch, offset, chunkSize, playerOff)
 		if stop {
 			if ctx.Err() != nil {
 				return
@@ -684,40 +694,14 @@ func (h *MkvHandle) applyFilmBitrate(r *bridge.NativeReader) {
 	logger.Printf("[Streamer] Film bitrate %.1f MB/s for %s", float64(b)/(1<<20), filepath.Base(h.path))
 }
 
-// pumpLeadLimit caps the pump's lead so the player stays inside the raCache window. The cache
-// holds the last `budget` bytes the pump wrote, i.e. [pumpOff-budget, pumpOff]; the pump stops
-// only once diff EXCEEDS the limit, so its settled lead is limit+chunkSize. With limit == budget
-// the player sits a whole chunk below the window and every read on that edge misses (Lucky
-// S01E04, 2026-08-22: pump-off pinned at 272MB against a 256MB cache, 40 consecutive stalls).
-// Reserving three chunks leaves two of margin after the overshoot. Budget and chunkSize are both
-// user-configurable, so the margin is derived, never hardcoded; a budget too small to hold it
-// keeps the old behaviour rather than starving the lead.
-func pumpLeadLimit(budget, chunkSize int64) int64 {
-	if budget <= 0 || chunkSize <= 0 {
-		return budget
-	}
-	slack := 3 * chunkSize
-	if slack > budget/2 {
-		slack = budget / 2
-	}
-	lead := budget - slack
-	if lead < chunkSize {
-		lead = chunkSize
-	}
-	if lead > budget {
-		lead = budget
-	}
-	return lead
-}
-
-func (h *MkvHandle) nativePumpChunk(r *bridge.NativeReader, offset, chunkSize, playerOff int64) (stop bool, nextOffset int64) {
+func (h *MkvHandle) nativePumpChunk(r *bridge.NativeReader, fetch *streampolicy.PumpFetch, offset, chunkSize, playerOff int64) (stop bool, nextOffset int64) {
 	// Don't pump beyond file size
 	if offset >= h.size {
 		return true, offset
 	}
 
 	budget := gc().ReadAheadBudget
-	leadLimit := pumpLeadLimit(budget, chunkSize)
+	leadLimit := streampolicy.PumpLeadLimit(budget, chunkSize)
 	diff := offset - playerOff
 
 	if diff > leadLimit {
@@ -780,7 +764,9 @@ func (h *MkvHandle) nativePumpChunk(r *bridge.NativeReader, offset, chunkSize, p
 	bufPtr := readBufferPool.Get().(*[]byte)
 	defer readBufferPool.Put(bufPtr)
 
+	fetch.Begin(offset)
 	n, err := r.ReadAt((*bufPtr)[:end-offset], offset)
+	fetch.End()
 	if n > 0 {
 		raCache.Put(h.path, offset, offset+int64(n)-1, (*bufPtr)[:n])
 		if h.usesWarmup && warmup.DiskWarmup != nil && h.hash != "" && offset <= warmup.FileSize {

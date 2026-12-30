@@ -992,6 +992,8 @@ func Run(version string) {
 		library.NewHandler(libMgr).Mount(http.DefaultServeMux)
 		lv := libraryview.Register(http.DefaultServeMux, libraryview.Deps{Cache: stateDB, LocalChange: libMgr.LocalChange, Library: libMgr, DB: stateDB, Logf: logger.Printf, MediaServer: func() (string, string) { return gc().MediaServerType, gc().MediaServerLink() }, TMDBKey: func() string { return gc().TMDBAPIKey }, PosterDir: filepath.Join(GetStateDir(), "posters"), Remove: libMgr.Remove, TV: func() any { return sched.Job("tv") }, TVHeld: func() string { return sched.Held("tv") }, BlacklistHash: func(h string) error { return globalTorrentRemover.BlacklistHash(h) }, Refile: engines.RefileSeasons})
 		healthJob.SetHoles(holeShows(lv))
+		// No Manager: POST /api/player/v1/watchlist answers 503. Its unattended adds skip the
+		// blacklist, the speed probes and the blocked and private titles; requests go through Seerr.
 		appReaders = player.Register(http.DefaultServeMux, player.NewDeps(player.Wiring{Auth: authSvc, ClientIP: func(r *http.Request) string { return auth.ClientIP(r, authTrusted) }, TMDBKey: func() string { return gc().TMDBAPIKey }, MDBListKey: func() string { return gc().MDBListAPIKey }, CAFingerprint: tlsSrv.Fingerprint, List: libMgr.List, DB: stateDB, Mount: func() string { return virtualMountPath }, Playback: appPlayback{}, MediaServer: func() (string, string, string) { return gc().MediaServerType, gc().Plex.URL, gc().Plex.Token }, Logf: logger.Printf, Title: lv.Title}))
 		mcp.Register(http.DefaultServeMux, mcp.Deps{
 			Library:   libMgr,
@@ -1080,9 +1082,8 @@ func Run(version string) {
 	var server *fuse.Server // Declare here to be accessible in goroutine
 	var err error           // Declare err here too
 	go func() {
-		sig := <-sigChan
-		logger.Printf("Received signal %v, initiating graceful shutdown...", sig)
-		player.CloseFiles() // its reads go through our own mount: none may be in flight at exit
+		logger.Printf("Received signal %v, initiating graceful shutdown...", <-sigChan)
+		waitPlayer := player.Shutdown() // cancels its requests, closes its files: no read through our own mount may be in flight at exit
 		vfs.ReadGate.Drain(12*time.Second, logger.Printf)
 
 		if globalInodeMap != nil {
@@ -1105,6 +1106,7 @@ func Run(version string) {
 
 		// os.Exit skips defers: stop the background managers explicitly.
 		backgroundStopOnce.Do(func() { close(backgroundStopChan) })
+		waitPlayer()
 		friendlib.Shutdown()
 		stopBonjour()
 
@@ -1142,7 +1144,7 @@ func Run(version string) {
 	// Past the cap it stops reading /dev/fuse, so this trades RAM for latency.
 	maxInflight := int(gc().FuseMaxInflightMB * 1024 * 1024)
 
-	server, err = fs.Mount(mount, rootData, &fs.Options{
+	server, err = vfs.Mount(mount, rootData, &fs.Options{
 		AttrTimeout: &attrTimeout, EntryTimeout: &entryTimeout,
 		NegativeTimeout: &negativeTimeout,
 		MountOptions: fuse.MountOptions{

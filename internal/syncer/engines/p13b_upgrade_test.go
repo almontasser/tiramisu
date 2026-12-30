@@ -110,7 +110,7 @@ func TestComparedScoreAndSeasonSkip(t *testing.T) {
 	key := func(ep int) string { return fmt.Sprintf("show_s01e%02d", ep) }
 	e.registry[key(1)] = tvEntryOf(metadb.EpisodeEntry{Source: "api", QualityScore: 0, ScoreSrc: "name"})
 	e.registry[key(2)] = tvEntryOf(metadb.EpisodeEntry{Source: "api", QualityScore: 0, ScoreSrc: "name"})
-	got := e.getCompleteSeasons("Show", "", &tmdbDetailOneSeason)
+	got := e.getCompleteSeasons(t.Context(), "Show", "", &tmdbDetailOneSeason)
 	if got[1] < float64(e.weights.SeasonSkipScore) {
 		t.Errorf("a season of scored API rows at 0 is no longer skipped: avg %.0f", got[1])
 	}
