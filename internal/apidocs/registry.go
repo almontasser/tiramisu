@@ -48,7 +48,7 @@ var MCPTools = []string{
 	"resolve_title", "search_releases", "get_job", "cancel_job", "add_release",
 	"resolve_album", "search_album", "add_album", "split_album_pack", "inspect_torrent", "add_audio",
 	"list_library", "list_gaps", "remove_entries", "check_consistency",
-	"find_missing_episodes", "replace_show_releases", "remove_show",
+	"find_missing_episodes", "replace_show_releases", "remove_show", "replace_movie_release",
 }
 
 // Groups is the stable public API. UI-only routes stay out on purpose.
@@ -263,7 +263,7 @@ var Groups = []Group{
 		},
 		{
 			Method: "GET", Path: "/api/library/jobs/{id}", Summary: "Read a search or an add",
-			Desc: "status is running, done or failed. A search fills search (films and shows) or album; an add fills add or album_added. " +
+			Desc: "status is running, done or failed. A search fills search (films and shows) or album; an add fills add or album_added; replace-film fills film. " +
 				"wait holds the answer up to that many seconds (max 25) while the job runs. MCP: get_job.",
 			ParamsIn: "query",
 			Params:   []Param{{"wait", "int", false, "Seconds to wait for the job to end, max 25"}},
@@ -279,6 +279,18 @@ var Groups = []Group{
 			Response: "{\"job_id\": \"3d1adec27a9bed24\", \"cancelled\": true}",
 			OK:       200,
 			Errors:   []Status{{404, "unknown job"}, {409, "the job already ended, or it is an add"}},
+		},
+		{
+			Method: "POST", Path: "/api/library/replace-film", Summary: "Replace a film's release",
+			Desc: "Starts a job that searches the film for another release by the movie sync's own rules. The current release stays until a new one is filed, then it is removed and blacklisted by hash (the film stays wanted). " +
+				"The job's film says replaced and the new file, or the reason the current release was kept. waiting=true: the search starts when the movie sync or the health job in progress ends. " +
+				"Refused on a node whose library comes from a friend. MCP: replace_movie_release.",
+			ParamsIn: "body",
+			Params:   []Param{{"path", "string", true, "The film's stub as list returns it (fuse_path or absolute)"}},
+			Example:  "curl -X POST -H 'Authorization: Bearer tmr_…' -H 'Content-Type: application/json' \\\n  -d '{\"path\":\"movies/Dummy_Bunny_2024_1080p_e7f8a9b0.mkv\"}' {{ORIGIN}}/api/library/replace-film",
+			Response: "{\"job_id\": \"b81f0c6de2a94573\", \"waiting\": false}",
+			OK:       202,
+			Errors:   []Status{{400, "no film at that path, or it has no IMDb id"}, {409, "the library comes from a friend"}, {503, "20 jobs already running"}},
 		},
 		{
 			Method: "POST", Path: "/api/library/add-release", Summary: "Add the release chosen from a search",

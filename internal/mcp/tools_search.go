@@ -292,6 +292,7 @@ type JobOutput struct {
 	Album   *AlbumSearchView          `json:"album,omitempty"`
 	Added   *AlbumAdded               `json:"album_added,omitempty"`
 	Pack    *musicimport.PackSplit    `json:"pack,omitempty"`
+	Film    *engines.FilmReplaced     `json:"film,omitempty"`
 }
 
 func (s *server) searchReleases(_ context.Context, _ *sdk.CallToolRequest, in SearchInput) (*sdk.CallToolResult, JobStarted, error) {
@@ -379,6 +380,8 @@ func (s *server) getJob(ctx context.Context, _ *sdk.CallToolRequest, in JobInput
 		out.Added = r
 	case *musicimport.PackSplit:
 		out.Pack = r
+	case *engines.FilmReplaced:
+		out.Film = r
 	}
 	return nil, out, nil
 }

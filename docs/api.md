@@ -227,6 +227,18 @@ curl -s -X POST -d '{"hash":"<info hash>"}' http://127.0.0.1:9080/api/library/sp
 curl -s -X POST http://127.0.0.1:9080/api/library/jobs/<job_id>/cancel
 ```
 
+### Replace a film's release
+
+Searches the film for another release by the movie sync's own rules. The current
+release stays until a new one is filed; only then is it removed and blacklisted
+(by hash: the film stays wanted). Poll the job: its `film` says `replaced`, or the
+`reason` the current release was kept. `waiting: true` means the search starts when
+the movie sync or the health job in progress ends.
+
+```bash
+curl -s -X POST -d '{"path":"movies/Dummy_Bunny_2024_1080p_e7f8a9b0.mkv"}' http://127.0.0.1:9080/api/library/replace-film
+```
+
 ### Series actions
 
 `key` is the show's folder under `tv/`, as `list` prints it in `fuse_path`.
@@ -246,7 +258,7 @@ curl -s -X POST -d '{"key":"Tires (2024)"}' http://127.0.0.1:9080/api/library/se
 
 > [!WARNING]
 > `/api/library/add`, `/api/library/add-release`, `/api/library/add-album`,
-> `/api/library/split-pack`, `/api/library/remove`, `/api/library/series/*`, `/api/library/orphans` and
+> `/api/library/split-pack`, `/api/library/replace-film`, `/api/library/remove`, `/api/library/series/*`, `/api/library/orphans` and
 > `/api/library/release` write and delete files or torrents in the
 > library. Turn on [sign-in](#sign-in-and-api-tokens) before exposing `:9080`
 > beyond a trusted network.
@@ -594,6 +606,7 @@ removes entries:
 | `find_missing_episodes` | Searches a show now, only the seasons with episodes missing or aired and not on disk |
 | `replace_show_releases` | Blacklists a show's releases and searches every season again; episodes swap only when a new release lands |
 | `remove_show` | Preview first; with `confirm`, removes every episode and blacklists the show |
+| `replace_movie_release` | Searches one film for another release; the current one goes, blacklisted, only when a new one is filed |
 
 Every search and add tool has a REST twin under `/api/library/` (see
 [Search and add](#search-and-add)); jobs started either way are read either way.

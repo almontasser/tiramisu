@@ -394,7 +394,8 @@ http://<your-pi-ip>:9080/library
   missing between the ones on disk or removed for lack of peers.
 - **A film** opens a panel with TMDB's plot and first billed actors, its release, size and bitrate, swarm checks and SSD
   warmup, and three actions: **Open in Plex** (or Jellyfin, whichever is configured),
-  **Replace release** (blacklists the release and runs the movie sync for another) and
+  **Replace release** (searches for another release; the current one stays until a new one
+  is filed, then it is removed and blacklisted) and
   **Remove** (blacklists it for good).
 - **A series** opens the same panel with its seasons and three actions:
   **Find missing episodes** searches now, only the seasons with holes or with

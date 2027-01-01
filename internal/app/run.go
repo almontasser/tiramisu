@@ -717,6 +717,7 @@ func Run(version string) {
 	}
 
 	var sched *scheduler.Scheduler // the library wiring below stops its held jobs
+	var filmReplacer *engines.FilmReplacer
 
 	// Sync Scheduler (Fase 1)
 	// Routes are always registered so the Control Panel's manual "Run now" works
@@ -817,6 +818,7 @@ func Run(version string) {
 
 		healthJob = newHealthJob(logsDir, &libraryRef, engines.NewHealthTV(seriesConfig("health", logsDir, nil)),
 			engines.NewHealthMovies(moviesConfig(logsDir)))
+		filmReplacer = engines.NewFilmReplacer(moviesConfig(logsDir), func(h string) error { return globalTorrentRemover.BlacklistHash(h) })
 		syncers := map[string]scheduler.Syncer{
 			// Daily at 09:00: measures every filed release and replaces the unhealthy (P13b).
 			"health": healthJob,
@@ -1002,6 +1004,7 @@ func Run(version string) {
 			Version:   AppVersion, Cache: stateDB,
 			Logger:        logger,
 			Series:        lv,
+			Films:         filmReplacer,
 			InternalToken: authSvc.InternalToken(),
 			SignInOn:      authSvc.Enabled,
 		})

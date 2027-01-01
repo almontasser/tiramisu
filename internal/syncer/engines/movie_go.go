@@ -79,6 +79,9 @@ type MovieGoEngine struct {
 	upgrades    int
 	// hp is the health job's pass in progress (health_entry.go); nil for the sync.
 	hp *movieHealthPass
+	// personStarted: a replace a person asked for (FilmReplacer), which spends none of the day's
+	// change budget.
+	personStarted bool
 
 	reITA         *regexp.Regexp
 	exclLanguages map[string]bool

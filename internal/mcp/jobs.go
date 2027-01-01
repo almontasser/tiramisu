@@ -55,6 +55,11 @@ func NewJobs(max int, ttl, timeout time.Duration) *Jobs {
 
 // Start runs fn in the background with its own deadline; the caller's request may end first.
 func (j *Jobs) Start(kind string, fn func(ctx context.Context) (any, error)) (*Job, error) {
+	return j.start(kind, j.timeout, fn)
+}
+
+// start is Start with a deadline of its own; 0: none, for work that bounds itself.
+func (j *Jobs) start(kind string, timeout time.Duration, fn func(ctx context.Context) (any, error)) (*Job, error) {
 	j.mu.Lock()
 	j.purgeLocked()
 	if len(j.jobs) >= j.max {
@@ -64,7 +69,10 @@ func (j *Jobs) Start(kind string, fn func(ctx context.Context) (any, error)) (*J
 		j.mu.Unlock()
 		return nil, fmt.Errorf("%w (%d): wait for one to finish", ErrTooManyJobs, j.max)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), j.timeout)
+	ctx, cancel := context.WithCancel(context.Background())
+	if timeout > 0 {
+		ctx, cancel = context.WithTimeout(context.Background(), timeout)
+	}
 	job := &Job{ID: newID(), Kind: kind, status: StatusRunning, done: make(chan struct{}), cancel: cancel, used: time.Now()}
 	j.jobs[job.ID] = job
 	j.mu.Unlock()

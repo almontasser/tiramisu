@@ -891,25 +891,40 @@
       return [busyRun ? `The ${jobNames[job]} is already running.` : `Could not start the ${jobNames[job]}: ${e.message}`, !busyRun];
     }
   }
-  async function remove(src, path, title, replace) {
-    const ok = await confirmDialog(replace ? `Replace ${title}?` : `Remove ${title}?`,
-      replace ? 'The current release is removed and blacklisted, then the movie sync looks for another one. Until it finds one the film is missing from the media server.'
-              : 'The film leaves the library and its release is blacklisted. The movie sync can still add a different release of it.',
-      replace ? 'Replace release' : 'Remove');
+  async function remove(src, path, title) {
+    const ok = await confirmDialog(`Remove ${title}?`,
+      'The film leaves the library and its release is blacklisted. The movie sync can still add a different release of it.', 'Remove');
     if (!ok) return;
-    const undo = pending(src, replace ? 'Replacing…' : 'Removing…');
-    feedback(src, 'run', replace ? 'Removing the release…' : 'Removing from the library…');
+    const undo = pending(src, 'Removing…');
+    feedback(src, 'run', 'Removing from the library…');
     try {
       const r = await post('/api/library/remove', { path, blacklist: true });
       const warn = [...(r.warnings || []), ...(r.torrent_errors || [])];
-      const details = [replace ? 'Release blacklisted' : 'Release blacklisted · the movie sync can add a different one'];
-      let bad = warn.length > 0;
-      if (replace) { const [m, e] = await runJob('movies'); details.push(m); bad = bad || e; }
+      const details = ['Release blacklisted · the movie sync can add a different one'];
       if (warn.length) details.push('Warnings: ' + warn.join(' '));
-      feedback(src, bad ? 'err' : 'ok', replace ? 'Release replaced' : 'Removed from the library', details.join(' · '));
+      feedback(src, warn.length ? 'err' : 'ok', 'Removed from the library', details.join(' · '));
       dropActions(src);
       if (src.closest('#drawer')) load(true);
-    } catch (e) { undo(); feedback(src, 'err', `Could not ${replace ? 'replace' : 'remove'} ${title}`, e.message); }
+    } catch (e) { undo(); feedback(src, 'err', `Could not remove ${title}`, e.message); }
+  }
+  // The film stays as it is until another release is filed, so the outcome is waited for.
+  async function replaceFilm(src, path, title) {
+    const ok = await confirmDialog(`Replace ${title}?`,
+      'Tiramisu searches for another release. The current one stays in the library until a new one is filed, then it is removed and blacklisted.', 'Replace release');
+    if (!ok) return;
+    const undo = pending(src, 'Replacing…');
+    // The drawer may show another title by the time the search ends.
+    const say = (...a) => { if (src.isConnected) feedback(src, ...a); };
+    try {
+      const { job_id, waiting } = await post('/api/library/replace-film', { path });
+      say('run', waiting ? 'Waiting for the sync in progress…' : 'Searching for another release…', 'The current release stays until a new one is filed. You can close this page.');
+      const j = await pollJob(job_id, () => true);
+      if (j.status !== 'done') throw new Error(j.error || j.status);
+      if (!j.film.replaced) { undo(); say('err', 'Current release kept', j.film.reason); return; }
+      say(j.film.warning ? 'err' : 'ok', 'Release replaced', [`Now ${j.film.file}`, j.film.warning].filter(Boolean).join(' · '));
+      if (src.isConnected) dropActions(src);
+      load(true);
+    } catch (e) { undo(); say('err', `Could not replace ${title}`, e.message); }
   }
   const seasonsTxt = ss => !ss || !ss.length ? '' : ss.length === 1 ? `S${String(ss[0]).padStart(2, '0')}` : `S${String(ss[0]).padStart(2, '0')}–S${String(ss[ss.length - 1]).padStart(2, '0')}`;
   async function seriesAction(src, act, key, title) {
@@ -939,7 +954,8 @@
     if (!b) return;
     if (b.disabled) return;
     if (b.dataset.run) { const undo = pending(b, 'Starting…'); runJob(b.dataset.run).then(([m, e]) => { undo(); feedback(b, e ? 'err' : 'ok', m); }); }
-    else remove(b, b.dataset.remove || b.dataset.replace, b.dataset.title || '', !!b.dataset.replace);
+    else if (b.dataset.replace) replaceFilm(b, b.dataset.replace, b.dataset.title || '');
+    else remove(b, b.dataset.remove, b.dataset.title || '');
   });
   function drawerActions(d, el) {
     el.innerHTML = (d.open_url ? `<a class="btn sm primary" href="${esc(d.open_url)}" target="_blank" rel="noopener"><span class="ico">↗</span>Open in ${esc(d.open_in)}</a>` : '')

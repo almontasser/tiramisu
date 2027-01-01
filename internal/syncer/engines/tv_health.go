@@ -117,6 +117,9 @@ func showKeyOfEpisodeKey(key string) string {
 // budget for a dead one, one upgrade of the run's cap and of the day's budget for a live one.
 // false: leave the film as it is (logged).
 func (e *MovieGoEngine) claimFilmChange(imdbID, title string) (string, bool) {
+	if e.personStarted {
+		return "", true // a person's replace: no budget (P13b section 6)
+	}
 	kind := metadb.BudgetFilms
 	if !e.deadTitles[imdbID] {
 		kind = metadb.BudgetUpgradeFilms
